@@ -25,7 +25,8 @@ silkwarp/
 │   ├── easytier-relay-r720.toml.example   # 私有中继枢纽配置模板
 │   └── easytier-node.toml.example         # 被控端 / 主控端节点配置模板
 ├── docs/
-│   └── architecture.md                    # 三层混合架构拓扑、端口与安全边界说明
+│   ├── architecture.md                    # 三层混合架构拓扑、端口与安全边界说明
+│   └── self-host-quickstart.md            # 单机简化 / 双机分离一键自建部署指南
 ├── scripts/
 │   ├── deploy-signaling-aliyun.sh         # Tier 1 信令节点部署脚本
 │   ├── deploy-control-plane-aliyun.sh     # 控制中心与 Nginx 片段部署脚本
@@ -33,9 +34,11 @@ silkwarp/
 │   ├── deploy-relay-r720.sh               # Tier 2 中继枢纽 + WOL 网关部署脚本
 │   ├── export-private-config.ps1          # 旧电脑导出加密的私有配置迁移包
 │   ├── import-private-config.ps1          # 新电脑导入迁移包（只写入被 git 忽略的路径）
+│   ├── install-selfhost.sh                # Linux 一键自建服务端安装入口（自动密钥/证书）
 │   ├── prepare-desktop-assets.ps1         # 下载/准备桌面端内置第三方运行时资源
 │   ├── private-bundle-common.ps1          # 迁移包加解密公共函数
 │   ├── push-r720-relay.ps1                # 推送环境配置与密钥并远程部署中继节点
+│   ├── selfhost_config.py                 # 自建端配置规划、校验与模板生成器
 │   ├── setup-windows-host.ps1             # Windows 被控端命令行初始化脚本
 │   ├── setup-windows-client.ps1           # Windows 主控端命令行配置生成脚本
 │   └── verify-silkwarp.ps1                # DNS、端口连通性与本地 Mesh 路由检查
@@ -101,7 +104,19 @@ silkwarp/
 
 ## 服务端部署参数配置
 
-服务端所有部署脚本统一从环境变量或 `/opt/silkwarp/silkwarp.env`（控制中心对应 `/opt/silkwarp/control-plane/control.env`）读取配置：
+### 方式一：一键自建部署（推荐，支持单服务器简化模式）
+
+无需手动填写 `.env` 模板或自行签发证书，在 Linux 服务器运行一体化安装脚本即可自动生成全部随机密钥、配置 Nginx + HTTPS（支持 Let's Encrypt、自签名 SAN 证书、已有证书或仅 HTTP）并支持仅用一台服务器（`--mode single`）：
+
+```bash
+sudo bash scripts/install-selfhost.sh --mode single --domain sw.example.com --email ops@example.com --yes
+```
+
+详情与双机分离模式说明见 [`docs/self-host-quickstart.md`](docs/self-host-quickstart.md)。
+
+### 方式二：手动配置环境变量分步部署
+
+服务端所有分步部署脚本统一从环境变量或 `/opt/silkwarp/silkwarp.env`（控制中心对应 `/opt/silkwarp/control-plane/control.env`）读取配置：
 
 1. 参考 [`.env.example`](.env.example) 创建 `secrets/silkwarp.env` 并填入实际域名（`SILKWARP_DOMAIN`、`SILKWARP_API_URL`、`SILKWARP_SIGNALING_HOST`、`SILKWARP_RELAY_HOST` 等）、端口、SSL 证书路径与随机密钥。
 2. 控制中心后端 `server/control-plane/app.py` 优先读取环境变量，未设置时自动回退读取 `silkwarp.config.json`（或 `SILKWARP_CONFIG_FILE`）。
