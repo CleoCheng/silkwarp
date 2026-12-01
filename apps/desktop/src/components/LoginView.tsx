@@ -1,12 +1,17 @@
 import { useEffect, useState } from "react";
-import { ChevronDown, ChevronUp, Lock, Server, ShieldCheck, User } from "lucide-react";
+import { ChevronDown, ChevronUp, Lock, Server, ShieldCheck, Ticket, User } from "lucide-react";
+import type { InvitePreview } from "../../electron/types";
+import { InviteJoinForm } from "./InviteJoinForm";
 
 interface LoginViewProps {
   initialApiUrl: string;
   onLogin: (args: { apiUrl: string; username: string; password: string }) => Promise<void>;
+  onInspectInvite: (text: string) => Promise<InvitePreview | null>;
+  onRedeemInvite: (args: { text: string; password: string }) => Promise<void>;
 }
 
-export function LoginView({ initialApiUrl, onLogin }: LoginViewProps) {
+export function LoginView({ initialApiUrl, onLogin, onInspectInvite, onRedeemInvite }: LoginViewProps) {
+  const [mode, setMode] = useState<"password" | "invite">("password");
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [apiUrl, setApiUrl] = useState(initialApiUrl || "");
@@ -51,13 +56,37 @@ export function LoginView({ initialApiUrl, onLogin }: LoginViewProps) {
           </div>
         </div>
 
-        {error && (
+        <div className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-edge bg-panelHover p-1 text-xs font-semibold">
+          {(
+            [
+              ["password", "账号登录", User],
+              ["invite", "邀请码加入", Ticket],
+            ] as const
+          ).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => {
+                setMode(key);
+                setError("");
+              }}
+              className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 transition-colors ${
+                mode === key ? "bg-sky-500/20 text-sky-200" : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {mode === "password" && error && (
           <div className="mb-4 rounded-xl border border-red-500/40 bg-red-500/10 px-3.5 py-2.5 text-xs text-red-200">
             {error}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4">
+        <form onSubmit={handleSubmit} className="space-y-4" hidden={mode !== "password"}>
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1.5" htmlFor="sw-user">
               团队账号
@@ -131,6 +160,8 @@ export function LoginView({ initialApiUrl, onLogin }: LoginViewProps) {
             {loading ? "正在安全登录并下发配置..." : "登录并自动接入"}
           </button>
         </form>
+
+        {mode === "invite" && <InviteJoinForm onInspect={onInspectInvite} onRedeem={onRedeemInvite} />}
 
         <div className="mt-5 pt-4 border-t border-edge/80 flex items-center gap-2 text-[11px] text-slate-400">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />

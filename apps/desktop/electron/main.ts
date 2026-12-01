@@ -8,7 +8,8 @@ import { promisify } from "node:util";
 import { checkForUpdates, downloadUpdate, launchDownloadedInstaller } from "./services/appUpdater";
 import { createElectronClipboardAdapter } from "./services/clipboardSyncManager";
 import { ConnectPrewarmCache, selectPrewarmCandidates } from "./services/connectPrewarm";
-import { ControlClient, type PairRequestItem } from "./services/controlClient";
+import { ControlClient, type LoginResult, type PairRequestItem, type ServerInvite } from "./services/controlClient";
+import { encodeInviteCode, formatInviteMessage, parseInviteCode } from "./services/inviteCode";
 import { EasyTierManager } from "./services/easytierManager";
 import { buildNetworkDiagnostics, inspectLocalIpv6Interfaces } from "./services/networkDiagnostics";
 import {
@@ -1182,10 +1183,59 @@ ipcMain.handle("auth:login", async (_evt, args: { apiUrl: string; username: stri
   store.update({ apiUrl: cleanUrl });
   const s = store.get();
   const res = await client.login(args.username.trim(), args.password, s.deviceId);
+  return finishSignIn(res);
+});
+
+async function finishSignIn(res: LoginResult) {
   store.update({ token: res.token, user: res.user });
   await syncAll({ force: true, forceFirewallCheck: true });
   startPairFastPoll();
   return buildRuntimeState();
+}
+
+const INVITE_UNSUPPORTED_MEMBER = "该控制中心还不支持邀请码，请联系管理员更新服务端。";
+const INVITE_UNSUPPORTED_ADMIN = "控制中心还不支持邀请码，请先更新服务端，或填写初始密码创建账号。";
+
+/** Old control planes answer the invite routes with "not_found" and reject an invite signup's empty password. */
+async function withInviteErrors<T>(request: Promise<T>, unsupported: string): Promise<T> {
+  try {
+    return await request;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === "not_found" || /at least 6 characters/i.test(message)) throw new Error(unsupported);
+    throw err;
+  }
+}
+
+/** Invite lookups run before sign-in, against the address inside the code and without a session token. */
+function anonymousControlClient(apiUrl: string): ControlClient {
+  return new ControlClient(() => apiUrl, () => "");
+}
+
+ipcMain.handle("auth:inspectInvite", async (_evt, text: string) => {
+  const invite = parseInviteCode(String(text ?? ""));
+  if (!invite) return null;
+  const res = await withInviteErrors(
+    anonymousControlClient(invite.apiUrl).inspectInvite(invite.token),
+    INVITE_UNSUPPORTED_MEMBER,
+  );
+  return {
+    apiUrl: invite.apiUrl,
+    username: String(res.invite?.username ?? ""),
+    display_name: String(res.invite?.display_name ?? ""),
+    expires_at: String(res.invite?.expires_at ?? ""),
+  };
+});
+
+ipcMain.handle("auth:redeemInvite", async (_evt, args: { text: string; password: string }) => {
+  const invite = parseInviteCode(String(args?.text ?? ""));
+  if (!invite) throw new Error("未识别到邀请码，请粘贴管理员发来的完整邀请消息。");
+  const res = await withInviteErrors(
+    anonymousControlClient(invite.apiUrl).redeemInvite(invite.token, String(args.password ?? ""), store.get().deviceId),
+    INVITE_UNSUPPORTED_MEMBER,
+  );
+  store.update({ apiUrl: invite.apiUrl });
+  return finishSignIn(res);
 });
 
 ipcMain.handle("auth:logout", async () => {
@@ -2324,3 +2374,29 @@ ipcMain.handle("admin:updateUser", async (_evt, args: { userId: string; patch: {
   (await client.updateUser(args.userId, args.patch)).user,
 );
 ipcMain.handle("admin:deleteUser", async (_evt, userId: string) => (await client.deleteUser(userId)).ok);
+
+function toInviteTicket(invite: ServerInvite) {
+  // Embed the address this admin signed in with: bootstrap.api_url can still be the example
+  // default when the control plane leaves SILKWARP_API_URL unset.
+  const apiUrl = store.get().apiUrl;
+  const code = encodeInviteCode(apiUrl, invite.token);
+  const message = formatInviteMessage({
+    code,
+    username: invite.username,
+    displayName: invite.display_name,
+    expiresAt: invite.expires_at,
+  });
+  return { code, message, apiUrl, username: invite.username, display_name: invite.display_name, expires_at: invite.expires_at };
+}
+
+ipcMain.handle(
+  "admin:createUserInvite",
+  async (_evt, payload: { username: string; display_name: string; role: "admin" | "member" }) => {
+    const res = await withInviteErrors(client.createUser({ ...payload, password: "", invite: true }), INVITE_UNSUPPORTED_ADMIN);
+    if (!res.invite) throw new Error(INVITE_UNSUPPORTED_ADMIN);
+    return { user: res.user, invite: toInviteTicket(res.invite) };
+  },
+);
+ipcMain.handle("admin:createInvite", async (_evt, userId: string) =>
+  toInviteTicket((await withInviteErrors(client.createInvite(userId), INVITE_UNSUPPORTED_ADMIN)).invite),
+);

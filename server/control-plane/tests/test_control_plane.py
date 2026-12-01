@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import timedelta
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
@@ -17,7 +18,7 @@ CP_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CP_DIR))
 
 from app import ControlPlaneConfig, create_server  # noqa: E402
-from db import Database  # noqa: E402
+from db import Database, utc_now  # noqa: E402
 
 
 class ControlPlaneTestCase(unittest.TestCase):
@@ -349,6 +350,93 @@ class ControlPlaneTestCase(unittest.TestCase):
             self.assertEqual(decoded, "主机 A")
         finally:
             sys.path.pop(0)
+
+    def _admin_token(self) -> str:
+        code, login = self._req("/api/auth/login", "POST", {"username": "admin", "password": "TestPassword123!"})
+        self.assertEqual(code, 200)
+        return login["token"]
+
+    def _login_status(self, username: str, password: str) -> int:
+        return self._req("/api/auth/login", "POST", {"username": username, "password": password})[0]
+
+    def _inspect_status(self, invite_token: str) -> int:
+        return self._req("/api/invites/inspect", "POST", {"token": invite_token})[0]
+
+    def _redeem(self, invite_token: str, password: str) -> tuple[int, dict]:
+        return self._req("/api/invites/redeem", "POST", {"token": invite_token, "password": password, "device_id": "pc-1"})
+
+    def test_invite_onboarding_flow(self) -> None:
+        admin_tok = self._admin_token()
+        # An invite signup needs no password and returns a one-time invite.
+        body = {"username": "newbie", "display_name": "新同学", "role": "member", "invite": True}
+        code, created = self._req("/api/admin/users", "POST", body, token=admin_tok)
+        self.assertEqual(code, 201)
+        uid, invite = created["user"]["id"], created["invite"]
+        self.assertEqual((invite["username"], invite["display_name"]), ("newbie", "新同学"))
+        self.assertRegex(invite["token"], r"^[A-Za-z0-9_-]{22}$")
+        self.assertEqual(self._login_status("newbie", ""), 401)
+
+        # Inspecting is public, shows only the account and expiry, and keeps the invite usable.
+        code, info = self._req("/api/invites/inspect", "POST", {"token": invite["token"]})
+        self.assertEqual(code, 200)
+        self.assertEqual(info["invite"], {"username": "newbie", "display_name": "新同学", "expires_at": invite["expires_at"]})
+        self.assertEqual(self._inspect_status("x" * 22), 404)
+
+        # A too-short password is refused without using up the invite.
+        self.assertEqual(self._redeem(invite["token"], "12345")[0], 400)
+        code, redeemed = self._redeem(invite["token"], "MyOwnPass1")
+        self.assertEqual(code, 200)
+        code, me = self._req("/api/auth/me", token=redeemed["token"])
+        self.assertEqual((code, me["user"]["id"]), (200, uid))
+
+        # Single use; afterwards the member signs in with their own password.
+        self.assertEqual(self._redeem(invite["token"], "Another123")[0], 404)
+        self.assertEqual(self._login_status("newbie", "MyOwnPass1"), 200)
+        # Members cannot issue invites.
+        code, _ = self._req(f"/api/admin/users/{uid}/invite", "POST", {}, token=redeemed["token"])
+        self.assertEqual(code, 403)
+
+    def test_invite_reissue_reset_and_disable(self) -> None:
+        admin_tok = self._admin_token()
+        body = {"username": "member1", "display_name": "", "password": "Initial123", "role": "member"}
+        code, created = self._req("/api/admin/users", "POST", body, token=admin_tok)
+        self.assertEqual(code, 201)
+        self.assertNotIn("invite", created)
+        uid = created["user"]["id"]
+        _, login = self._req("/api/auth/login", "POST", {"username": "member1", "password": "Initial123"})
+        invite_path = f"/api/admin/users/{uid}/invite"
+
+        # A new invite replaces the previous unused one; redeeming it resets a forgotten password.
+        code, first = self._req(invite_path, "POST", {}, token=admin_tok)
+        self.assertEqual(code, 201)
+        code, second = self._req(invite_path, "POST", {}, token=admin_tok)
+        self.assertEqual(code, 201)
+        self.assertEqual(self._inspect_status(first["invite"]["token"]), 404)
+        self.assertEqual(self._redeem(second["invite"]["token"], "ResetPass9")[0], 200)
+        self.assertEqual(self._login_status("member1", "Initial123"), 401)
+        self.assertEqual(self._login_status("member1", "ResetPass9"), 200)
+        # Existing sessions survive the reset so the member's hosts keep their heartbeat.
+        self.assertEqual(self._req("/api/auth/me", token=login["token"])[0], 200)
+
+        # Disabling a member deletes pending invites (re-enabling does not revive them) and blocks new ones.
+        code, third = self._req(invite_path, "POST", {}, token=admin_tok)
+        self.assertEqual(code, 201)
+        self.assertEqual(self._req(f"/api/admin/users/{uid}", "PATCH", {"enabled": False}, token=admin_tok)[0], 200)
+        self.assertEqual(self._req(invite_path, "POST", {}, token=admin_tok)[0], 404)
+        self.assertEqual(self._req(f"/api/admin/users/{uid}", "PATCH", {"enabled": True}, token=admin_tok)[0], 200)
+        self.assertEqual(self._inspect_status(third["invite"]["token"]), 404)
+        self.assertEqual(self._redeem(third["invite"]["token"], "Whatever99")[0], 404)
+        self.assertEqual(self._req("/api/admin/users/no-such-user/invite", "POST", {}, token=admin_tok)[0], 404)
+
+    def test_invite_expires(self) -> None:
+        db = self.server.db
+        user = db.create_user("late", "Late", "Initial123")
+        issued = db.create_invite(user["id"])
+        self.assertIsNotNone(issued)
+        with mock.patch("db.utc_now", return_value=utc_now() + timedelta(hours=73)):
+            self.assertIsNone(db.get_invite(issued["token"]))
+            self.assertIsNone(db.redeem_invite(issued["token"], "NewPass123"))
+        self.assertIsNotNone(db.get_invite(issued["token"]))
 
 
 if __name__ == "__main__":

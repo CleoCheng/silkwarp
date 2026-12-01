@@ -6,6 +6,8 @@ import type {
   ConnectProgressEvent,
   DeviceAgentSessionResult,
   DeviceInfo,
+  InvitePreview,
+  InviteTicket,
   NetworkDiagnosticsReport,
   RemoteFileListing,
   ResolutionMode,
@@ -95,6 +97,15 @@ const api = {
     patch: { display_name?: string; role?: "admin" | "member"; enabled?: boolean; password?: string };
   }): Promise<UserInfo> => ipcRenderer.invoke("admin:updateUser", args),
   adminDeleteUser: (userId: string): Promise<boolean> => ipcRenderer.invoke("admin:deleteUser", userId),
+  adminCreateUserInvite: (payload: {
+    username: string;
+    display_name: string;
+    role: "admin" | "member";
+  }): Promise<{ user: UserInfo; invite: InviteTicket }> => ipcRenderer.invoke("admin:createUserInvite", payload),
+  adminCreateInvite: (userId: string): Promise<InviteTicket> => ipcRenderer.invoke("admin:createInvite", userId),
+  inspectInvite: (text: string): Promise<InvitePreview | null> => ipcRenderer.invoke("auth:inspectInvite", text),
+  redeemInvite: (args: { text: string; password: string }): Promise<AppRuntimeState> =>
+    ipcRenderer.invoke("auth:redeemInvite", args),
   getLocalDisplayResolution: (): Promise<string> => ipcRenderer.invoke("app:getLocalDisplayResolution"),
   getSessionState: (): Promise<ActiveSessionState | null> => ipcRenderer.invoke("session:getState"),
   updateSessionOptions: (patch: Partial<StreamPreset>): Promise<ActiveSessionState | null> =>

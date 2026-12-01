@@ -15,6 +15,7 @@ import type {
   BootstrapConfig,
   DiagnosticSeverity,
   EasyTierStatus,
+  InviteTicket,
   NetworkDiagnosticsReport,
   UserInfo,
 } from "../../electron/types";
@@ -31,6 +32,12 @@ interface AdminViewProps {
   onRefresh: () => Promise<void>;
   onListUsers: () => Promise<UserInfo[]>;
   onCreateUser: (payload: { username: string; display_name: string; password: string; role: "admin" | "member" }) => Promise<UserInfo>;
+  onCreateUserInvite: (payload: {
+    username: string;
+    display_name: string;
+    role: "admin" | "member";
+  }) => Promise<{ user: UserInfo; invite: InviteTicket }>;
+  onCreateInvite: (userId: string) => Promise<InviteTicket>;
   onUpdateUser: (userId: string, patch: { enabled?: boolean }) => Promise<UserInfo>;
   onDeleteUser: (userId: string) => Promise<boolean>;
   notify: (msg: string) => void;
@@ -72,6 +79,8 @@ export function AdminView({
   onRefresh,
   onListUsers,
   onCreateUser,
+  onCreateUserInvite,
+  onCreateInvite,
   onUpdateUser,
   onDeleteUser,
   notify,
@@ -86,6 +95,8 @@ export function AdminView({
   const [diagReport, setDiagReport] = useState<NetworkDiagnosticsReport | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string>("");
+  const [invite, setInvite] = useState<InviteTicket | null>(null);
+  const [invitingUserId, setInvitingUserId] = useState("");
   const confirmTimerRef = useRef<number | null>(null);
 
   async function runDiagnostics() {
@@ -144,14 +155,32 @@ export function AdminView({
   async function handleCreate(e: React.FormEvent) {
     e.preventDefault();
     try {
-      await onCreateUser({ username, display_name: displayName || username, password, role });
+      const display = displayName || username;
+      if (password) {
+        await onCreateUser({ username, display_name: display, password, role });
+        notify("成员账号已创建");
+      } else {
+        const res = await onCreateUserInvite({ username, display_name: display, role });
+        setInvite(res.invite);
+        notify("成员账号已创建，请把邀请消息发给对方");
+      }
       setUsername("");
       setDisplayName("");
       setPassword("");
-      notify("成员账号已创建");
       await reload();
     } catch (err) {
       notify(err instanceof Error ? err.message : "创建失败");
+    }
+  }
+
+  async function issueInvite(userId: string) {
+    setInvitingUserId(userId);
+    try {
+      setInvite(await onCreateInvite(userId));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setInvitingUserId("");
     }
   }
 
@@ -452,10 +481,9 @@ export function AdminView({
                 className="rounded-xl border border-edge bg-panelHover px-3 py-2 text-slate-100"
               />
               <input
-                required
                 minLength={6}
                 type="password"
-                placeholder="初始密码（≥6位）"
+                placeholder="初始密码（留空则生成邀请码）"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="rounded-xl border border-edge bg-panelHover px-3 py-2 text-slate-100"
@@ -469,9 +497,55 @@ export function AdminView({
                 <option value="admin">管理员</option>
               </select>
               <button type="submit" className="rounded-xl bg-sky-400 py-2 font-bold text-slate-950">
-                创建账号
+                {password ? "创建账号" : "创建并生成邀请"}
               </button>
             </form>
+            {invite && (
+              <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 p-3.5 space-y-2 text-xs">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-slate-100">
+                      已为{" "}
+                      {invite.display_name && invite.display_name !== invite.username
+                        ? `${invite.display_name}（${invite.username}）`
+                        : invite.username}{" "}
+                      生成邀请码
+                    </div>
+                    <div className="text-[11px] text-slate-400 mt-0.5">
+                      把下面的消息发给对方。对方安装 SilkWarp 后选择「邀请码加入」并粘贴，就能自己设置密码登录。有效期至{" "}
+                      {new Date(invite.expires_at).toLocaleString()}，只能使用一次，重新生成后旧邀请码失效。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setInvite(null)}
+                    className="p-1 rounded-lg hover:bg-panelHover text-slate-400 hover:text-slate-200"
+                    title="关闭"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <pre className="whitespace-pre-wrap break-all rounded-lg border border-edge bg-obsidian px-3 py-2 font-mono text-[11px] text-slate-200 select-all">
+                  {invite.message}
+                </pre>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void copyVal(invite.message, "邀请消息")}
+                    className="inline-flex items-center gap-1 rounded-lg bg-sky-400 px-2.5 py-1 text-[11px] font-bold text-slate-950"
+                  >
+                    <Copy className="w-3 h-3" /> 复制邀请消息
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void copyVal(invite.code, "邀请码")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-edge bg-panelHover px-2.5 py-1 text-[11px] text-slate-200"
+                  >
+                    <Copy className="w-3 h-3" /> 只复制邀请码
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="rounded-2xl border border-edge bg-panel overflow-hidden">
@@ -508,6 +582,17 @@ export function AdminView({
                       >
                         {u.enabled ? "禁用" : "启用"}
                       </button>
+                      {u.enabled && u.id !== currentUser.id && (
+                        <button
+                          type="button"
+                          disabled={invitingUserId === u.id}
+                          onClick={() => void issueInvite(u.id)}
+                          title="生成一次性邀请码：新成员首次登录，或成员忘记密码后自己重设密码"
+                          className="rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-200 disabled:opacity-50"
+                        >
+                          {invitingUserId === u.id ? "生成中..." : "邀请码"}
+                        </button>
+                      )}
                       {u.id !== currentUser.id && (
                         <button
                           type="button"

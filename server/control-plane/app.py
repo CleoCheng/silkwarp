@@ -11,6 +11,7 @@ import json
 import logging
 import mimetypes
 import os
+import secrets
 import signal
 import sqlite3
 import threading
@@ -28,6 +29,7 @@ LOGGER = logging.getLogger("silkwarp-control-plane")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "silkwarp.config.json"
+INVITE_INVALID_ERROR = "邀请码无效、已被使用或已过期，请联系管理员重新生成"
 
 
 def _load_json_config() -> dict[str, Any]:
@@ -250,7 +252,7 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/health":
-            self._send_json(HTTPStatus.OK, {"status": "ok", "version": "1.0.0", **self.db.counts()})
+            self._send_json(HTTPStatus.OK, {"status": "ok", "version": "1.1.0", **self.db.counts()})
             return
 
         if path == "/api/auth/me":
@@ -365,6 +367,37 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": True})
             return
 
+        if path == "/api/invites/inspect":
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_json: {exc}"})
+                return
+            info = self.db.get_invite(str(body.get("token") or ""))
+            if not info:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": INVITE_INVALID_ERROR})
+                return
+            self._send_json(HTTPStatus.OK, {"invite": info})
+            return
+
+        if path == "/api/invites/redeem":
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_json: {exc}"})
+                return
+            new_pw = str(body.get("password") or "")
+            if len(new_pw) < 6:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "密码至少需要 6 位"})
+                return
+            user = self.db.redeem_invite(str(body.get("token") or ""), new_pw)
+            if not user:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": INVITE_INVALID_ERROR})
+                return
+            token, expires_at = self.db.create_session(user["id"], str(body.get("device_id") or ""))
+            self._send_json(HTTPStatus.OK, {"token": token, "expires_at": expires_at, "user": user})
+            return
+
         if path == "/api/devices/heartbeat":
             user = self._require_user()
             if not user:
@@ -433,16 +466,33 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"pair_request": resolved})
             return
 
+        if path.startswith("/api/admin/users/") and path.endswith("/invite"):
+            admin = self._require_admin()
+            if not admin:
+                return
+            uid = path.removeprefix("/api/admin/users/").removesuffix("/invite").strip("/")
+            issued = self.db.create_invite(uid, admin["id"])
+            if not issued:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "成员不存在或已被禁用"})
+                return
+            self._send_json(HTTPStatus.CREATED, {"invite": issued})
+            return
+
         if path == "/api/admin/users":
             admin = self._require_admin()
             if not admin:
                 return
             try:
                 body = self._read_json()
+                with_invite = body.get("invite") is True
+                password = str(body.get("password") or "")
+                if with_invite and not password:
+                    # Nobody learns this password; the member sets their own by redeeming the invite.
+                    password = secrets.token_urlsafe(24)
                 created = self.db.create_user(
                     str(body.get("username") or ""),
                     str(body.get("display_name") or ""),
-                    str(body.get("password") or ""),
+                    password,
                     str(body.get("role") or "member"),
                 )
             except sqlite3.IntegrityError:
@@ -451,7 +501,10 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            self._send_json(HTTPStatus.CREATED, {"user": created})
+            response: dict[str, Any] = {"user": created}
+            if with_invite:
+                response["invite"] = self.db.create_invite(created["id"], admin["id"])
+            self._send_json(HTTPStatus.CREATED, response)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})

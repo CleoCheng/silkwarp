@@ -44,6 +44,24 @@ export interface UserInfo {
   created_at: string;
 }
 
+/** One-time invite created by an admin, ready to send to the member. */
+export interface InviteTicket {
+  code: string;
+  message: string;
+  apiUrl: string;
+  username: string;
+  display_name: string;
+  expires_at: string;
+}
+
+/** What the login screen shows about a pasted invite before it is redeemed. */
+export interface InvitePreview {
+  apiUrl: string;
+  username: string;
+  display_name: string;
+  expires_at: string;
+}
+
 export interface DeviceInfo {
   id: string;
   owner_user_id: string;

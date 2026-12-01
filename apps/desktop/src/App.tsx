@@ -128,6 +128,11 @@ export default function App() {
     return (
       <LoginView
         initialApiUrl={state.settings.apiUrl}
+        onInspectInvite={(text) => bridge.inspectInvite(text)}
+        onRedeemInvite={async (args) => {
+          const next = await bridge.redeemInvite(args);
+          setState(next);
+        }}
         onLogin={async (args) => {
           const next = await bridge.login(args);
           setState(next);
@@ -363,6 +368,8 @@ export default function App() {
             onRefresh={async () => setState(await bridge.refresh())}
             onListUsers={() => bridge.adminListUsers()}
             onCreateUser={(payload) => bridge.adminCreateUser(payload)}
+            onCreateUserInvite={(payload) => bridge.adminCreateUserInvite(payload)}
+            onCreateInvite={(userId) => bridge.adminCreateInvite(userId)}
             onUpdateUser={(userId, patch) => bridge.adminUpdateUser({ userId, patch })}
             onDeleteUser={(userId) => bridge.adminDeleteUser(userId)}
             notify={notify}

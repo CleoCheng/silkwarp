@@ -40,6 +40,11 @@ def generate_session_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def generate_invite_token() -> str:
+    """Generate a one-time invite token (128 bits, 22 URL-safe characters)."""
+    return secrets.token_urlsafe(16)
+
+
 def hash_session_token(token: str) -> str:
     """Compute deterministic SHA-256 hex digest of a session token for DB lookup."""
     return hashlib.sha256(token.encode("utf-8")).hexdigest()

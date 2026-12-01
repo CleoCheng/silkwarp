@@ -11,6 +11,20 @@ export interface PairRequestItem {
   message?: string;
 }
 
+export interface LoginResult {
+  token: string;
+  expires_at: string;
+  user: UserInfo;
+}
+
+/** One-time invite as issued by the control plane. */
+export interface ServerInvite {
+  token: string;
+  expires_at: string;
+  username: string;
+  display_name: string;
+}
+
 const DEFAULT_CONTROL_TIMEOUT_MS = 12_000;
 
 export class ControlClient {
@@ -58,7 +72,7 @@ export class ControlClient {
     return json as T;
   }
 
-  login(username: string, password: string, deviceId: string): Promise<{ token: string; expires_at: string; user: UserInfo }> {
+  login(username: string, password: string, deviceId: string): Promise<LoginResult> {
     return this.request("api/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password, device_id: deviceId }),
@@ -128,10 +142,39 @@ export class ControlClient {
     return this.request("api/admin/users");
   }
 
-  createUser(payload: { username: string; display_name: string; password: string; role: "admin" | "member" }): Promise<{ user: UserInfo }> {
+  createUser(payload: {
+    username: string;
+    display_name: string;
+    password: string;
+    role: "admin" | "member";
+    invite?: boolean;
+  }): Promise<{ user: UserInfo; invite?: ServerInvite | null }> {
     return this.request("api/admin/users", {
       method: "POST",
       body: JSON.stringify(payload),
+    });
+  }
+
+  createInvite(userId: string): Promise<{ invite: ServerInvite }> {
+    return this.request(`api/admin/users/${encodeURIComponent(userId)}/invite`, {
+      method: "POST",
+      body: "{}",
+    });
+  }
+
+  /** Public. POST keeps the invite token out of proxy access logs. */
+  inspectInvite(token: string): Promise<{ invite: { username: string; display_name: string; expires_at: string } }> {
+    return this.request("api/invites/inspect", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  /** Public. Consumes the invite, sets the member's own password and opens a session. */
+  redeemInvite(token: string, password: string, deviceId: string): Promise<LoginResult> {
+    return this.request("api/invites/redeem", {
+      method: "POST",
+      body: JSON.stringify({ token, password, device_id: deviceId }),
     });
   }
 

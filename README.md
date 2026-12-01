@@ -93,6 +93,12 @@ silkwarp/
      npm run pack:win
      ```
 
+## 邀请团队成员
+
+管理员在桌面端「管理」页新增成员时把初始密码留空，或在成员列表点「邀请码」，会得到一条一次性邀请消息（72 小时内有效，只能使用一次，重新生成后旧的失效）。对方安装 SilkWarp 后在登录页选择「邀请码加入」，粘贴整条消息并设置自己的密码即可登录，不用手填控制中心地址。成员忘记密码时也可以这样重置，已登录的设备不会掉线。
+
+邀请码依赖控制中心的 `/api/invites/*` 接口。旧版服务端需要先更新服务器上的 `server/control-plane/` 代码并重启 `silkwarp-control-plane` 服务；`/api/health` 返回的 `version` 为 `1.1.0` 即为新版。
+
 ## 服务端部署参数配置
 
 服务端所有部署脚本统一从环境变量或 `/opt/silkwarp/silkwarp.env`（控制中心对应 `/opt/silkwarp/control-plane/control.env`）读取配置：

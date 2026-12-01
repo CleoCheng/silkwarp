@@ -6,6 +6,8 @@ import type {
   DeviceAgentSessionResult,
   DeviceInfo,
   DisplayMonitorInfo,
+  InvitePreview,
+  InviteTicket,
   NetworkDiagnosticsReport,
   RemoteFileEntry,
   RemoteFileListing,
@@ -328,6 +330,18 @@ let previewState: AppRuntimeState = {
   streamQuality: {},
 };
 
+function previewInviteTicket(username: string, displayName: string): InviteTicket {
+  const code = "SW1.aHR0cHM6Ly9zaWxrd2FycC5leGFtcGxlLmNvbS9zaWxrd2FycA.PreviewInviteToken0000";
+  return {
+    code,
+    message: `邀请你加入 SilkWarp 远程桌面，账号：${displayName}（${username}）\n邀请码：${code}`,
+    apiUrl: "https://silkwarp.example.com/silkwarp",
+    username,
+    display_name: displayName,
+    expires_at: new Date(Date.now() + 72 * 3_600_000).toISOString(),
+  };
+}
+
 const previewFallback: SilkWarpBridge = {
   getState: async () => ({ ...previewState, authenticated: previewAuthed }),
   login: async ({ apiUrl, username }) => {
@@ -497,6 +511,43 @@ const previewFallback: SilkWarpBridge = {
   }),
   adminUpdateUser: async () => previewState.user!,
   adminDeleteUser: async () => true,
+  adminCreateUserInvite: async (p) => ({
+    user: {
+      id: "u-new",
+      username: p.username,
+      display_name: p.display_name,
+      role: p.role,
+      enabled: true,
+      created_at: new Date().toISOString(),
+    },
+    invite: previewInviteTicket(p.username, p.display_name),
+  }),
+  adminCreateInvite: async () => previewInviteTicket("member", "成员"),
+  inspectInvite: async (text: string): Promise<InvitePreview | null> =>
+    text.includes("SW1.")
+      ? {
+          apiUrl: "https://silkwarp.example.com/silkwarp",
+          username: "newbie",
+          display_name: "新成员",
+          expires_at: new Date(Date.now() + 72 * 3_600_000).toISOString(),
+        }
+      : null,
+  redeemInvite: async (): Promise<AppRuntimeState> => {
+    previewAuthed = true;
+    previewState = {
+      ...previewState,
+      authenticated: true,
+      user: {
+        id: "u-new",
+        username: "newbie",
+        display_name: "新成员",
+        role: "member",
+        enabled: true,
+        created_at: new Date().toISOString(),
+      },
+    };
+    return previewState;
+  },
   getLocalDisplayResolution: async () => "2560x1440",
   getSessionState: async (): Promise<ActiveSessionState | null> => {
     if (!previewSessionState && typeof window !== "undefined" && window.location.hash === "#session-bar") {

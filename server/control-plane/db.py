@@ -9,11 +9,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from auth import generate_session_token, hash_password, hash_session_token, verify_password
+from auth import generate_invite_token, generate_session_token, hash_password, hash_session_token, verify_password
 
 ONLINE_THRESHOLD_SECONDS = 45
 SESSION_TTL_DAYS = 30
 PAIR_TTL_MINUTES = 10
+INVITE_TTL_HOURS = 72
 
 
 def utc_now() -> datetime:
@@ -115,6 +116,14 @@ class Database:
                 message TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS invites (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                created_by TEXT NOT NULL DEFAULT '',
+                expires_at TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             """
         )
@@ -304,6 +313,7 @@ class Database:
             )
             if not new_enabled:
                 self._conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+                self._conn.execute("DELETE FROM invites WHERE user_id = ?", (user_id,))
             self._conn.commit()
             updated = self._conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
             return self._user_dict(updated)
@@ -314,6 +324,88 @@ class Database:
             cur = self._conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
             self._conn.commit()
             return cur.rowcount > 0
+
+    def create_invite(self, user_id: str, created_by: str = "") -> dict[str, Any] | None:
+        """Issue a one-time invite that lets an enabled user set their own password.
+
+        Earlier invites for the same user stop working. Returns None for unknown or disabled users.
+        """
+        raw_token = generate_invite_token()
+        now = utc_now()
+        expires = iso_utc(now + timedelta(hours=INVITE_TTL_HOURS))
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+            if not row or not row["enabled"]:
+                return None
+            self._conn.execute(
+                "DELETE FROM invites WHERE user_id = ? OR expires_at < ?",
+                (user_id, iso_utc(now)),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO invites (token_hash, user_id, created_by, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (hash_session_token(raw_token), user_id, created_by, expires, iso_utc(now)),
+            )
+            self._conn.commit()
+            return {
+                "token": raw_token,
+                "expires_at": expires,
+                "username": row["username"],
+                "display_name": row["display_name"],
+            }
+
+    def _valid_invite_locked(self, raw_token: str) -> sqlite3.Row | None:
+        if not raw_token:
+            return None
+        row = self._conn.execute(
+            """
+            SELECT i.expires_at AS invite_expires_at, u.*
+            FROM invites i
+            JOIN users u ON u.id = i.user_id
+            WHERE i.token_hash = ?
+            """,
+            (hash_session_token(raw_token),),
+        ).fetchone()
+        if not row or not row["enabled"]:
+            return None
+        expires = parse_iso(row["invite_expires_at"])
+        if not expires or expires <= utc_now():
+            return None
+        return row
+
+    def get_invite(self, raw_token: str) -> dict[str, Any] | None:
+        """Describe a usable invite (account name and expiry) without consuming it."""
+        with self._lock:
+            row = self._valid_invite_locked(raw_token)
+            if not row:
+                return None
+            return {
+                "username": row["username"],
+                "display_name": row["display_name"],
+                "expires_at": row["invite_expires_at"],
+            }
+
+    def redeem_invite(self, raw_token: str, new_password: str) -> dict[str, Any] | None:
+        """Consume a usable invite and set the user's password, returning the user.
+
+        Existing sessions stay valid, as with change_password, so the user's hosts keep their
+        heartbeat. Returns None when the invite is unknown, used or expired, or the user is disabled.
+        """
+        with self._lock:
+            if not self._valid_invite_locked(raw_token):
+                return None
+        new_hash = hash_password(new_password)  # slow PBKDF2, kept outside the lock
+        with self._lock:
+            row = self._valid_invite_locked(raw_token)
+            if not row:
+                return None
+            self._conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (new_hash, row["id"]))
+            self._conn.execute("DELETE FROM invites WHERE user_id = ?", (row["id"],))
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM users WHERE id = ?", (row["id"],)).fetchone()
+            return self._user_dict(updated)
 
     def _allocate_mesh_ip_locked(self) -> str:
         used = {
