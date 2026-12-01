@@ -568,11 +568,15 @@ namespace SilkWarpWinHelper
     internal static class WindowTrackerHelper
     {
         private const int PollIntervalMs = 200;
+        private const uint WmClose = 0x0010;
         private const byte VkControl = 0x11;
         private const byte VkMenu = 0x12;
         private const byte VkShift = 0x10;
 
         private static readonly ConcurrentQueue<string> InputQueue = new ConcurrentQueue<string>();
+        // Wakes the poll loop as soon as a command arrives so FOCUS/HOTKEY/CLOSE
+        // run immediately instead of waiting out the rest of the 200 ms sleep.
+        private static readonly AutoResetEvent InputSignal = new AutoResetEvent(false);
         private static volatile bool InputEof = false;
 
         private static void StartStdinReader()
@@ -585,12 +589,14 @@ namespace SilkWarpWinHelper
                     while ((line = Console.In.ReadLine()) != null)
                     {
                         InputQueue.Enqueue(line);
+                        InputSignal.Set();
                     }
                 }
                 catch
                 {
                 }
                 InputEof = true;
+                InputSignal.Set();
             });
             t.IsBackground = true;
             t.Start();
@@ -802,6 +808,17 @@ namespace SilkWarpWinHelper
                             }
                             continue;
                         }
+                        if (upper == "CLOSE")
+                        {
+                            // WM_CLOSE lets Moonlight end the stream itself: it tells the
+                            // host to stop sending immediately and logs its final stats,
+                            // which TerminateProcess would skip.
+                            if (hwnd != IntPtr.Zero)
+                            {
+                                Win32Native.PostMessageW(hwnd, WmClose, IntPtr.Zero, IntPtr.Zero);
+                            }
+                            continue;
+                        }
                         if (upper.StartsWith("HOTKEY:"))
                         {
                             string action = upper.Substring(7).Trim();
@@ -893,7 +910,7 @@ namespace SilkWarpWinHelper
                         }
                     }
 
-                    Thread.Sleep(PollIntervalMs);
+                    InputSignal.WaitOne(PollIntervalMs);
                 }
             }
             finally
@@ -904,6 +921,103 @@ namespace SilkWarpWinHelper
                 }
             }
 
+            return 0;
+        }
+    }
+
+    internal static class ProcessPriorityHelper
+    {
+        // Only SilkWarp's own data-plane process may be adjusted.
+        private static readonly string[] AllowedNames = new string[] { "easytier-core" };
+
+        private static int Rank(ProcessPriorityClass value)
+        {
+            switch (value)
+            {
+                case ProcessPriorityClass.Idle: return 0;
+                case ProcessPriorityClass.BelowNormal: return 1;
+                case ProcessPriorityClass.Normal: return 2;
+                case ProcessPriorityClass.AboveNormal: return 3;
+                case ProcessPriorityClass.High: return 4;
+                case ProcessPriorityClass.RealTime: return 5;
+            }
+            return 2;
+        }
+
+        private static bool TryParseTarget(string raw, out ProcessPriorityClass target)
+        {
+            string value = (raw ?? "").Trim().ToLowerInvariant();
+            if (value == "normal") { target = ProcessPriorityClass.Normal; return true; }
+            if (value == "abovenormal") { target = ProcessPriorityClass.AboveNormal; return true; }
+            if (value == "high") { target = ProcessPriorityClass.High; return true; }
+            target = ProcessPriorityClass.Normal;
+            return false;
+        }
+
+        // priority <processName> <normal|abovenormal|high>
+        // Raises (never lowers) the priority class of matching processes.
+        public static int Run(string[] args)
+        {
+            string name = args.Length >= 2 ? (args[1] ?? "").Trim() : "";
+            if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                name = name.Substring(0, name.Length - 4);
+            }
+            bool allowed = false;
+            for (int i = 0; i < AllowedNames.Length; i++)
+            {
+                if (string.Equals(AllowedNames[i], name, StringComparison.OrdinalIgnoreCase))
+                {
+                    allowed = true;
+                    break;
+                }
+            }
+            ProcessPriorityClass target;
+            if (!allowed || args.Length < 3 || !TryParseTarget(args[2], out target))
+            {
+                Console.WriteLine("<<<SILKWARP_PRIORITY:INVALID>>>");
+                return 2;
+            }
+
+            // The boot task runs easytier-core as SYSTEM; an elevated caller needs
+            // SeDebugPrivilege to open it with PROCESS_SET_INFORMATION.
+            try { Process.EnterDebugMode(); } catch { }
+
+            int raised = 0;
+            int already = 0;
+            int failed = 0;
+            Process[] procs = new Process[0];
+            try { procs = Process.GetProcessesByName(name); } catch { }
+            for (int i = 0; i < procs.Length; i++)
+            {
+                Process p = procs[i];
+                try
+                {
+                    if (Rank(p.PriorityClass) >= Rank(target))
+                    {
+                        already++;
+                    }
+                    else
+                    {
+                        p.PriorityClass = target;
+                        raised++;
+                    }
+                }
+                catch
+                {
+                    failed++;
+                }
+                finally
+                {
+                    p.Dispose();
+                }
+            }
+
+            try { Process.LeaveDebugMode(); } catch { }
+            Console.WriteLine(string.Concat(
+                "<<<SILKWARP_PRIORITY:raised=", raised.ToString(),
+                ",already=", already.ToString(),
+                ",failed=", failed.ToString(), ">>>"));
             return 0;
         }
     }
@@ -990,6 +1104,11 @@ namespace SilkWarpWinHelper
             if (cmd == "track")
             {
                 return WindowTrackerHelper.RunTrack(args);
+            }
+
+            if (cmd == "priority")
+            {
+                return ProcessPriorityHelper.Run(args);
             }
 
             return 1;

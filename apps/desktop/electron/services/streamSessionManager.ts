@@ -34,8 +34,10 @@ import {
   normalizeWindowResolution,
   parseLossPercent,
   pickHostNativeDisplay,
+  resolvePacketSize,
   resolveStreamAppTarget,
   resolveTargetResolution,
+  shouldUseVSyncPacing,
   type StreamLinkQuality,
 } from "./streamOptions";
 import {
@@ -46,10 +48,26 @@ import {
   probeRemoteApolloPermission,
   spawnMoonlightStreamProcess,
 } from "./streamLauncher";
+import {
+  appendSessionRecord,
+  assessStreamQuality,
+  LineSplitter,
+  MoonlightStatsCollector,
+  summarizeSessionRecord,
+  type MoonlightVideoStats,
+  type StreamExitReason,
+  type StreamQualitySummary,
+  type StreamSessionRecord,
+} from "./streamStats";
 import { WindowTracker } from "./windowTracker";
 
 const RELOAD_DEBOUNCE_MS = 250;
 const PROCESS_EXIT_TIMEOUT_MS = 2000;
+/**
+ * How long a graceful stop (WM_CLOSE to the stream window) may take before the
+ * process is killed. Stays under the 2 s quit-cleanup window in main.ts.
+ */
+const GRACEFUL_EXIT_TIMEOUT_MS = 1500;
 const APPLIST_CACHE_TTL_MS = 5 * 60_000;
 /** How many finished/running transfers stay visible in the session bar. */
 const MAX_TRANSFER_TASKS = 12;
@@ -108,18 +126,32 @@ export class StreamSessionManager {
   private hostNativeResolutionCache = new Map<string, string>();
   private hostNativeRefreshHzCache = new Map<string, number>();
   private recoveryBitrateCapMbps: number | null = null;
+  /** Moonlight processes SilkWarp stopped itself (reload, new session, disconnect). */
+  private readonly stoppedChildren = new WeakSet<ChildProcess>();
+  /** Moonlight processes whose stream window appeared, so WM_CLOSE can reach them. */
+  private readonly windowedChildren = new WeakSet<ChildProcess>();
+  private readonly sessionLogDir: string;
+  private readonly onSessionRecorded: ((deviceId: string, summary: StreamQualitySummary) => void) | null;
 
   constructor(
     store: StateStore,
     onStateChange: (state: ActiveSessionState | null) => void,
     agentClient = new HostAgentClient(),
-    options: { clipboardAdapter?: ClipboardAdapter; refreshPeers?: () => Promise<PeerStatus[]> } = {},
+    options: {
+      clipboardAdapter?: ClipboardAdapter;
+      refreshPeers?: () => Promise<PeerStatus[]>;
+      /** Directory for `stream-sessions.jsonl`; empty disables the session log. */
+      sessionLogDir?: string;
+      onSessionRecorded?: (deviceId: string, summary: StreamQualitySummary) => void;
+    } = {},
   ) {
     this.store = store;
     this.onStateChange = onStateChange;
     this.agentClient = agentClient;
     this.clipboardAdapterOverride = options.clipboardAdapter ?? null;
     this.refreshPeersFn = options.refreshPeers ?? null;
+    this.sessionLogDir = options.sessionLogDir ?? "";
+    this.onSessionRecorded = options.onSessionRecorded ?? null;
 
     const savedResolutions = this.store.get().hostDisplayResolutions;
     if (savedResolutions && typeof savedResolutions === "object") {
@@ -185,17 +217,27 @@ export class StreamSessionManager {
     return this.floatingBar;
   }
 
+  /**
+   * Stops the running Moonlight process. When its stream window is known, the
+   * window gets WM_CLOSE first, so Moonlight ends the session on the host (no
+   * stale host session left to block the next connect) and prints its final
+   * video stats. The process is killed only if it does not exit in time.
+   */
   private async stopCurrentProcess(): Promise<void> {
-    this.tracker?.stop();
+    const tracker = this.tracker;
     this.tracker = null;
     const child = this.moonlight;
     this.moonlight = null;
-    if (child) {
-      await this.killChild(child, PROCESS_EXIT_TIMEOUT_MS);
-    }
+    const running = child !== null && child.exitCode === null && child.signalCode === null;
+    const wantGraceful = running && this.windowedChildren.has(child);
+    const closeRequested = tracker ? tracker.stop({ closeTarget: wantGraceful }) : false;
+    if (!child) return;
+    if (running) this.stoppedChildren.add(child);
+    const graceful = wantGraceful && closeRequested;
+    await this.killChild(child, graceful ? GRACEFUL_EXIT_TIMEOUT_MS : PROCESS_EXIT_TIMEOUT_MS, { graceful });
   }
 
-  private killChild(child: ChildProcess, timeoutMs: number): Promise<void> {
+  private killChild(child: ChildProcess, timeoutMs: number, options: { graceful?: boolean } = {}): Promise<void> {
     return new Promise((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null) {
         resolve();
@@ -219,6 +261,8 @@ export class StreamSessionManager {
       timer.unref?.();
       child.once("exit", finish);
       child.once("error", finish);
+      // A graceful stop already asked the window to close; kill only on timeout.
+      if (options.graceful) return;
       try {
         child.kill();
       } catch {
@@ -347,6 +391,21 @@ export class StreamSessionManager {
     );
     this.moonlight = child;
     this.stderrTail = [];
+    // Same derivation as buildMoonlightStreamArgs, captured for the session record.
+    const spawnedEffective = computeEffectivePreset(active.preset, active.routeType, linkQuality);
+    const spawnedConfig: StreamSessionRecord["config"] = {
+      resolution: spawnedEffective.resolution,
+      fps: spawnedEffective.fps,
+      bitrateMbps: spawnedEffective.bitrateMbps,
+      codec: spawnedEffective.codec,
+      yuv444: Boolean(spawnedEffective.yuv444),
+      displayMode: spawnedEffective.displayMode,
+      app: active.resolvedApp,
+      packetSize: resolvePacketSize(spawnedEffective, active.routeType, linkQuality),
+      vsyncPacing: shouldUseVSyncPacing(spawnedEffective, active.routeType, linkQuality),
+    };
+    const statsCollector = new MoonlightStatsCollector();
+    const stderrLines = new LineSplitter();
 
     const streamStartedAt = Date.now();
     let sawWindow = false;
@@ -373,14 +432,13 @@ export class StreamSessionManager {
     };
 
     child.stderr?.on("error", () => {});
-    child.stderr?.on("data", (chunk: Buffer) => {
-      const lines = chunk
-        .toString("utf-8")
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string | Buffer) => {
+      // Chunks do not respect line boundaries; the splitter keeps partial lines.
+      const lines = stderrLines.push(typeof chunk === "string" ? chunk : chunk.toString("utf-8"));
       if (lines.length === 0) return;
       for (const line of lines) {
+        statsCollector.push(line);
         if (/Received first video packet|Decoded frame with POC 0\/0/i.test(line)) {
           sawFirstVideoPacket = true;
           fireFirstReady();
@@ -403,6 +461,7 @@ export class StreamSessionManager {
           onRect: (rect) => {
             if (this.active !== active) return;
             sawWindow = true;
+            this.windowedChildren.add(child);
             fireFirstReady();
             active.windowRect = rect;
             this.floatingBar?.updateAnchor(rect);
@@ -493,6 +552,66 @@ export class StreamSessionManager {
     };
     child.on("exit", (code) => handleUnexpectedExit(code));
     child.on("error", () => handleUnexpectedExit(null));
+    // "close" fires after stderr is drained, so the final stats block is complete.
+    child.once("close", (code: number | null) => {
+      for (const line of stderrLines.flush()) statsCollector.push(line);
+      this.recordSessionEnd(child, active, {
+        startedAt: streamStartedAt,
+        exitCode: code,
+        fatalVideoError,
+        config: spawnedConfig,
+        stats: statsCollector.result(),
+      });
+    });
+  }
+
+  /**
+   * Appends the finished stream to the local session log and, for sessions long
+   * enough to be representative, stores a per-device quality summary.
+   */
+  private recordSessionEnd(
+    child: ChildProcess,
+    active: ActiveSessionState,
+    info: {
+      startedAt: number;
+      exitCode: number | null;
+      fatalVideoError: boolean;
+      config: StreamSessionRecord["config"];
+      stats: MoonlightVideoStats | null;
+    },
+  ): void {
+    try {
+      const exitReason: StreamExitReason = this.stoppedChildren.has(child)
+        ? "app_stopped"
+        : info.exitCode === 0 && !info.fatalVideoError
+          ? "user_closed"
+          : "unexpected";
+      const record: StreamSessionRecord = {
+        version: 1,
+        endedAt: new Date().toISOString(),
+        deviceId: active.device.id,
+        deviceName: active.device.name,
+        durationSec: Math.max(0, Math.round((Date.now() - info.startedAt) / 1000)),
+        exitReason,
+        exitCode: info.exitCode,
+        route: {
+          type: active.routeType,
+          tunnel: active.tunnelProto ?? "",
+          latencyMs: active.latencyMs,
+          lossPercent: active.lossPercent ?? null,
+        },
+        config: info.config,
+        stats: info.stats,
+        quality: info.stats ? assessStreamQuality(info.stats, { targetFps: info.config.fps }) : null,
+      };
+      if (this.sessionLogDir) appendSessionRecord(this.sessionLogDir, record);
+      const summary = summarizeSessionRecord(record);
+      if (!summary) return;
+      this.store.setStreamQualitySummary?.(record.deviceId, summary);
+      this.onSessionRecorded?.(record.deviceId, summary);
+    } catch {
+      // Diagnostics only: recording must never affect the session lifecycle.
+    }
   }
 
   attachAgentContext(
@@ -1553,9 +1672,10 @@ export class StreamSessionManager {
       this.stopClipboardSync();
       this.clearTransferTimers();
       this.transfers = [];
-      await this.stopCurrentProcess();
+      // Hide the session bar at once; a graceful stream stop can take a moment.
       this.floatingBar?.destroy();
       this.floatingBar = null;
+      await this.stopCurrentProcess();
       this.broadcast();
     } finally {
       this.closing = false;

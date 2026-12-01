@@ -15,6 +15,7 @@ import {
 } from "./apolloPermissions";
 import { configureRustDeskClient, findRustDeskExe } from "./hostManager";
 import { optimizeMoonlightIni } from "./moonlightIni";
+import { PRIORITY_ABOVE_NORMAL, raiseProcessPriority } from "./processPriority";
 import { buildMoonlightSpawnEnv, buildMoonlightStreamArgs, type StreamLinkQuality } from "./streamOptions";
 
 export type { ApolloAppEntry };
@@ -344,13 +345,16 @@ export function spawnMoonlightStreamProcess(
   }
   ensureOptimizedMoonlightIni();
   const args = buildMoonlightStreamArgs(meshIp, preset, routeType, resolvedApp, linkQuality);
-  return spawn(exe, args, {
+  const child = spawn(exe, args, {
     cwd: path.dirname(exe),
     env: buildMoonlightSpawnEnv(),
     detached: false,
     windowsHide: false,
     stdio: ["ignore", "ignore", "pipe"],
   });
+  // Decode/render must not lose the CPU to background apps on the client.
+  raiseProcessPriority(child.pid, PRIORITY_ABOVE_NORMAL);
+  return child;
 }
 
 export function launchMoonlightStream(
@@ -372,6 +376,7 @@ export function launchMoonlightStream(
     detached: true,
     stdio: "ignore",
   });
+  raiseProcessPriority(child.pid, PRIORITY_ABOVE_NORMAL);
   child.unref();
 }
 

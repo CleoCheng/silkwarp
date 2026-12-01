@@ -235,7 +235,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.4.0",
+  appVersion: "3.4.1",
   authenticated: false,
   user: null,
   bootstrap: null,
@@ -325,6 +325,7 @@ let previewState: AppRuntimeState = {
   },
   devices: PREVIEW_DEVICES,
   lastPairLogs: [],
+  streamQuality: {},
 };
 
 const previewFallback: SilkWarpBridge = {

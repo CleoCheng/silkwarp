@@ -757,6 +757,74 @@ export async function setHostMasterMute(muted: boolean): Promise<boolean> {
   }
 }
 
+/** Process names whose priority SilkWarp may raise (data-plane processes only). */
+export const PRIORITY_BOOST_ALLOWED_NAMES = ["easytier-core"] as const;
+export type PriorityBoostTarget = "normal" | "abovenormal" | "high";
+
+const PRIORITY_MARKER_PATTERN = /<<<SILKWARP_PRIORITY:raised=(\d+),already=(\d+),failed=(\d+)>>>/i;
+
+export interface PriorityBoostResult {
+  raised: number;
+  already: number;
+  failed: number;
+}
+
+export function parsePriorityMarker(output: string): PriorityBoostResult | null {
+  const match = PRIORITY_MARKER_PATTERN.exec(String(output || ""));
+  if (!match) return null;
+  return {
+    raised: Number(match[1]) || 0,
+    already: Number(match[2]) || 0,
+    failed: Number(match[3]) || 0,
+  };
+}
+
+/**
+ * Builds the PowerShell fallback used when the native helper is missing. It
+ * only ever raises the class (never lowers it) and enables SeDebugPrivilege so
+ * an elevated caller can adjust the SYSTEM-owned boot-task process.
+ */
+export function buildRaisePriorityScript(processName: string, target: PriorityBoostTarget): string {
+  const targetClass = target === "high" ? "High" : target === "abovenormal" ? "AboveNormal" : "Normal";
+  return String.raw`
+$ErrorActionPreference = 'SilentlyContinue'
+$rank = @{ 'Idle' = 0; 'BelowNormal' = 1; 'Normal' = 2; 'AboveNormal' = 3; 'High' = 4; 'RealTime' = 5 }
+try { [System.Diagnostics.Process]::EnterDebugMode() } catch {}
+$raised = 0; $already = 0; $failed = 0
+foreach ($p in @(Get-Process -Name '${processName}' -ErrorAction SilentlyContinue)) {
+    try {
+        if ($rank[[string]$p.PriorityClass] -ge $rank['${targetClass}']) { $already++ }
+        else { $p.PriorityClass = '${targetClass}'; $raised++ }
+    } catch { $failed++ }
+}
+Write-Output ("<<<SILKWARP_PRIORITY:raised={0},already={1},failed={2}>>>" -f $raised, $already, $failed)
+`;
+}
+
+/**
+ * Raises the priority class of every running process with `processName` to at
+ * least `target`. Needs an elevated caller for SYSTEM-owned processes; returns
+ * `null` when the name is not allow-listed or both execution paths fail.
+ */
+export async function raiseProcessPriorityByName(
+  processName: string,
+  target: PriorityBoostTarget = "abovenormal",
+): Promise<PriorityBoostResult | null> {
+  if (process.platform !== "win32") return null;
+  const name = String(processName || "").trim().replace(/\.exe$/i, "");
+  if (!(PRIORITY_BOOST_ALLOWED_NAMES as readonly string[]).includes(name.toLowerCase())) {
+    return null;
+  }
+  const helperOutput = await runWinHelper(["priority", name, target], 5000);
+  const fromHelper = helperOutput !== null ? parsePriorityMarker(helperOutput) : null;
+  if (fromHelper) return fromHelper;
+  try {
+    return parsePriorityMarker(await runEncodedPowerShell(buildRaisePriorityScript(name, target), 10000));
+  } catch {
+    return null;
+  }
+}
+
 function interpretActionOutput(action: SystemActionType, output: string): { ok: boolean; message: string } {
   if (action === "sas") {
     if (output.includes(SAS_OK_MARKER)) {

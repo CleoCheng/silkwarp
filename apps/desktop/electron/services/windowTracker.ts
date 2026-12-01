@@ -249,6 +249,11 @@ while (-not $exited) {
             if ($hwnd -ne [IntPtr]::Zero) { [void][SwWin32]::SetForegroundWindow($hwnd) }
             continue
         }
+        if ($upper -eq 'CLOSE') {
+            # WM_CLOSE: Moonlight ends the stream itself (host stops sending, stats get logged).
+            if ($hwnd -ne [IntPtr]::Zero) { [void][SwWin32]::PostMessageW($hwnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) }
+            continue
+        }
         if ($upper.StartsWith('HOTKEY:')) {
             $action = $upper.Substring(7).Trim()
             if ($hwnd -ne [IntPtr]::Zero) {
@@ -447,17 +452,20 @@ export class WindowTracker {
     this.writeCommand("FOCUS");
   }
 
-  private safeWriteStdin(child: ChildProcess | null, payload: string, endAfter = false): void {
-    if (!child || child.killed || child.exitCode !== null || child.signalCode !== null) return;
+  /** Returns true when the payload was handed to a live helper's stdin. */
+  private safeWriteStdin(child: ChildProcess | null, payload: string, endAfter = false): boolean {
+    if (!child || child.killed || child.exitCode !== null || child.signalCode !== null) return false;
     const stdin = child.stdin;
-    if (!stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) return;
+    if (!stdin || stdin.destroyed || stdin.writableEnded || !stdin.writable) return false;
     try {
       stdin.write(payload, () => {});
       if (endAfter && !stdin.destroyed && !stdin.writableEnded) {
         stdin.end();
       }
+      return true;
     } catch {
       // helper already gone; async pipe errors are also swallowed on stdin error listener
+      return false;
     }
   }
 
@@ -466,16 +474,22 @@ export class WindowTracker {
     this.safeWriteStdin(this.child, `${cmd}\n`, false);
   }
 
-  stop(): void {
-    if (this.stopped) return;
+  /**
+   * Stops tracking. With `closeTarget`, the helper first posts WM_CLOSE to the
+   * tracked window so Moonlight can end the stream gracefully; the caller still
+   * owns waiting for (and, if needed, killing) the target process. Returns true
+   * only when a close request reached a live helper.
+   */
+  stop(options: { closeTarget?: boolean } = {}): boolean {
+    if (this.stopped) return false;
     this.stopped = true;
     this.exitNotified = true;
 
     const child = this.child;
     this.child = null;
-    if (!child) return;
+    if (!child) return false;
 
-    this.safeWriteStdin(child, "QUIT\n", true);
+    const delivered = this.safeWriteStdin(child, options.closeTarget ? "CLOSE\nQUIT\n" : "QUIT\n", true);
     child.stdout?.removeAllListeners("data");
     child.removeAllListeners("exit");
     child.removeAllListeners("error");
@@ -491,5 +505,6 @@ export class WindowTracker {
       }
     }, 400);
     killTimer.unref?.();
+    return Boolean(options.closeTarget) && delivered;
   }
 }

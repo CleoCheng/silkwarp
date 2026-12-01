@@ -12,6 +12,7 @@ import {
   selectEasyTierPeers,
 } from "./easytierConfig";
 import { type EasyTierNodeDiagnostics, parseEasyTierNodeInfo } from "./networkDiagnostics";
+import { PRIORITY_ABOVE_NORMAL, raiseProcessPriority } from "./processPriority";
 import {
   BOOT_TUNNEL_BIN_DIR,
   BOOT_TUNNEL_CONFIG_PATH,
@@ -188,6 +189,9 @@ export class EasyTierManager {
       { cwd: dir, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
     );
     this.proc = child;
+    // Every stream packet passes through easytier-core; keep it ahead of
+    // normal-priority work on busy machines.
+    raiseProcessPriority(child.pid, PRIORITY_ABOVE_NORMAL);
     child.stdout?.on("error", () => {});
     child.stderr?.on("error", () => {});
     child.stdout?.resume();

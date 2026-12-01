@@ -23,6 +23,8 @@ import {
   ensureApolloCredentials,
   ensureApolloServiceRunning,
   ensureApolloStreamingTuning,
+  ensureAutoStartTaskTuned,
+  ensureEasyTierDataPlanePriority,
   ensureMoonlightConfigWritable,
   getApolloOutputName,
   grantAllApolloClientPermissions,
@@ -49,6 +51,7 @@ import {
   setHostMasterMute,
 } from "./services/hostSystemControl";
 import { PrivacyScreenManager } from "./services/privacyScreenManager";
+import { ensureSelfPriorityAtLeastNormal } from "./services/processPriority";
 import { StateStore } from "./services/store";
 import { StreamSessionManager } from "./services/streamSessionManager";
 import { normalizeStreamPreset, parseLossPercent, type StreamLinkQuality } from "./services/streamOptions";
@@ -85,6 +88,11 @@ import type {
 } from "./types";
 
 const execFileAsync = promisify(execFile);
+
+// Logon tasks from older builds start SilkWarp in BELOW_NORMAL, and Chromium,
+// Moonlight and EasyTier children inherit it. Lift the app back to NORMAL before
+// any child process is spawned.
+ensureSelfPriorityAtLeastNormal();
 
 process.on("uncaughtException", (err: NodeJS.ErrnoException) => {
   if (err && (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED")) {
@@ -172,7 +180,12 @@ const sessionManager = new StreamSessionManager(
     }
   },
   undefined,
-  { refreshPeers: () => easyTier.refreshPeers() },
+  {
+    refreshPeers: () => easyTier.refreshPeers(),
+    sessionLogDir: app.getPath("userData"),
+    // A finished stream updates the device card's last-session quality.
+    onSessionRecorded: () => emitState(),
+  },
 );
 
 function syncSessionGlobalShortcuts(active: boolean): void {
@@ -225,6 +238,7 @@ let provisionStage: ProvisionStage = "idle";
 let provisionMessage = "";
 let apolloAuthReady = false;
 let apolloTuningSynced = false;
+let schedulerTasksTuned = false;
 let autoHealExhausted = false;
 let provisionInFlight: Promise<void> | null = null;
 const activePairReqIds = new Set<string>();
@@ -543,6 +557,7 @@ function buildRuntimeState(): AppRuntimeState {
     },
     devices: devicesCache,
     lastPairLogs: [...pairLogs],
+    streamQuality: s.streamQualityByDevice,
   };
 }
 
@@ -778,6 +793,16 @@ async function runSyncAllPass(opts: SyncAllOptions = {}): Promise<void> {
       hostInfoCache.isElevated
     ) {
       await restartBootTunnelTask(true);
+    }
+
+    // One-shot per run: lift the EasyTier data plane to ABOVE_NORMAL and repair
+    // logon/boot tasks registered by older builds (BELOW_NORMAL, battery stop).
+    if (hostInfoCache.isElevated && easyTier.getStatus().running && !schedulerTasksTuned) {
+      schedulerTasksTuned = true;
+      void ensureEasyTierDataPlanePriority(true).catch(() => null);
+      if (s.autoStart) {
+        void ensureAutoStartTaskTuned(true).catch(() => false);
+      }
     }
 
     if (hostInfoCache.rustdeskInstalled) {

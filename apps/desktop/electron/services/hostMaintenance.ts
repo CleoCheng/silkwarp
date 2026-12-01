@@ -15,6 +15,135 @@ export const BOOT_TUNNEL_PROGRAM_DATA_DIR = "C:\\ProgramData\\SilkWarp";
 export const BOOT_TUNNEL_BIN_DIR = "C:\\ProgramData\\SilkWarp\\easytier";
 export const BOOT_TUNNEL_CONFIG_PATH = "C:\\ProgramData\\SilkWarp\\easytier.toml";
 
+/**
+ * Task Scheduler priority for the boot-time EasyTier task.
+ *
+ * Without an explicit `<Priority>` element Task Scheduler uses 7, which starts
+ * `easytier-core.exe` in BELOW_NORMAL_PRIORITY_CLASS. Every video, audio and
+ * input packet of a stream passes through that process, so any normal-priority
+ * load on the host (a game, a build, a browser) can delay packet forwarding and
+ * show up as stutter. 2 maps to ABOVE_NORMAL_PRIORITY_CLASS.
+ */
+export const BOOT_TUNNEL_TASK_PRIORITY = 2;
+
+/** Task Scheduler's implicit priority when a task XML omits `<Priority>`. */
+const TASK_SCHEDULER_DEFAULT_PRIORITY = 7;
+
+/**
+ * Reads `<Priority>` from `schtasks /Query /XML` output. Exported task XML
+ * omits default values, so a valid `<Settings>` block without `<Priority>`
+ * means the default (7). Returns `null` when the text is not a task XML.
+ * NUL bytes are stripped first so UTF-16 output decoded as Latin-1 still parses.
+ */
+export function parseTaskPriorityFromXml(xmlText: string): number | null {
+  const text = String(xmlText || "").replace(/\u0000/g, "");
+  if (!/<Settings>/i.test(text)) return null;
+  const match = /<Priority>\s*(\d+)\s*<\/Priority>/i.exec(text);
+  if (!match) return TASK_SCHEDULER_DEFAULT_PRIORITY;
+  const value = Number.parseInt(match[1], 10);
+  return Number.isFinite(value) ? value : null;
+}
+
+/**
+ * True when the registered task runs below the desired priority. Lower numbers
+ * mean higher priority, and a task an admin already raised (0/1) is left alone.
+ */
+export function bootTaskNeedsPriorityUpgrade(currentPriority: number | null): boolean {
+  return currentPriority !== null && currentPriority > BOOT_TUNNEL_TASK_PRIORITY;
+}
+
+export const AUTO_START_TASK_NAME = "SilkWarpAutoStart";
+/** 4 = NORMAL_PRIORITY_CLASS, the same class a manual Start-menu launch gets. */
+export const AUTO_START_TASK_PRIORITY = 4;
+
+export interface ScheduledTaskSettingsSummary {
+  priority: number;
+  disallowStartOnBatteries: boolean;
+  stopOnBatteries: boolean;
+  executionTimeLimit: string;
+}
+
+function readXmlBool(text: string, tag: string, fallback: boolean): boolean {
+  const match = new RegExp(`<${tag}>\\s*(true|false)\\s*</${tag}>`, "i").exec(text);
+  return match ? match[1].toLowerCase() === "true" : fallback;
+}
+
+/**
+ * Summarizes the `<Settings>` of a `schtasks /Query /XML` dump, applying Task
+ * Scheduler's runtime defaults for omitted elements: priority 7, battery
+ * start/stop restrictions on, and a 72-hour execution limit.
+ */
+export function parseScheduledTaskSettings(xmlText: string): ScheduledTaskSettingsSummary | null {
+  const text = String(xmlText || "").replace(/\u0000/g, "");
+  const priority = parseTaskPriorityFromXml(text);
+  if (priority === null) return null;
+  const limit = /<ExecutionTimeLimit>\s*([^<\s]+)\s*<\/ExecutionTimeLimit>/i.exec(text);
+  return {
+    priority,
+    disallowStartOnBatteries: readXmlBool(text, "DisallowStartIfOnBatteries", true),
+    stopOnBatteries: readXmlBool(text, "StopIfGoingOnBatteries", true),
+    executionTimeLimit: limit ? limit[1].toUpperCase() : "PT72H",
+  };
+}
+
+/**
+ * The logon task created by `schtasks /SC ONLOGON` (builds <= 3.4) starts
+ * SilkWarp below normal priority, refuses to start on battery, kills the app
+ * when a laptop unplugs, and stops it after 72 hours. Any of those needs a
+ * re-registration.
+ */
+export function autoStartTaskNeedsUpgrade(settings: ScheduledTaskSettingsSummary | null): boolean {
+  if (!settings) return false;
+  return (
+    settings.priority > 6 ||
+    settings.disallowStartOnBatteries ||
+    settings.stopOnBatteries ||
+    settings.executionTimeLimit !== "PT0S"
+  );
+}
+
+/**
+ * Task Scheduler 1.2 XML for the per-user logon auto-start of SilkWarp with
+ * elevated rights, NORMAL priority, no battery restrictions and no time limit.
+ */
+export function buildAutoStartTaskXml(exePath: string, userId: string): string {
+  const escapedExe = xmlEscape(exePath);
+  const escapedUser = xmlEscape(userId);
+  return [
+    `<?xml version="1.0" encoding="UTF-16"?>`,
+    `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">`,
+    `  <Triggers>`,
+    `    <LogonTrigger>`,
+    `      <Enabled>true</Enabled>`,
+    `      <UserId>${escapedUser}</UserId>`,
+    `    </LogonTrigger>`,
+    `  </Triggers>`,
+    `  <Principals>`,
+    `    <Principal id="Author">`,
+    `      <UserId>${escapedUser}</UserId>`,
+    `      <LogonType>InteractiveToken</LogonType>`,
+    `      <RunLevel>HighestAvailable</RunLevel>`,
+    `    </Principal>`,
+    `  </Principals>`,
+    `  <Settings>`,
+    `    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>`,
+    `    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>`,
+    `    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>`,
+    `    <AllowHardTerminate>true</AllowHardTerminate>`,
+    `    <AllowStartOnDemand>true</AllowStartOnDemand>`,
+    `    <Enabled>true</Enabled>`,
+    `    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`,
+    `    <Priority>${AUTO_START_TASK_PRIORITY}</Priority>`,
+    `  </Settings>`,
+    `  <Actions Context="Author">`,
+    `    <Exec>`,
+    `      <Command>${escapedExe}</Command>`,
+    `    </Exec>`,
+    `  </Actions>`,
+    `</Task>`,
+  ].join("\r\n");
+}
+
 export interface FirewallRegQueryResult {
   parsed: boolean;
   configured: boolean;
@@ -188,6 +317,7 @@ export function buildEasyTierBootTaskXml(
     `    <Enabled>true</Enabled>`,
     `    <Hidden>true</Hidden>`,
     `    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`,
+    `    <Priority>${BOOT_TUNNEL_TASK_PRIORITY}</Priority>`,
     `    <RestartOnFailure>`,
     `      <Interval>PT1M</Interval>`,
     `      <Count>999</Count>`,

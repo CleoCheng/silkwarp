@@ -313,6 +313,7 @@ export default function App() {
             devices={state.devices}
             selfDeviceId={state.settings.deviceId}
             preset={state.settings.preset}
+            streamQuality={state.streamQuality}
             onUpdatePreset={async (p) => setState(await bridge.updatePreset(p))}
             onConnect={(d, opts) => bridge.connectDevice(d, opts)}
             onStream={(d, opts) => bridge.streamDevice(d, opts)}

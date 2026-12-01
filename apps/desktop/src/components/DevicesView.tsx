@@ -28,6 +28,7 @@ import type {
   RemoteFileListing,
   ResolutionMode,
   StreamPreset,
+  StreamQualitySummary,
   TransferTaskItem,
 } from "../../electron/types";
 import type { ConnectOptions } from "../../electron/preload";
@@ -55,10 +56,27 @@ function formatConnectRoute(routeType?: string, latencyMs?: number | null): stri
   return latencyMs != null ? `${base} · ${Math.round(latencyMs)}ms` : base;
 }
 
+const QUALITY_BADGES: Record<StreamQualitySummary["level"], { label: string; className: string }> = {
+  good: { label: "流畅", className: "text-emerald-300" },
+  fair: { label: "一般", className: "text-amber-300" },
+  poor: { label: "卡顿", className: "text-rose-300" },
+};
+
+/** Measured numbers for the device card: frame drops, network RTT, decode time. */
+function formatQualityDetail(q: StreamQualitySummary): string {
+  const drop = (q.networkDropPercent ?? 0) + (q.jitterDropPercent ?? 0);
+  const parts = [`丢帧 ${drop.toFixed(1)}%`];
+  if (q.networkLatencyMs != null) parts.push(`网络 ${Math.round(q.networkLatencyMs)} ms`);
+  if (q.decodeMs != null) parts.push(`解码 ${q.decodeMs.toFixed(1)} ms`);
+  return parts.join(" · ");
+}
+
 interface DevicesViewProps {
   devices: DeviceInfo[];
   selfDeviceId: string;
   preset: StreamPreset;
+  /** Last measured stream quality per device id. */
+  streamQuality?: Record<string, StreamQualitySummary>;
   onUpdatePreset: (preset: StreamPreset) => Promise<void>;
   onConnect: (device: DeviceInfo, opts?: ConnectOptions) => Promise<ConnectDeviceResult>;
   onStream: (device: DeviceInfo, opts?: ConnectOptions) => Promise<ConnectDeviceResult>;
@@ -95,6 +113,7 @@ export function DevicesView({
   devices,
   selfDeviceId,
   preset,
+  streamQuality,
   onUpdatePreset,
   onConnect,
   onStream,
@@ -700,6 +719,8 @@ export function DevicesView({
           {devices.map((d) => {
             const isSelf = d.id === selfDeviceId;
             const isBusy = connectingId === d.id;
+            const lastQuality = streamQuality?.[d.id];
+            const qualityBadge = lastQuality ? QUALITY_BADGES[lastQuality.level] : undefined;
             const statusLabel = !d.online
               ? "离线"
               : d.apollo_ready
@@ -771,6 +792,25 @@ export function DevicesView({
                         {d.latency_ms != null ? ` · ${d.latency_ms.toFixed(1)} ms` : ""}
                       </span>
                     </div>
+                    {lastQuality && qualityBadge && (
+                      <div
+                        className="flex items-center justify-between gap-2 text-slate-300"
+                        title={
+                          Array.isArray(lastQuality.reasons) && lastQuality.reasons.length > 0
+                            ? lastQuality.reasons.join("；")
+                            : undefined
+                        }
+                      >
+                        <span className="text-slate-400 shrink-0 whitespace-nowrap">上次远控</span>
+                        <span className="min-w-0 truncate text-right">
+                          <span className={`font-medium ${qualityBadge.className}`}>{qualityBadge.label}</span>
+                          <span className="text-slate-400"> · {formatQualityDetail(lastQuality)}</span>
+                        </span>
+                      </div>
+                    )}
+                    {lastQuality && qualityBadge && lastQuality.level !== "good" && lastQuality.hint && (
+                      <p className="text-[11px] leading-relaxed text-amber-200/90">{lastQuality.hint}</p>
+                    )}
                   </div>
                 </div>
 

@@ -5,6 +5,7 @@ import type {
   NetworkDiagnosticsReport,
   PeerDiagnosticItem,
 } from "./services/networkDiagnostics";
+import type { StreamQualitySummary } from "./services/streamStats";
 import type { ClipboardKind, RemoteFileEntry, RemoteRootDir } from "./services/transferValidation";
 import type {
   UpdateCheckResult,
@@ -32,6 +33,7 @@ export type {
   UpdateDownloadResult,
   UpdateReleaseInfo,
 } from "./services/updateLogic";
+export type { StreamQualityLevel, StreamQualitySummary } from "./services/streamStats";
 
 export interface UserInfo {
   id: string;
@@ -291,4 +293,6 @@ export interface AppRuntimeState {
   host: HostHardwareInfo;
   devices: DeviceInfo[];
   lastPairLogs: string[];
+  /** Last measured stream quality per device id (sessions of 15 s or longer). */
+  streamQuality: Record<string, StreamQualitySummary>;
 }

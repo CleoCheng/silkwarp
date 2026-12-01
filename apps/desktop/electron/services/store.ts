@@ -6,6 +6,7 @@ import type { AppSettings, StreamPreset, UserInfo } from "../types";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
 import { serializeStateIfChanged } from "./hostMaintenance";
 import { DEFAULT_STREAM_PRESET, normalizeStreamPreset } from "./streamOptions";
+import type { StreamQualitySummary } from "./streamStats";
 
 export interface ExternalAppConfig {
   apiUrl?: string;
@@ -32,6 +33,8 @@ export interface PersistedState {
   savedDevicePasswords: Record<string, string>;
   hostDisplayResolutions: Record<string, string>;
   hostDisplayRefreshRates: Record<string, number>;
+  /** Last measured stream quality per device id, shown on the device cards. */
+  streamQualityByDevice: Record<string, StreamQualitySummary>;
 }
 
 function normalizeApiUrl(raw: unknown): string {
@@ -112,6 +115,7 @@ export class StateStore {
       savedDevicePasswords: {},
       hostDisplayResolutions: {},
       hostDisplayRefreshRates: {},
+      streamQualityByDevice: {},
     };
     try {
       if (!fs.existsSync(this.filePath)) {
@@ -149,6 +153,12 @@ export class StateStore {
           typeof parsed.hostDisplayRefreshRates === "object" &&
           !Array.isArray(parsed.hostDisplayRefreshRates)
             ? parsed.hostDisplayRefreshRates
+            : {},
+        streamQualityByDevice:
+          parsed.streamQualityByDevice &&
+          typeof parsed.streamQualityByDevice === "object" &&
+          !Array.isArray(parsed.streamQualityByDevice)
+            ? parsed.streamQualityByDevice
             : {},
       };
       let needsSync = false;
@@ -282,6 +292,17 @@ export class StateStore {
       hostDisplayRefreshRates: {
         ...this.state.hostDisplayRefreshRates,
         [deviceId]: rounded,
+      },
+    });
+  }
+
+  /** Stores the latest measured stream quality for a device. */
+  setStreamQualitySummary(deviceId: string, summary: StreamQualitySummary): void {
+    if (!deviceId || !summary) return;
+    this.update({
+      streamQualityByDevice: {
+        ...this.state.streamQualityByDevice,
+        [deviceId]: summary,
       },
     });
   }

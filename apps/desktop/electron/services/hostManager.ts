@@ -14,14 +14,22 @@ import { ensureProgramDataEasyTierBinaries, renderEasyTierConfig, resolveEasyTie
 import { ensureOptimizedMoonlightIni, getMoonlightConfigDir } from "./streamLauncher";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
 import {
+  AUTO_START_TASK_NAME,
+  BOOT_TUNNEL_BIN_DIR,
   BOOT_TUNNEL_CONFIG_PATH,
   BOOT_TUNNEL_PROGRAM_DATA_DIR,
   BOOT_TUNNEL_TASK_NAME,
   REQUIRED_FIREWALL_RULES,
+  autoStartTaskNeedsUpgrade,
+  bootTaskNeedsPriorityUpgrade,
+  buildAutoStartTaskXml,
   buildEasyTierBootTaskXml,
   parseFirewallRulesFromRegQuery,
+  parseScheduledTaskSettings,
+  parseTaskPriorityFromXml,
   parseUuRemoteFromTasklist,
 } from "./hostMaintenance";
+import { type PriorityBoostResult, raiseProcessPriorityByName } from "./hostSystemControl";
 
 const execFileAsync = promisify(execFile);
 
@@ -427,6 +435,12 @@ export async function configureBootTunnelTask(
     return false;
   }
 
+  await registerBootTunnelTask(bootCore, binDir);
+  bootTunnelCache = { configured: true, checkedAt: Date.now() };
+  return true;
+}
+
+async function registerBootTunnelTask(bootCore: string, binDir: string): Promise<void> {
   const xml = buildEasyTierBootTaskXml(bootCore, BOOT_TUNNEL_CONFIG_PATH, binDir);
   const tmpXmlPath = path.join(os.tmpdir(), `silkwarp-boot-${process.pid}-${Date.now()}.xml`);
   try {
@@ -437,8 +451,6 @@ export async function configureBootTunnelTask(
       ["/Create", "/TN", BOOT_TUNNEL_TASK_NAME, "/XML", tmpXmlPath, "/F"],
       { timeout: 8000, windowsHide: true },
     );
-    bootTunnelCache = { configured: true, checkedAt: Date.now() };
-    return true;
   } finally {
     try {
       if (fs.existsSync(tmpXmlPath)) fs.unlinkSync(tmpXmlPath);
@@ -446,6 +458,53 @@ export async function configureBootTunnelTask(
       // ignore temp cleanup errors
     }
   }
+}
+
+/** Decodes `schtasks /XML` stdout whether the console emitted UTF-16LE or a single-byte code page. */
+function decodeSchtasksOutput(stdout: Buffer | string): string {
+  if (typeof stdout === "string") return stdout;
+  const looksUtf16 =
+    (stdout.length >= 2 && stdout[0] === 0xff && stdout[1] === 0xfe) ||
+    (stdout.length >= 4 && stdout[1] === 0x00 && stdout[3] === 0x00);
+  return looksUtf16 ? stdout.toString("utf16le") : stdout.toString("latin1");
+}
+
+/**
+ * Brings the EasyTier data plane up to ABOVE_NORMAL priority on hosts:
+ * 1. Re-registers a boot task created by older builds (implicit priority 7 =
+ *    BELOW_NORMAL) so future boots start at the new priority. The running task
+ *    instance and its config are left untouched.
+ * 2. Raises the already-running `easytier-core.exe` in place, so the fix takes
+ *    effect without restarting the tunnel or dropping an active stream.
+ */
+export async function ensureEasyTierDataPlanePriority(
+  isElevated: boolean,
+): Promise<{ taskUpgraded: boolean; processes: PriorityBoostResult | null }> {
+  if (process.platform !== "win32" || !isElevated) {
+    return { taskUpgraded: false, processes: null };
+  }
+
+  let taskUpgraded = false;
+  if (await checkBootTunnelConfigured()) {
+    try {
+      const { stdout } = await execFileAsync("schtasks", ["/Query", "/TN", BOOT_TUNNEL_TASK_NAME, "/XML"], {
+        timeout: 5000,
+        windowsHide: true,
+        encoding: "buffer",
+      });
+      const currentPriority = parseTaskPriorityFromXml(decodeSchtasksOutput(stdout));
+      const bootCore = path.join(BOOT_TUNNEL_BIN_DIR, "easytier-core.exe");
+      if (bootTaskNeedsPriorityUpgrade(currentPriority) && fs.existsSync(bootCore)) {
+        await registerBootTunnelTask(bootCore, BOOT_TUNNEL_BIN_DIR);
+        taskUpgraded = true;
+      }
+    } catch {
+      // Query/registration failures keep the existing task; the in-place boost below still applies.
+    }
+  }
+
+  const processes = await raiseProcessPriorityByName("easytier-core", "abovenormal").catch(() => null);
+  return { taskUpgraded, processes };
 }
 
 export async function restartBootTunnelTask(isElevated: boolean): Promise<void> {
@@ -599,9 +658,13 @@ export async function configureAutoStartTask(
   if (isElevated) {
     await configureBootTunnelTask(enable, true, cfg).catch(() => {});
   }
-  const taskName = "SilkWarpAutoStart";
+  const taskName = AUTO_START_TASK_NAME;
   if (isElevated) {
     if (enable) {
+      if (await registerAutoStartTaskXml().catch(() => false)) {
+        app.setLoginItemSettings({ openAtLogin: false });
+        return;
+      }
       try {
         await execFileAsync(
           "schtasks",
@@ -624,6 +687,58 @@ export async function configureAutoStartTask(
     }
   }
   app.setLoginItemSettings({ openAtLogin: enable });
+}
+
+function currentTaskUserId(): string {
+  const user = (process.env.USERNAME || "").trim();
+  if (!user) return "";
+  const domain = (process.env.USERDOMAIN || "").trim();
+  return domain ? `${domain}\\${user}` : user;
+}
+
+async function registerAutoStartTaskXml(): Promise<boolean> {
+  const userId = currentTaskUserId();
+  if (!userId) return false;
+  const xml = buildAutoStartTaskXml(process.execPath, userId);
+  const tmpXmlPath = path.join(os.tmpdir(), `silkwarp-autostart-${process.pid}-${Date.now()}.xml`);
+  try {
+    fs.writeFileSync(tmpXmlPath, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml, "utf16le")]));
+    await execFileAsync("schtasks", ["/Create", "/TN", AUTO_START_TASK_NAME, "/XML", tmpXmlPath, "/F"], {
+      timeout: 8000,
+      windowsHide: true,
+    });
+    return true;
+  } finally {
+    try {
+      if (fs.existsSync(tmpXmlPath)) fs.unlinkSync(tmpXmlPath);
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
+}
+
+/**
+ * Re-registers a logon task left by older builds (BELOW_NORMAL priority,
+ * battery stop, 72 h limit). Only touches an existing SilkWarp task that
+ * already points at this executable, and only from an elevated, packaged run.
+ */
+export async function ensureAutoStartTaskTuned(isElevated: boolean): Promise<boolean> {
+  if (process.platform !== "win32" || !isElevated || !app.isPackaged) return false;
+  let xmlText = "";
+  try {
+    const { stdout } = await execFileAsync("schtasks", ["/Query", "/TN", AUTO_START_TASK_NAME, "/XML"], {
+      timeout: 5000,
+      windowsHide: true,
+      encoding: "buffer",
+    });
+    xmlText = decodeSchtasksOutput(stdout);
+  } catch {
+    return false; // task not registered
+  }
+  const exeName = path.basename(process.execPath).toLowerCase();
+  if (!xmlText.replace(/\u0000/g, "").toLowerCase().includes(exeName)) return false;
+  if (!autoStartTaskNeedsUpgrade(parseScheduledTaskSettings(xmlText))) return false;
+  return registerAutoStartTaskXml().catch(() => false);
 }
 
 export function configureRustDeskClient(cfg: BootstrapConfig): string[] {
