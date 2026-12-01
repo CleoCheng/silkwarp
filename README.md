@@ -31,7 +31,10 @@ silkwarp/
 │   ├── deploy-control-plane-aliyun.sh     # 控制中心与 Nginx 片段部署脚本
 │   ├── deploy-rustdesk-api-aliyun.sh      # RustDesk API + Nginx HTTPS 部署脚本
 │   ├── deploy-relay-r720.sh               # Tier 2 中继枢纽 + WOL 网关部署脚本
+│   ├── export-private-config.ps1          # 旧电脑导出加密的私有配置迁移包
+│   ├── import-private-config.ps1          # 新电脑导入迁移包（只写入被 git 忽略的路径）
 │   ├── prepare-desktop-assets.ps1         # 下载/准备桌面端内置第三方运行时资源
+│   ├── private-bundle-common.ps1          # 迁移包加解密公共函数
 │   ├── push-r720-relay.ps1                # 推送环境配置与密钥并远程部署中继节点
 │   ├── setup-windows-host.ps1             # Windows 被控端命令行初始化脚本
 │   ├── setup-windows-client.ps1           # Windows 主控端命令行配置生成脚本
@@ -56,7 +59,15 @@ silkwarp/
    ```
 
 2. **恢复本地配置文件（git-ignored）**
-   - 从你的旧电脑复制仓库根目录的 **`silkwarp.config.json`** 到新电脑仓库根目录（或复制模板后填入你的服务器地址）：
+   - 推荐用加密迁移包一次搬完旧电脑上被忽略的私有文件：`silkwarp.config.json`、`secrets/`、`.env*`、本地服务器文档、桌面端外置配置和 git 身份，可选 `~/.ssh`。迁移包不含依赖、构建产物和每台设备各自的登录状态。
+     ```powershell
+     # 旧电脑（仓库根目录，先 git pull）：生成加密包，默认放在桌面
+     powershell -ExecutionPolicy Bypass -File .\scripts\export-private-config.ps1 -IncludeSsh
+     # 新电脑：先预览再导入。已存在且内容不同的文件默认保留，加 -Force 覆盖前会先备份
+     powershell -ExecutionPolicy Bypass -File .\scripts\import-private-config.ps1 -Bundle <加密包路径> -ListOnly
+     powershell -ExecutionPolicy Bypass -File .\scripts\import-private-config.ps1 -Bundle <加密包路径>
+     ```
+   - 也可以手动从旧电脑复制仓库根目录的 **`silkwarp.config.json`** 到新电脑仓库根目录（或复制模板后填入你的服务器地址）：
      ```bash
      cp silkwarp.config.example.json silkwarp.config.json
      ```

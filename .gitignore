@@ -13,6 +13,7 @@ Thumbs.db
 *.key
 *.crt
 secrets/
+*.swpriv
 silkwarp.config.json
 apps/desktop/silkwarp.config.json
 *.local.json
