@@ -17,6 +17,7 @@ secrets/
 silkwarp.config.json
 apps/desktop/silkwarp.config.json
 *.local.json
+*.local.md
 *服务器信息*.txt
 *access*.txt
 *.xlsx
