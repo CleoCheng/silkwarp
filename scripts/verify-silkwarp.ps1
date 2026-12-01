@@ -101,10 +101,10 @@ foreach ($t in $Targets) {
 }
 
 Write-Host "`n[3] Local EasyTier Mesh Status:"
-$CliCandidates = @(
+$CliCandidates = @(@(  # outer @() keeps a single match an array; otherwise [0] is its first character
     "C:\ProgramData\SilkWarp\easytier\easytier-cli.exe",
     (Get-Command "easytier-cli" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
-) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
+) | Where-Object { $_ -and (Test-Path -LiteralPath $_) })
 
 if ($CliCandidates) {
     $Cli = $CliCandidates[0]
