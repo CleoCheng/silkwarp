@@ -195,6 +195,21 @@ export function assessStreamQuality(
     else fair = true;
   }
 
+  const hostAvg = stats.hostLatencyAvgMs;
+  const hostMax = stats.hostLatencyMaxMs;
+  if ((hostAvg !== null && hostAvg >= 15) || (hostMax !== null && hostMax >= 45)) {
+    if (hostAvg !== null && hostAvg >= 15) {
+      reasons.push(`主机编码延迟 ${hostAvg.toFixed(0)} ms`);
+    } else if (hostMax !== null) {
+      reasons.push(`主机编码峰值 ${hostMax.toFixed(0)} ms`);
+    }
+    hints.push(
+      "被控端采集/编码延迟偏高（易导致鼠标发黏）：请将双方升级到最新版以应用低延迟编码参数，或切换「物理桌面」避免虚拟屏跨显卡开销。",
+    );
+    if ((hostAvg !== null && hostAvg >= 25) || (hostMax !== null && hostMax >= 65)) poor = true;
+    else fair = true;
+  }
+
   const variance = stats.networkLatencyVarianceMs;
   if (variance !== null && variance >= 10) {
     reasons.push(`网络延迟波动 ±${variance.toFixed(0)} ms`);
@@ -264,6 +279,7 @@ export interface StreamQualitySummary {
   networkLatencyMs: number | null;
   decodeMs: number | null;
   renderMs: number | null;
+  hostLatencyAvgMs?: number | null;
 }
 
 /** Sessions shorter than this are reload blips, not representative quality. */
@@ -289,6 +305,7 @@ export function summarizeSessionRecord(record: StreamSessionRecord, now = Date.n
     networkLatencyMs: record.stats.networkLatencyMs,
     decodeMs: record.stats.decodeMs,
     renderMs: record.stats.renderMs,
+    hostLatencyAvgMs: record.stats.hostLatencyAvgMs,
   };
 }
 

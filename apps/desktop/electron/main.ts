@@ -76,6 +76,8 @@ import type {
   DeviceAgentSessionResult,
   DeviceInfo,
   DisplayMonitorInfo,
+  FloatingBarMode,
+  FullscreenHotkeyPreset,
   HostHardwareInfo,
   PeerStatus,
   ProvisionStage,
@@ -116,8 +118,12 @@ const client = new ControlClient(
 );
 const easyTier = new EasyTierManager();
 
-const SESSION_FULLSCREEN_SHORTCUTS = ["CommandOrControl+Alt+F", "CommandOrControl+Alt+Return"] as const;
-let sessionShortcutsRegistered = false;
+const SESSION_FULLSCREEN_SHORTCUTS_BY_PRESET: Record<FullscreenHotkeyPreset, readonly string[]> = {
+  ctrl_alt_f: ["CommandOrControl+Alt+F", "CommandOrControl+Alt+Return"],
+  alt_enter: ["Alt+Return", "CommandOrControl+Alt+F"],
+  ctrl_shift_f11: ["CommandOrControl+Shift+F11", "CommandOrControl+Alt+F"],
+};
+let registeredSessionShortcuts: string[] = [];
 
 function syncSessionTelemetryLoop(active: boolean): void {
   if (!active || isQuitting) {
@@ -186,32 +192,46 @@ const sessionManager = new StreamSessionManager(
     sessionLogDir: app.getPath("userData"),
     // A finished stream updates the device card's last-session quality.
     onSessionRecorded: () => emitState(),
+    onFullscreenHotkeyChanged: () => syncSessionGlobalShortcuts(Boolean(sessionManager.getState())),
   },
 );
 
 function syncSessionGlobalShortcuts(active: boolean): void {
   if (!app.isReady()) return;
-  if (active && !sessionShortcutsRegistered) {
-    sessionShortcutsRegistered = true;
-    for (const accel of SESSION_FULLSCREEN_SHORTCUTS) {
-      try {
+  const shouldRegister = active && !sessionManager.usesNativeHotkeys();
+  const presetKey: FullscreenHotkeyPreset =
+    sessionManager.getState()?.preset.fullscreenHotkey ??
+    store.get().preset.fullscreenHotkey ??
+    "ctrl_alt_f";
+  const desired = shouldRegister ? [...SESSION_FULLSCREEN_SHORTCUTS_BY_PRESET[presetKey]] : [];
+
+  const unchanged =
+    desired.length === registeredSessionShortcuts.length &&
+    desired.every((accel, idx) => registeredSessionShortcuts[idx] === accel);
+  if (unchanged) return;
+
+  for (const accel of registeredSessionShortcuts) {
+    try {
+      globalShortcut.unregister(accel);
+    } catch {
+      // ignore
+    }
+  }
+  registeredSessionShortcuts = [];
+
+  for (const accel of desired) {
+    try {
+      if (
         globalShortcut.register(accel, () => {
           if (sessionManager.isSessionFocused()) {
             void sessionManager.toggleFullscreen({ fromHotkey: true });
           }
-        });
-      } catch {
-        // ignore if shortcut is temporarily claimed elsewhere
+        })
+      ) {
+        registeredSessionShortcuts.push(accel);
       }
-    }
-  } else if (!active && sessionShortcutsRegistered) {
-    sessionShortcutsRegistered = false;
-    for (const accel of SESSION_FULLSCREEN_SHORTCUTS) {
-      try {
-        globalShortcut.unregister(accel);
-      } catch {
-        // ignore
-      }
+    } catch {
+      // ignore if shortcut is temporarily claimed elsewhere
     }
   }
 }
@@ -1284,6 +1304,9 @@ ipcMain.handle(
 );
 ipcMain.handle("session:fitWindow", async () => sessionManager.fitToWindow());
 ipcMain.handle("session:toggleFullscreen", async () => sessionManager.toggleFullscreen());
+ipcMain.handle("session:toggleMouseMode", async (_evt, absolute?: boolean) =>
+  sessionManager.toggleMouseMode(typeof absolute === "boolean" ? absolute : undefined),
+);
 ipcMain.handle("session:sendHotkey", async (_evt, action: SessionHotkeyAction) => {
   sessionManager.sendHotkey(action);
 });
@@ -1299,6 +1322,15 @@ ipcMain.handle("session:disconnect", async () => {
 });
 ipcMain.handle("session:setBarExpanded", async (_evt, expanded: boolean) => {
   sessionManager.setBarExpanded(Boolean(expanded));
+});
+ipcMain.handle("session:setFloatingMode", async (_evt, mode: FloatingBarMode) =>
+  sessionManager.setFloatingMode(mode),
+);
+ipcMain.handle("session:moveBubble", async (_evt, pos: { x?: number; y?: number } = {}) => {
+  sessionManager.moveBubbleTo(Number(pos.x) || 0, Number(pos.y) || 0);
+});
+ipcMain.handle("session:finishBubbleDrag", async () => {
+  sessionManager.finishBubbleDrag();
 });
 ipcMain.handle("session:setBarOffset", async (_evt, deltaX: number) => {
   sessionManager.nudgeBarOffset(Number(deltaX) || 0);

@@ -41,6 +41,7 @@ test("optimizeMoonlightIni: inserts fast-connect defaults into [General] without
   assert.ok(first.content.includes("[hosts]\r\n1\\hostname=Think"), "[hosts] must remain intact");
   assert.ok(first.content.includes("[gcmapping]\r\nsize=0"), "[gcmapping] must remain intact");
   assert.ok(first.content.indexOf("confwarnings=false") < first.content.indexOf("[hosts]"));
+  assert.ok(first.content.includes("mouseacceleration=false"));
 
   const second = optimizeMoonlightIni(first.content);
   assert.equal(second.changed, false);
@@ -56,6 +57,7 @@ test("optimizeMoonlightIni: flips existing slow flags to false case-insensitivel
     "detectnetblocking=true",
     "backgroundgamepad=true",
     "richpresence=true",
+    "mouseacceleration=true",
     "",
     "[hosts]",
     "size=0",
@@ -70,6 +72,7 @@ test("optimizeMoonlightIni: flips existing slow flags to false case-insensitivel
   assert.ok(res.content.includes("detectnetblocking=false"));
   assert.ok(res.content.includes("backgroundgamepad=false"));
   assert.ok(res.content.includes("richpresence=false"));
+  assert.ok(res.content.includes("mouseacceleration=false"));
 
   const again = optimizeMoonlightIni(res.content);
   assert.equal(again.changed, false);

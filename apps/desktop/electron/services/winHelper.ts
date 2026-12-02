@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import type { FullscreenHotkeyPreset } from "../types";
 
 /**
  * Locates `silkwarp-win-helper.exe` across packaged resources and local dev
@@ -41,7 +42,12 @@ export function resolveWinHelperExe(overridePath?: string): string | null {
  */
 export function buildWindowTrackerHelperArgs(
   targetPid: number,
-  options: { windowTitle?: string; suppressLocalIme?: boolean } = {},
+  options: {
+    windowTitle?: string;
+    suppressLocalIme?: boolean;
+    overlayHwnd?: string | number;
+    fullscreenHotkey?: FullscreenHotkeyPreset;
+  } = {},
 ): string[] {
   const args = ["track", String(targetPid)];
   if (options.windowTitle) {
@@ -50,6 +56,18 @@ export function buildWindowTrackerHelperArgs(
   }
   if (options.suppressLocalIme === false) {
     args.push("--no-suppress-ime");
+  }
+  const overlayRaw =
+    typeof options.overlayHwnd === "number"
+      ? String(options.overlayHwnd)
+      : typeof options.overlayHwnd === "string"
+        ? options.overlayHwnd.trim()
+        : "";
+  if (overlayRaw && /^\d+$/.test(overlayRaw) && overlayRaw !== "0") {
+    args.push("--overlay-hwnd", overlayRaw);
+  }
+  if (options.fullscreenHotkey) {
+    args.push("--fullscreen-hotkey", options.fullscreenHotkey);
   }
   return args;
 }

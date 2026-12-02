@@ -42,8 +42,12 @@ test("buildOptimalApolloConfigPatch: strips readonly metadata (including vdispla
     "lan_encryption_mode",
     "limit_framerate",
     "minimum_fps_target",
+    "mouse",
     "nvenc_intra_refresh",
     "nvenc_latency_over_power",
+    "nvenc_preset",
+    "nvenc_realtime_hags",
+    "nvenc_twopass",
     "ping_timeout",
     "qsv_preset",
   ]);
@@ -57,13 +61,17 @@ test("buildOptimalApolloConfigPatch: strips readonly metadata (including vdispla
 
   assert.equal(patch.nextConfig.fec_percentage, 20);
   assert.equal(patch.nextConfig.lan_encryption_mode, "0");
-  assert.equal(patch.nextConfig.qsv_preset, "medium");
-  assert.equal(patch.nextConfig.minimum_fps_target, 60);
-  assert.equal(patch.nextConfig.double_refreshrate, "enabled");
+  assert.equal(patch.nextConfig.qsv_preset, "fast");
+  assert.equal(patch.nextConfig.minimum_fps_target, 30);
+  assert.equal(patch.nextConfig.double_refreshrate, "disabled");
   assert.equal(patch.nextConfig.limit_framerate, "enabled");
+  assert.equal(patch.nextConfig.mouse, "enabled");
   assert.equal(patch.nextConfig.high_resolution_scrolling, "enabled");
   assert.equal(patch.nextConfig.hevc_mode, 0);
   assert.equal(patch.nextConfig.ping_timeout, "20000");
+  assert.equal(patch.nextConfig.nvenc_preset, 1);
+  assert.equal(patch.nextConfig.nvenc_twopass, "disabled");
+  assert.equal(patch.nextConfig.nvenc_realtime_hags, "enabled");
   assert.equal(patch.nextConfig.nvenc_intra_refresh, "enabled");
   assert.equal(patch.nextConfig.nvenc_latency_over_power, "enabled");
   assert.equal(patch.nextConfig.amd_usage, "ultralowlatency");
@@ -75,12 +83,16 @@ test("buildOptimalApolloConfigPatch: is idempotent even when Apollo returns stri
     fec_percentage: "20",
     lan_encryption_mode: "0",
     qsv_preset: SILKWARP_APOLLO_TUNING.qsv_preset,
-    minimum_fps_target: "60",
-    double_refreshrate: "enabled",
+    minimum_fps_target: "30",
+    double_refreshrate: "disabled",
     limit_framerate: "enabled",
+    mouse: "enabled",
     high_resolution_scrolling: "enabled",
     hevc_mode: "0",
     ping_timeout: "20000",
+    nvenc_preset: "1",
+    nvenc_twopass: "disabled",
+    nvenc_realtime_hags: "enabled",
     nvenc_intra_refresh: "enabled",
     nvenc_latency_over_power: "enabled",
     amd_usage: "ultralowlatency",

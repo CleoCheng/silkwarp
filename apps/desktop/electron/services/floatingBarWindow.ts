@@ -1,36 +1,58 @@
 import { BrowserWindow, screen } from "electron";
 import path from "node:path";
-import type { ActiveSessionState, WindowRect } from "../types";
+import type { ActiveSessionState, FloatingBarMode, FloatingBubbleAnchor, WindowRect } from "../types";
+import {
+  BUBBLE_SIZE,
+  DEFAULT_BUBBLE_ANCHOR,
+  type Rect,
+  clampBubbleFreeBounds,
+  computeFloatingWindowBounds,
+  normalizeBubbleAnchor,
+  normalizeBubbleMode,
+  snapBubbleToEdge,
+} from "./floatingBubbleLayout";
 
-export const COLLAPSED_SIZE = { width: 350, height: 38 };
-export const EXPANDED_SIZE = { width: 610, height: 590 };
-
-const EDGE_MARGIN = 4;
-const TOP_OFFSET = 6;
+export interface FloatingBarWindowOptions {
+  mode?: FloatingBarMode;
+  anchor?: FloatingBubbleAnchor;
+  onPrefsChange?: (prefs: { mode: FloatingBarMode; anchor: FloatingBubbleAnchor }) => void;
+  onReadyHwnd?: (hwndDecimal: string) => void;
+}
 
 /**
- * Top-of-screen transparent floating session control bar.
+ * Floating remote-session tool bubble / top control bar.
  *
- * The bar tracks the remote Moonlight window in physical Win32 pixels, converts
- * them to DIPs with `screen.screenToDipRect` (multi-DPI correctness) and clamps
- * itself into the matching display's work area.
+ * Tracks the Moonlight stream window in physical Win32 pixels, converts them
+ * to DIPs via `screen.screenToDipRect`, uses full display bounds during
+ * fullscreen sessions so the bubble stays accessible on every edge, and docks
+ * smoothly after dragging.
  */
 export class FloatingBarWindow {
   private win: BrowserWindow | null = null;
+  private mode: FloatingBarMode;
+  private anchor: FloatingBubbleAnchor;
   private expanded = false;
+  private dragging = false;
   private offsetX = 0;
   private lastRect: WindowRect | null = null;
   private lastState: ActiveSessionState | null = null;
   private ready = false;
   private loaded = false;
+  private readonly onPrefsChange: ((prefs: { mode: FloatingBarMode; anchor: FloatingBubbleAnchor }) => void) | null;
+  private readonly onReadyHwnd: ((hwndDecimal: string) => void) | null;
 
-  constructor() {
+  constructor(options: FloatingBarWindowOptions = {}) {
+    this.mode = normalizeBubbleMode(options.mode);
+    this.anchor = normalizeBubbleAnchor(options.anchor ?? DEFAULT_BUBBLE_ANCHOR);
+    this.onPrefsChange = options.onPrefsChange ?? null;
+    this.onReadyHwnd = options.onReadyHwnd ?? null;
     this.create();
   }
 
   private create(): void {
+    const initialSize = this.mode === "bubble" ? BUBBLE_SIZE : { width: 390, height: 42 };
     this.win = new BrowserWindow({
-      ...COLLAPSED_SIZE,
+      ...initialSize,
       frame: false,
       transparent: true,
       resizable: false,
@@ -47,7 +69,7 @@ export class FloatingBarWindow {
     });
 
     const win = this.win;
-    win.setAlwaysOnTop(true, "screen-saver");
+    win.setAlwaysOnTop(true, "screen-saver", 1);
 
     if (process.env.VITE_DEV_SERVER_URL) {
       void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}#session-bar`);
@@ -59,6 +81,9 @@ export class FloatingBarWindow {
       this.ready = true;
       this.positionFor(this.lastRect);
       win.showInactive();
+      win.setAlwaysOnTop(true, "screen-saver", 1);
+      const hwnd = this.getNativeHwndDecimal();
+      if (hwnd) this.onReadyHwnd?.(hwnd);
       this.flushState();
     });
 
@@ -71,56 +96,82 @@ export class FloatingBarWindow {
       this.win = null;
       this.ready = false;
       this.loaded = false;
+      this.dragging = false;
     });
   }
 
-  private currentSize(): { width: number; height: number } {
-    return this.expanded ? EXPANDED_SIZE : COLLAPSED_SIZE;
+  getNativeHwndDecimal(): string {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return "";
+    try {
+      const buf = win.getNativeWindowHandle();
+      if (buf.length >= 8) {
+        return buf.readBigInt64LE(0).toString(10);
+      }
+      if (buf.length >= 4) {
+        return String(buf.readInt32LE(0));
+      }
+    } catch {
+      // ignore if window handle is unavailable
+    }
+    return "";
+  }
+
+  getMode(): FloatingBarMode {
+    return this.mode;
+  }
+
+  getAnchor(): FloatingBubbleAnchor {
+    return { ...this.anchor };
+  }
+
+  private resolveContainerAndBounds(winRect: WindowRect | null): { containerRect: Rect; boundsRect: Rect } {
+    if (winRect === null) {
+      const primary = screen.getPrimaryDisplay();
+      return { containerRect: primary.workArea, boundsRect: primary.workArea };
+    }
+    const dipRect = screen.screenToDipRect(null, {
+      x: winRect.x,
+      y: winRect.y,
+      width: Math.max(1, winRect.width),
+      height: Math.max(1, winRect.height),
+    });
+    const display = screen.getDisplayMatching(dipRect);
+    const boundsRect = winRect.fullscreen ? display.bounds : display.workArea;
+    return { containerRect: dipRect, boundsRect };
   }
 
   private positionFor(winRect: WindowRect | null): void {
     const win = this.win;
-    if (!win || win.isDestroyed()) return;
+    if (!win || win.isDestroyed() || this.dragging) return;
 
-    const { width: curWidth, height: curHeight } = this.currentSize();
+    const { containerRect, boundsRect } = this.resolveContainerAndBounds(winRect);
+    const computed = computeFloatingWindowBounds({
+      mode: this.mode,
+      expanded: this.expanded,
+      anchor: this.anchor,
+      containerRect,
+      boundsRect,
+      barOffsetX: this.offsetX,
+    });
+    this.offsetX = computed.clampedBarOffsetX;
 
-    let workArea: Electron.Rectangle;
-    let baseX: number;
-    let targetY: number;
-
-    if (winRect === null) {
-      const primary = screen.getPrimaryDisplay();
-      workArea = primary.workArea;
-      baseX = Math.round(workArea.x + (workArea.width - curWidth) / 2);
-      targetY = workArea.y + 8;
-    } else {
-      const dipRect = screen.screenToDipRect(null, {
-        x: winRect.x,
-        y: winRect.y,
-        width: Math.max(1, winRect.width),
-        height: Math.max(1, winRect.height),
-      });
-      workArea = screen.getDisplayMatching(dipRect).workArea;
-      baseX = Math.round(dipRect.x + (dipRect.width - curWidth) / 2);
-      targetY = Math.round(dipRect.y + TOP_OFFSET);
-    }
-
-    const minX = workArea.x + EDGE_MARGIN;
-    const maxX = Math.max(minX, workArea.x + workArea.width - curWidth - EDGE_MARGIN);
-    const minY = workArea.y + EDGE_MARGIN;
-    const maxY = Math.max(minY, workArea.y + workArea.height - curHeight - EDGE_MARGIN);
-
-    const x = Math.max(minX, Math.min(maxX, baseX + this.offsetX));
-    const y = Math.max(minY, Math.min(maxY, targetY));
-    this.offsetX = x - baseX;
-
-    win.setBounds({ x, y, width: curWidth, height: curHeight }, false);
+    win.setBounds(
+      {
+        x: computed.x,
+        y: computed.y,
+        width: computed.width,
+        height: computed.height,
+      },
+      false,
+    );
   }
 
   updateAnchor(winRect: WindowRect | null): void {
     const win = this.win;
     if (!win || win.isDestroyed()) return;
 
+    const prevFullscreen = Boolean(this.lastRect?.fullscreen);
     this.lastRect = winRect;
 
     if (winRect !== null && (winRect.minimized || !winRect.visible)) {
@@ -131,14 +182,36 @@ export class FloatingBarWindow {
     this.positionFor(winRect);
     if (this.ready && !win.isVisible()) {
       win.showInactive();
+      win.setAlwaysOnTop(true, "screen-saver", 1);
+    } else if (this.ready && Boolean(winRect?.fullscreen) !== prevFullscreen) {
+      win.setAlwaysOnTop(true, "screen-saver", 1);
     }
+  }
+
+  setMode(mode: FloatingBarMode): void {
+    const next = normalizeBubbleMode(mode);
+    if (this.mode === next) return;
+    this.mode = next;
+    this.dragging = false;
+    this.updateAnchor(this.lastRect);
+    this.onPrefsChange?.({ mode: this.mode, anchor: this.getAnchor() });
   }
 
   setExpanded(expanded: boolean): void {
     if (this.expanded === expanded) return;
     this.expanded = expanded;
+    this.dragging = false;
     if (!this.win || this.win.isDestroyed()) return;
     this.updateAnchor(this.lastRect);
+    if (expanded && this.win.isVisible()) {
+      this.win.focus();
+    }
+  }
+
+  toggleExpanded(): boolean {
+    const next = !this.expanded;
+    this.setExpanded(next);
+    return next;
   }
 
   isExpanded(): boolean {
@@ -147,6 +220,34 @@ export class FloatingBarWindow {
 
   isFocused(): boolean {
     return Boolean(this.win && !this.win.isDestroyed() && this.win.isFocused());
+  }
+
+  moveBubbleTo(screenX: number, screenY: number): void {
+    const win = this.win;
+    if (!win || win.isDestroyed() || this.expanded || this.mode !== "bubble") return;
+    this.dragging = true;
+    const display = screen.getDisplayMatching({
+      x: Math.round(screenX),
+      y: Math.round(screenY),
+      width: BUBBLE_SIZE.width,
+      height: BUBBLE_SIZE.height,
+    });
+    const boundsRect = this.lastRect?.fullscreen ? display.bounds : display.workArea;
+    const clamped = clampBubbleFreeBounds({ x: screenX, y: screenY, boundsRect });
+    win.setBounds(clamped, false);
+  }
+
+  finishBubbleDrag(): void {
+    const win = this.win;
+    const wasDragging = this.dragging;
+    this.dragging = false;
+    if (!win || win.isDestroyed() || !wasDragging || this.expanded || this.mode !== "bubble") return;
+
+    const bubbleRect = win.getBounds();
+    const { containerRect } = this.resolveContainerAndBounds(this.lastRect);
+    this.anchor = snapBubbleToEdge({ bubbleRect, containerRect });
+    this.positionFor(this.lastRect);
+    this.onPrefsChange?.({ mode: this.mode, anchor: this.getAnchor() });
   }
 
   nudgeOffset(deltaX: number): void {
@@ -175,6 +276,7 @@ export class FloatingBarWindow {
     if (!win || win.isDestroyed()) return;
     this.positionFor(this.lastRect);
     win.showInactive();
+    win.setAlwaysOnTop(true, "screen-saver", 1);
   }
 
   hide(): void {
@@ -188,6 +290,7 @@ export class FloatingBarWindow {
     this.win = null;
     this.ready = false;
     this.loaded = false;
+    this.dragging = false;
     this.lastState = null;
     if (!win) return;
     try {

@@ -9,6 +9,7 @@ import type {
   DeviceInfo,
   DisplayMode,
   DisplayMonitorInfo,
+  FloatingBarMode,
   PeerStatus,
   RemoteFileListing,
   ResolutionMode,
@@ -23,6 +24,7 @@ import {
   createElectronClipboardAdapter,
   type ClipboardSyncStatus,
 } from "./clipboardSyncManager";
+import { normalizeBubbleMode } from "./floatingBubbleLayout";
 import { FloatingBarWindow } from "./floatingBarWindow";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
 import { HostAgentClient } from "./hostAgentClient";
@@ -132,6 +134,9 @@ export class StreamSessionManager {
   private readonly windowedChildren = new WeakSet<ChildProcess>();
   private readonly sessionLogDir: string;
   private readonly onSessionRecorded: ((deviceId: string, summary: StreamQualitySummary) => void) | null;
+  private readonly onFullscreenHotkeyChanged: (() => void) | null;
+  private lastFullscreenToggleAt = 0;
+  private lastUserFullscreenIntentAt = 0;
 
   constructor(
     store: StateStore,
@@ -143,6 +148,7 @@ export class StreamSessionManager {
       /** Directory for `stream-sessions.jsonl`; empty disables the session log. */
       sessionLogDir?: string;
       onSessionRecorded?: (deviceId: string, summary: StreamQualitySummary) => void;
+      onFullscreenHotkeyChanged?: () => void;
     } = {},
   ) {
     this.store = store;
@@ -152,6 +158,7 @@ export class StreamSessionManager {
     this.refreshPeersFn = options.refreshPeers ?? null;
     this.sessionLogDir = options.sessionLogDir ?? "";
     this.onSessionRecorded = options.onSessionRecorded ?? null;
+    this.onFullscreenHotkeyChanged = options.onFullscreenHotkeyChanged ?? null;
 
     const savedResolutions = this.store.get().hostDisplayResolutions;
     if (savedResolutions && typeof savedResolutions === "object") {
@@ -212,9 +219,28 @@ export class StreamSessionManager {
 
   private ensureFloatingBar(): FloatingBarWindow {
     if (!this.floatingBar) {
-      this.floatingBar = new FloatingBarWindow();
+      const s = this.store.get();
+      this.floatingBar = new FloatingBarWindow({
+        mode: s.floatingBarMode,
+        anchor: s.floatingBubbleAnchor,
+        onPrefsChange: ({ mode, anchor }) => {
+          this.store.setFloatingBarPrefs({ mode, anchor });
+          if (this.active) {
+            this.active.floatingMode = mode;
+            this.active.bubbleEdge = anchor.edge;
+            this.broadcast();
+          }
+        },
+        onReadyHwnd: (hwnd) => {
+          this.tracker?.setOverlayHwnd(hwnd);
+        },
+      });
     }
     return this.floatingBar;
+  }
+
+  usesNativeHotkeys(): boolean {
+    return Boolean(this.tracker?.usesNativeHook());
   }
 
   /**
@@ -408,6 +434,7 @@ export class StreamSessionManager {
     const stderrLines = new LineSplitter();
 
     const streamStartedAt = Date.now();
+    this.lastUserFullscreenIntentAt = streamStartedAt;
     let sawWindow = false;
     let firstReadyFired = false;
     let sawFirstVideoPacket = false;
@@ -455,6 +482,7 @@ export class StreamSessionManager {
 
     const pid = child.pid;
     if (pid) {
+      const overlayHwnd = this.floatingBar?.getNativeHwndDecimal() || "";
       this.tracker = new WindowTracker(
         pid,
         {
@@ -464,6 +492,25 @@ export class StreamSessionManager {
             this.windowedChildren.add(child);
             fireFirstReady();
             active.windowRect = rect;
+            const isFs = Boolean(rect.fullscreen);
+            active.isFullscreen = isFs;
+            if (
+              rect.fullscreen !== undefined &&
+              Date.now() - this.lastUserFullscreenIntentAt > 2000
+            ) {
+              const presetFs = active.preset.displayMode !== "windowed";
+              if (isFs !== presetFs) {
+                const syncedMode: DisplayMode = isFs ? "borderless" : "windowed";
+                const syncedPreset = normalizeStreamPreset({ ...active.preset, displayMode: syncedMode });
+                this.store.update({ preset: syncedPreset });
+                active.preset = syncedPreset;
+                active.effectivePreset = computeEffectivePreset(
+                  syncedPreset,
+                  active.routeType,
+                  this.buildLinkQuality(active),
+                );
+              }
+            }
             this.floatingBar?.updateAnchor(rect);
             this.broadcast();
           },
@@ -472,10 +519,22 @@ export class StreamSessionManager {
             if (this.moonlight || this.closing || this.active !== active || active.reconnecting) return;
             void this.disconnect();
           },
+          onHotkey: (action) => {
+            if (this.active !== active) return;
+            if (action === "fullscreen") {
+              void this.toggleFullscreen({ fromHotkey: true });
+            } else if (action === "bubble") {
+              const bar = this.floatingBar;
+              if (!bar) return;
+              this.setBarExpanded(!bar.isExpanded());
+            }
+          },
         },
         {
           windowTitle: `SilkWarp - ${active.device.name}`,
           suppressLocalIme: true,
+          overlayHwnd,
+          fullscreenHotkey: active.preset.fullscreenHotkey,
         },
       );
     }
@@ -780,6 +839,7 @@ export class StreamSessionManager {
       recoveryBitrateCapMbps: this.recoveryBitrateCapMbps,
     };
 
+    const storeState = this.store.get();
     const active: ActiveSessionState = {
       sessionId: crypto.randomUUID(),
       device,
@@ -795,6 +855,10 @@ export class StreamSessionManager {
       clientDisplayRefreshHz: clientDisplayRefreshHz ?? undefined,
       hostDisplayResolution: cachedHostRes || undefined,
       windowRect: null,
+      isFullscreen: preset.displayMode !== "windowed",
+      floatingMode: storeState.floatingBarMode,
+      bubbleEdge: storeState.floatingBubbleAnchor.edge,
+      bubbleExpanded: false,
       reconnecting: false,
       reconnectAttempt: undefined,
       reconnectStatus: "",
@@ -939,6 +1003,20 @@ export class StreamSessionManager {
 
   async updateOptions(patch: Partial<StreamPreset>): Promise<ActiveSessionState | null> {
     const current = this.store.get().preset;
+    const active = this.active;
+
+    const patchKeys = Object.keys(patch) as Array<keyof StreamPreset>;
+    if (
+      active &&
+      this.tracker &&
+      active.windowRect &&
+      patchKeys.length > 0 &&
+      patchKeys.every((k) => k === "absoluteMouse") &&
+      typeof patch.absoluteMouse === "boolean"
+    ) {
+      return this.toggleMouseMode(patch.absoluteMouse);
+    }
+
     const merged: Partial<StreamPreset> = { ...current, ...patch };
 
     // An explicit user override raising fps or bitrate disables automatic
@@ -963,15 +1041,42 @@ export class StreamSessionManager {
     const preset = normalizeStreamPreset(merged);
     this.store.update({ preset });
 
-    const active = this.active;
+    if (preset.fullscreenHotkey !== current.fullscreenHotkey) {
+      this.tracker?.setFullscreenHotkey(preset.fullscreenHotkey ?? "ctrl_alt_f");
+      this.onFullscreenHotkeyChanged?.();
+    }
+
     if (!active) {
       return null;
     }
 
+    const requiresStreamRestart =
+      preset.resolution !== current.resolution ||
+      preset.resolutionMode !== current.resolutionMode ||
+      preset.fps !== current.fps ||
+      preset.bitrateMbps !== current.bitrateMbps ||
+      preset.codec !== current.codec ||
+      preset.displayMode !== current.displayMode ||
+      preset.streamApp !== current.streamApp ||
+      preset.muteHostAudio !== current.muteHostAudio ||
+      preset.lowLatency !== current.lowLatency ||
+      preset.adaptiveRelayCap !== current.adaptiveRelayCap ||
+      Boolean(preset.yuv444) !== Boolean(current.yuv444) ||
+      preset.absoluteMouse !== current.absoluteMouse ||
+      preset.showPerfOverlay !== current.showPerfOverlay ||
+      preset.captureSystemKeys !== current.captureSystemKeys ||
+      preset.packetSize !== current.packetSize;
+
     active.preset = preset;
     active.effectivePreset = computeEffectivePreset(preset, active.routeType, this.buildLinkQuality(active));
+    active.isFullscreen = active.windowRect?.fullscreen ?? preset.displayMode !== "windowed";
     this.broadcast();
-    this.scheduleReload();
+    if (requiresStreamRestart) {
+      if (preset.displayMode !== current.displayMode) {
+        this.lastUserFullscreenIntentAt = Date.now();
+      }
+      this.scheduleReload();
+    }
     return active;
   }
 
@@ -1544,16 +1649,30 @@ export class StreamSessionManager {
     const active = this.active;
     if (!active) return null;
 
-    const cur = active.preset.displayMode;
-    const nextMode: DisplayMode = cur === "windowed" ? "fullscreen" : "windowed";
+    const now = Date.now();
+    if (now - this.lastFullscreenToggleAt < 300) {
+      return active;
+    }
+    this.lastFullscreenToggleAt = now;
+    this.lastUserFullscreenIntentAt = now;
+
+    const currentlyFullscreen = active.windowRect?.fullscreen ?? active.preset.displayMode !== "windowed";
+    const nextMode: DisplayMode = currentlyFullscreen ? "windowed" : "borderless";
+
+    if (this.floatingBar?.isExpanded()) {
+      this.floatingBar.setExpanded(false);
+      active.bubbleExpanded = false;
+    }
+
     if (this.tracker && active.windowRect) {
-      const preset: StreamPreset = { ...active.preset, displayMode: nextMode };
+      const preset = normalizeStreamPreset({ ...active.preset, displayMode: nextMode });
       this.store.update({ preset });
       active.preset = preset;
       active.effectivePreset = computeEffectivePreset(preset, active.routeType, this.buildLinkQuality(active));
+      active.isFullscreen = !currentlyFullscreen;
       this.broadcast();
-      if (opts?.fromHotkey) {
-        await new Promise((r) => setTimeout(r, 140));
+      if (opts?.fromHotkey && !this.tracker.usesNativeHook()) {
+        await new Promise((r) => setTimeout(r, 120));
         if (this.active !== active) return active;
       }
       this.tracker.sendHotkey("fullscreen");
@@ -1561,6 +1680,35 @@ export class StreamSessionManager {
     }
 
     return this.updateOptions({ displayMode: nextMode });
+  }
+
+  async toggleMouseMode(absolute?: boolean): Promise<ActiveSessionState | null> {
+    const current = this.store.get().preset;
+    const active = this.active;
+    const targetAbsolute =
+      typeof absolute === "boolean"
+        ? absolute
+        : !(active ? active.preset.absoluteMouse : current.absoluteMouse);
+
+    if (!active) {
+      this.store.update({ preset: normalizeStreamPreset({ ...current, absoluteMouse: targetAbsolute }) });
+      return null;
+    }
+    if (targetAbsolute === active.preset.absoluteMouse) {
+      return active;
+    }
+
+    if (this.tracker && active.windowRect) {
+      const preset = normalizeStreamPreset({ ...active.preset, absoluteMouse: targetAbsolute });
+      this.store.update({ preset });
+      active.preset = preset;
+      active.effectivePreset = computeEffectivePreset(preset, active.routeType, this.buildLinkQuality(active));
+      this.broadcast();
+      this.tracker.sendHotkey("mouse_mode");
+      return active;
+    }
+
+    return this.updateOptions({ absoluteMouse: targetAbsolute });
   }
 
   sendHotkey(action: SessionHotkeyAction): void {
@@ -1627,7 +1775,35 @@ export class StreamSessionManager {
   }
 
   setBarExpanded(expanded: boolean): void {
-    this.floatingBar?.setExpanded(expanded);
+    const next = Boolean(expanded);
+    const wasFocused = this.floatingBar?.isFocused() ?? false;
+    this.floatingBar?.setExpanded(next);
+    if (this.active && this.active.bubbleExpanded !== next) {
+      this.active.bubbleExpanded = next;
+      this.broadcast();
+    }
+    if (!next && wasFocused) {
+      this.focusRemoteWindow();
+    }
+  }
+
+  setFloatingMode(mode: FloatingBarMode): ActiveSessionState | null {
+    const normalized = normalizeBubbleMode(mode);
+    this.store.setFloatingBarPrefs({ mode: normalized });
+    this.floatingBar?.setMode(normalized);
+    if (this.active) {
+      this.active.floatingMode = normalized;
+      this.broadcast();
+    }
+    return this.active;
+  }
+
+  moveBubbleTo(screenX: number, screenY: number): void {
+    this.floatingBar?.moveBubbleTo(screenX, screenY);
+  }
+
+  finishBubbleDrag(): void {
+    this.floatingBar?.finishBubbleDrag();
   }
 
   nudgeBarOffset(deltaX: number): void {

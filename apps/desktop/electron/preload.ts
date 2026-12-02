@@ -6,6 +6,7 @@ import type {
   ConnectProgressEvent,
   DeviceAgentSessionResult,
   DeviceInfo,
+  FloatingBarMode,
   InvitePreview,
   InviteTicket,
   NetworkDiagnosticsReport,
@@ -115,6 +116,8 @@ const api = {
   fitSessionWindow: (): Promise<ActiveSessionState | null> => ipcRenderer.invoke("session:fitWindow"),
   toggleSessionFullscreen: (): Promise<ActiveSessionState | null> =>
     ipcRenderer.invoke("session:toggleFullscreen"),
+  toggleSessionMouseMode: (absolute?: boolean): Promise<ActiveSessionState | null> =>
+    ipcRenderer.invoke("session:toggleMouseMode", absolute),
   sendSessionHotkey: (action: SessionHotkeyAction): Promise<void> =>
     ipcRenderer.invoke("session:sendHotkey", action),
   focusSessionRemote: (): Promise<void> => ipcRenderer.invoke("session:focusRemote"),
@@ -122,6 +125,11 @@ const api = {
   disconnectSession: (): Promise<void> => ipcRenderer.invoke("session:disconnect"),
   setSessionBarExpanded: (expanded: boolean): Promise<void> =>
     ipcRenderer.invoke("session:setBarExpanded", expanded),
+  setSessionFloatingMode: (mode: FloatingBarMode): Promise<ActiveSessionState | null> =>
+    ipcRenderer.invoke("session:setFloatingMode", mode),
+  moveSessionBubble: (x: number, y: number): Promise<void> =>
+    ipcRenderer.invoke("session:moveBubble", { x, y }),
+  finishSessionBubbleDrag: (): Promise<void> => ipcRenderer.invoke("session:finishBubbleDrag"),
   nudgeSessionBarOffset: (deltaX: number): Promise<void> =>
     ipcRenderer.invoke("session:setBarOffset", deltaX),
   refreshSessionDisplays: (): Promise<ActiveSessionState | null> =>

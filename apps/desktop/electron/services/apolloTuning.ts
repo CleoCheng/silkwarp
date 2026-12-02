@@ -19,26 +19,30 @@ export const APOLLO_READONLY_CONFIG_KEYS = [
  * Lossless low-latency WAN streaming defaults applied to SilkWarp Apollo hosts:
  * - `fec_percentage: 20`: preserves full FEC redundancy to recover WAN UDP burst drops
  * - `lan_encryption_mode: 0`: avoids double AES-GCM encryption over EasyTier's encrypted mesh
- * - `qsv_preset: "medium"`: keeps full visual quality on Intel QuickSync without "veryfast" degradation
- * - `minimum_fps_target: 60`: keeps desktop capture pacing warm so mouse sweeps never suffer VFR ramp-up stutter
- * - `double_refreshrate: "enabled"`: doubles virtual display Hz vs stream FPS to halve DWM/DDA VBlank capture wait
+ * - `qsv_preset: "fast"`: lowers Intel QuickSync encode latency without sacrificing desktop text clarity
+ * - `minimum_fps_target: 30`: keeps capture pacing warm without filling the encoder queue on static screens
+ * - `double_refreshrate: "disabled"`: prevents 240Hz virtual-display doubling from causing 25–76ms DDA/GPU queue stalls
  * - `limit_framerate: "enabled"`: caps host capture rate to client target FPS to prevent encoder queue buildup on rapid mouse motion
- * - `high_resolution_scrolling: "enabled"`: enables fine-grained mouse wheel and precision touchpad scrolling
+ * - `mouse: "enabled"` & `high_resolution_scrolling: "enabled"`: ensures virtual mouse input and precision wheel scrolling stay active
  * - `hevc_mode: 0`: auto-enable hardware HEVC
  * - `ping_timeout: 20000`: tolerates WAN jitter without spurious disconnect popups
- * - `nvenc_intra_refresh: "enabled"` & `nvenc_latency_over_power: "enabled"`: heals WAN drops row-by-row on NVIDIA hosts
+ * - `nvenc_preset: 1`, `nvenc_twopass: "disabled"`, `nvenc_realtime_hags: "enabled"`, `nvenc_intra_refresh: "enabled"`, `nvenc_latency_over_power: "enabled"`: lowest-latency single-pass NVENC pipeline
  * - `amd_usage: "ultralowlatency"` & `amd_rc: "vbr_latency"`: minimizes encoder buffering on AMD AMF hosts
  */
 export const SILKWARP_APOLLO_TUNING = {
   fec_percentage: 20,
   lan_encryption_mode: 0,
-  qsv_preset: "medium",
-  minimum_fps_target: 60,
-  double_refreshrate: "enabled",
+  qsv_preset: "fast",
+  minimum_fps_target: 30,
+  double_refreshrate: "disabled",
   limit_framerate: "enabled",
+  mouse: "enabled",
   high_resolution_scrolling: "enabled",
   hevc_mode: 0,
   ping_timeout: 20000,
+  nvenc_preset: 1,
+  nvenc_twopass: "disabled",
+  nvenc_realtime_hags: "enabled",
   nvenc_intra_refresh: "enabled",
   nvenc_latency_over_power: "enabled",
   amd_usage: "ultralowlatency",

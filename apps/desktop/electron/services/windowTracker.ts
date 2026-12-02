@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
-import type { SessionHotkeyAction, WindowRect } from "../types";
+import type { FullscreenHotkeyPreset, SessionHotkeyAction, WindowRect } from "../types";
 import { buildWindowTrackerHelperArgs, resolveWinHelperExe } from "./winHelper";
 
 /**
@@ -28,11 +28,14 @@ const HOTKEY_VK: Record<SessionHotkeyAction, number> = {
   fullscreen: 0x58, // X
   perf: 0x53, // S
   mouse: 0x5a, // Z
+  mouse_mode: 0x4d, // M
 };
 
 export interface WindowTrackerOptions {
   windowTitle?: string;
   suppressLocalIme?: boolean;
+  overlayHwnd?: string;
+  fullscreenHotkey?: FullscreenHotkeyPreset;
 }
 
 export function buildTrackerScript(targetPid: number, options: WindowTrackerOptions = {}): string {
@@ -80,6 +83,9 @@ public static class SwWin32 {
 
     [DllImport("user32.dll")]
     public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
@@ -286,6 +292,8 @@ while (-not $exited) {
                 $visible = [SwWin32]::IsWindowVisible($hwnd)
                 $minimized = [SwWin32]::IsIconic($hwnd)
                 $foreground = ([SwWin32]::GetForegroundWindow() -eq $hwnd)
+                $style = [SwWin32]::GetWindowLong($hwnd, -16)
+                $fullscreen = $visible -and (-not $minimized) -and (($style -band 0x00C00000) -ne 0x00C00000) -and ($width -ge 800) -and ($height -ge 600)
                 if ($desiredTitle -ne '') {
                     $nowUtc = [DateTime]::UtcNow
                     if (($hwnd -ne $lastTitleHwnd) -or ((-not $foreground) -and ($nowUtc - $lastTitleSyncUtc).TotalSeconds -ge 10)) {
@@ -299,7 +307,7 @@ while (-not $exited) {
                     $lastImeHwnd = $hwnd
                 }
                 $wasForeground = $foreground
-                $sig = "$($wr.Left),$($wr.Top),$width,$height,$($cr.Right),$($cr.Bottom),$visible,$minimized,$foreground"
+                $sig = "$($wr.Left),$($wr.Top),$width,$height,$($cr.Right),$($cr.Bottom),$visible,$minimized,$foreground,$fullscreen"
                 if ($sig -ne $lastSig) {
                     $lastSig = $sig
                     $obj = [ordered]@{
@@ -313,6 +321,7 @@ while (-not $exited) {
                         visible = [bool]$visible
                         minimized = [bool]$minimized
                         foreground = [bool]$foreground
+                        fullscreen = [bool]$fullscreen
                     }
                     Emit-Json ($obj | ConvertTo-Json -Compress)
                 }
@@ -333,15 +342,21 @@ export class WindowTracker {
   private readonly callbacks: {
     onRect: (rect: WindowRect) => void;
     onExit: () => void;
+    onHotkey?: (action: "fullscreen" | "bubble") => void;
   };
   private child: ChildProcess | null = null;
   private stdoutBuffer = "";
   private stopped = false;
   private exitNotified = false;
+  private nativeHookActive = false;
 
   constructor(
     targetPid: number,
-    callbacks: { onRect: (rect: WindowRect) => void; onExit: () => void },
+    callbacks: {
+      onRect: (rect: WindowRect) => void;
+      onExit: () => void;
+      onHotkey?: (action: "fullscreen" | "bubble") => void;
+    },
     options: WindowTrackerOptions = {},
   ) {
     this.targetPid = targetPid;
@@ -356,12 +371,14 @@ export class WindowTracker {
     try {
       const helperExe = resolveWinHelperExe();
       if (helperExe) {
+        this.nativeHookActive = true;
         const args = buildWindowTrackerHelperArgs(this.targetPid, this.options);
         this.child = spawn(helperExe, args, {
           windowsHide: true,
           stdio: ["pipe", "pipe", "ignore"],
         });
       } else {
+        this.nativeHookActive = false;
         const script = buildTrackerScript(this.targetPid, this.options);
         const encoded = Buffer.from(script, "utf16le").toString("base64");
         this.child = spawn(
@@ -413,6 +430,18 @@ export class WindowTracker {
       this.notifyExit();
       return;
     }
+    if (parsed.type === "hotkey") {
+      const action =
+        parsed.action === "bubble" ? "bubble" : parsed.action === "fullscreen" ? "fullscreen" : null;
+      if (action) {
+        try {
+          this.callbacks.onHotkey?.(action);
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
     if (parsed.type !== "rect") return;
 
     const rect: WindowRect = {
@@ -425,6 +454,7 @@ export class WindowTracker {
       visible: Boolean(parsed.visible),
       minimized: Boolean(parsed.minimized),
       foreground: Boolean(parsed.foreground),
+      fullscreen: Boolean(parsed.fullscreen),
     };
     try {
       this.callbacks.onRect(rect);
@@ -441,6 +471,21 @@ export class WindowTracker {
       this.callbacks.onExit();
     } catch {
       // ignore
+    }
+  }
+
+  usesNativeHook(): boolean {
+    return this.nativeHookActive;
+  }
+
+  setFullscreenHotkey(preset: FullscreenHotkeyPreset): void {
+    this.writeCommand(`SET_HOTKEY:${preset}`);
+  }
+
+  setOverlayHwnd(hwnd: string): void {
+    const clean = hwnd.trim();
+    if (/^\d+$/.test(clean) && clean !== "0") {
+      this.writeCommand(`SET_OVERLAY:${clean}`);
     }
   }
 

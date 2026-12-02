@@ -8,8 +8,10 @@ const {
   buildMoonlightSpawnEnv,
   buildMoonlightStreamArgs,
   computeEffectivePreset,
+  formatFullscreenHotkeyLabel,
   isDegradedLink,
   isLocalLanLink,
+  isLowLatencyRelay,
   isTcpOnlyTunnel,
   normalizeStreamPreset,
   normalizeWindowResolution,
@@ -34,6 +36,10 @@ test("normalizeStreamPreset: undefined returns the full default preset", () => {
   assert.equal(DEFAULT_STREAM_PRESET.streamApp, "Virtual Display");
   assert.equal(DEFAULT_STREAM_PRESET.yuv444, false);
   assert.equal(DEFAULT_STREAM_PRESET.packetSize, "auto");
+  assert.equal(DEFAULT_STREAM_PRESET.fullscreenHotkey, "ctrl_alt_f");
+  assert.equal(formatFullscreenHotkeyLabel("ctrl_alt_f"), "Ctrl+Alt+F");
+  assert.equal(formatFullscreenHotkeyLabel("alt_enter"), "Alt+Enter");
+  assert.equal(formatFullscreenHotkeyLabel("ctrl_shift_f11"), "Ctrl+Shift+F11");
 });
 
 test("normalizeStreamPreset: migrates legacy 4-field presets", () => {
@@ -69,6 +75,9 @@ test("normalizeStreamPreset: clamps and falls back on invalid values", () => {
   assert.equal(normalizeStreamPreset({ muteHostAudio: "yes" }).muteHostAudio, true);
   assert.equal(normalizeStreamPreset({ lowLatency: 0 }).lowLatency, true);
   assert.equal(normalizeStreamPreset({ showPerfOverlay: true }).showPerfOverlay, true);
+  assert.equal(normalizeStreamPreset({ fullscreenHotkey: "alt_enter" }).fullscreenHotkey, "alt_enter");
+  assert.equal(normalizeStreamPreset({ fullscreenHotkey: "ctrl_shift_f11" }).fullscreenHotkey, "ctrl_shift_f11");
+  assert.equal(normalizeStreamPreset({ fullscreenHotkey: "invalid_key" }).fullscreenHotkey, "ctrl_alt_f");
 });
 
 test("normalizeWindowResolution: aligns odd sizes down to even pixels", () => {
@@ -332,14 +341,19 @@ test("pickHostNativeDisplay and resolveTargetResolution cover all 4 resolution m
   assert.deepEqual(fx, { resolution: "2560x1440", streamApp: "Desktop" });
 });
 
-test("buildMoonlightSpawnEnv injects SDL3/SDL2 IME and mouse scaling hints", () => {
+test("buildMoonlightSpawnEnv injects SDL2 IME, DPI, timer, focus and mouse scaling hints", () => {
   const env = buildMoonlightSpawnEnv({ PATH: "C:\\Windows" });
   assert.equal(env.PATH, "C:\\Windows");
   assert.equal(env.SDL_IME_SHOW_UI, "0");
   assert.equal(env.SDL_IME_IMPLEMENTED_UI, "composition,candidates");
   assert.equal(env.SDL_MOUSE_RELATIVE_SCALING, "0");
   assert.equal(env.SDL_MOUSE_RELATIVE_SYSTEM_SCALE, "0");
+  assert.equal(env.SDL_MOUSE_RELATIVE_MODE_WARP, "0");
+  assert.equal(env.SDL_MOUSE_AUTO_CAPTURE, "1");
   assert.equal(env.SDL_MOUSE_FOCUS_CLICKTHROUGH, "1");
+  assert.equal(env.SDL_WINDOWS_DPI_AWARENESS, "permonitorv2");
+  assert.equal(env.SDL_TIMER_RESOLUTION, "1");
+  assert.equal(env.SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
 });
 
 test("pickOptimalFpsForDisplay & shouldUseVSyncPacing & host refreshHz reuse guard", () => {
@@ -415,6 +429,43 @@ test("parseLossPercent & isTcpOnlyTunnel & isLocalLanLink & isDegradedLink class
   assert.equal(isDegradedLink("p2p", { tunnel: "udp", latencyMs: 75, lossPercent: 0 }), true);
   assert.equal(isDegradedLink("p2p", { tunnel: "udp", latencyMs: 5, lossPercent: 1.5 }), true);
   assert.equal(isDegradedLink("relay(2)", { tunnel: "udp", latencyMs: 25, lossPercent: 0 }), true);
+  assert.equal(isDegradedLink("relay(2)", { tunnel: "udp", latencyMs: 3, lossPercent: 0 }), false);
+  assert.equal(isDegradedLink("relay(2)", { tunnel: "", latencyMs: 2, lossPercent: 0 }), false);
+  assert.equal(isDegradedLink("relay(2)", { tunnel: "tcp", latencyMs: 2, lossPercent: 0 }), true);
+  assert.equal(isDegradedLink("relay(2)", null), true);
+
+  assert.equal(isLowLatencyRelay("relay(2)", { tunnel: "", latencyMs: 2, lossPercent: 0 }), true);
+  assert.equal(isLowLatencyRelay("relay(2)", { tunnel: "udp", latencyMs: 14, lossPercent: 0.4 }), true);
+  assert.equal(isLowLatencyRelay("relay(2)", { tunnel: "udp", latencyMs: 15, lossPercent: 0 }), false);
+  assert.equal(isLowLatencyRelay("relay(2)", { tunnel: "tcp", latencyMs: 2, lossPercent: 0 }), false);
+  assert.equal(isLowLatencyRelay("relay(2)", { tunnel: "udp", latencyMs: 2, lossPercent: 0.5 }), false);
+  assert.equal(isLowLatencyRelay("relay(2)", undefined), false);
+  assert.equal(isLowLatencyRelay("p2p", { tunnel: "udp", latencyMs: 2, lossPercent: 0 }), false);
+});
+
+test("low-latency LAN relay keeps zero-queue vsync off, full FPS/bitrate, YUV444 and 1200B packets", () => {
+  const preset = normalizeStreamPreset({
+    resolution: "2560x1440",
+    fps: 120,
+    bitrateMbps: 35,
+    yuv444: true,
+    adaptiveRelayCap: true,
+    lowLatency: true,
+  });
+  const lanRelay = { tunnel: "", latencyMs: 2, lossPercent: 0 };
+  assert.equal(shouldUseVSyncPacing(preset, "relay(2)", lanRelay), false);
+  assert.equal(resolvePacketSize(preset, "relay(2)", lanRelay), 1200);
+  const eff = computeEffectivePreset(preset, "relay(2)", lanRelay);
+  assert.equal(eff.fps, 120);
+  assert.equal(eff.bitrateMbps, 35);
+  assert.equal(eff.yuv444, true);
+
+  const args = buildMoonlightStreamArgs("10.144.0.11", preset, "relay(2)", "Desktop", lanRelay);
+  assert.ok(args.includes("--no-vsync"));
+  assert.ok(args.includes("--no-frame-pacing"));
+  assert.ok(args.includes("--yuv444"));
+  assert.equal(args[args.indexOf("--packet-size") + 1], "1200");
+  assert.equal(args[args.indexOf("--bitrate") + 1], "35000");
 });
 
 test("computeEffectivePreset preserves full resolution while shielding TCP, lossy WAN, and black-screen recovery", () => {

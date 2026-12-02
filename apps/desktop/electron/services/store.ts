@@ -2,8 +2,13 @@ import { app, safeStorage } from "electron";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import type { AppSettings, StreamPreset, UserInfo } from "../types";
+import type { AppSettings, FloatingBarMode, FloatingBubbleAnchor, StreamPreset, UserInfo } from "../types";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
+import {
+  DEFAULT_BUBBLE_ANCHOR,
+  normalizeBubbleAnchor,
+  normalizeBubbleMode,
+} from "./floatingBubbleLayout";
 import { serializeStateIfChanged } from "./hostMaintenance";
 import { DEFAULT_STREAM_PRESET, normalizeStreamPreset } from "./streamOptions";
 import type { StreamQualitySummary } from "./streamStats";
@@ -35,6 +40,8 @@ export interface PersistedState {
   hostDisplayRefreshRates: Record<string, number>;
   /** Last measured stream quality per device id, shown on the device cards. */
   streamQualityByDevice: Record<string, StreamQualitySummary>;
+  floatingBarMode: FloatingBarMode;
+  floatingBubbleAnchor: FloatingBubbleAnchor;
 }
 
 function normalizeApiUrl(raw: unknown): string {
@@ -116,6 +123,8 @@ export class StateStore {
       hostDisplayResolutions: {},
       hostDisplayRefreshRates: {},
       streamQualityByDevice: {},
+      floatingBarMode: "bubble",
+      floatingBubbleAnchor: { ...DEFAULT_BUBBLE_ANCHOR },
     };
     try {
       if (!fs.existsSync(this.filePath)) {
@@ -160,6 +169,8 @@ export class StateStore {
           !Array.isArray(parsed.streamQualityByDevice)
             ? parsed.streamQualityByDevice
             : {},
+        floatingBarMode: normalizeBubbleMode(parsed.floatingBarMode),
+        floatingBubbleAnchor: normalizeBubbleAnchor(parsed.floatingBubbleAnchor),
       };
       let needsSync = false;
       if (!merged.apiUrl && this.externalConfig.apiUrl) {
@@ -307,6 +318,20 @@ export class StateStore {
     });
   }
 
+  /** Persists the user's preferred floating session control mode and bubble edge anchor. */
+  setFloatingBarPrefs(patch: { mode?: FloatingBarMode; anchor?: FloatingBubbleAnchor }): void {
+    const nextPatch: Partial<PersistedState> = {};
+    if (patch.mode !== undefined) {
+      nextPatch.floatingBarMode = normalizeBubbleMode(patch.mode);
+    }
+    if (patch.anchor !== undefined) {
+      nextPatch.floatingBubbleAnchor = normalizeBubbleAnchor(patch.anchor);
+    }
+    if (Object.keys(nextPatch).length > 0) {
+      this.update(nextPatch);
+    }
+  }
+
   update(patch: Partial<PersistedState>): PersistedState {
     const nextState: PersistedState = {
       ...this.state,
@@ -314,6 +339,14 @@ export class StateStore {
       preset: normalizeStreamPreset(
         patch.preset ? { ...this.state.preset, ...patch.preset } : this.state.preset,
       ),
+      floatingBarMode:
+        patch.floatingBarMode !== undefined
+          ? normalizeBubbleMode(patch.floatingBarMode)
+          : this.state.floatingBarMode,
+      floatingBubbleAnchor:
+        patch.floatingBubbleAnchor !== undefined
+          ? normalizeBubbleAnchor(patch.floatingBubbleAnchor)
+          : this.state.floatingBubbleAnchor,
     };
     this.state = nextState;
     const nextJson = serializeStateIfChanged(this.lastSavedJson, nextState);

@@ -10,15 +10,21 @@ const { getHostMasterMute, listHostDisplays } = require("../dist-electron/servic
 
 const isWindows = process.platform === "win32";
 
-test("buildWindowTrackerHelperArgs: builds track args with optional b64 title and IME flag", () => {
-  const args1 = buildWindowTrackerHelperArgs(4242, { windowTitle: "SilkWarp · Test", suppressLocalIme: true });
+test("buildWindowTrackerHelperArgs: builds track args with optional b64 title, IME, overlay hwnd and hotkey preset", () => {
+  const args1 = buildWindowTrackerHelperArgs(4242, {
+    windowTitle: "SilkWarp · Test",
+    suppressLocalIme: true,
+    overlayHwnd: "987654",
+    fullscreenHotkey: "alt_enter",
+  });
   assert.equal(args1[0], "track");
   assert.equal(args1[1], "4242");
   assert.equal(args1[2], "--title-b64");
   assert.equal(Buffer.from(args1[3], "base64").toString("utf8"), "SilkWarp · Test");
   assert.equal(args1.includes("--no-suppress-ime"), false);
+  assert.deepEqual(args1.slice(4), ["--overlay-hwnd", "987654", "--fullscreen-hotkey", "alt_enter"]);
 
-  const args2 = buildWindowTrackerHelperArgs(777, { suppressLocalIme: false });
+  const args2 = buildWindowTrackerHelperArgs(777, { suppressLocalIme: false, overlayHwnd: "bad" });
   assert.deepEqual(args2, ["track", "777", "--no-suppress-ime"]);
 });
 
@@ -58,13 +64,20 @@ test("native win helper: compiles cleanly, responds fast, and matches hostSystem
     resolveExit = r;
   });
   const tTrackStart = Date.now();
-  const tracker = new WindowTracker(99999999, {
-    onRect: () => {},
-    onExit: () => resolveExit?.(),
-  });
+  const tracker = new WindowTracker(
+    99999999,
+    {
+      onRect: () => {},
+      onExit: () => resolveExit?.(),
+      onHotkey: () => {},
+    },
+    { overlayHwnd: "12345", fullscreenHotkey: "ctrl_shift_f11" },
+  );
+  tracker.setFullscreenHotkey("ctrl_alt_f");
   await Promise.race([exited, new Promise((r) => setTimeout(r, 3000))]);
   const trackElapsed = Date.now() - tTrackStart;
   tracker.stop();
+  assert.equal(tracker.usesNativeHook(), true);
   assert.ok(trackElapsed < 2000, `expected native helper missing-PID exit < 2000ms, got ${trackElapsed}ms`);
 });
 

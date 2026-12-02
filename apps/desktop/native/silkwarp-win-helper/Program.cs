@@ -105,6 +105,83 @@ namespace SilkWarpWinHelper
         [DllImport("sas.dll", SetLastError = true)]
         public static extern void SendSAS(bool asUser);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT
+        {
+            public int X;
+            public int Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MSG
+        {
+            public IntPtr hwnd;
+            public uint message;
+            public IntPtr wParam;
+            public IntPtr lParam;
+            public uint time;
+            public POINT pt;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public UIntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MOUSEINPUT
+        {
+            public int dx;
+            public int dy;
+            public uint mouseData;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HARDWAREINPUT
+        {
+            public uint uMsg;
+            public ushort wParamL;
+            public ushort wParamH;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        public struct INPUTUNION
+        {
+            [FieldOffset(0)]
+            public MOUSEINPUT mi;
+            [FieldOffset(0)]
+            public KEYBDINPUT ki;
+            [FieldOffset(0)]
+            public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct INPUT
+        {
+            public uint type;
+            public INPUTUNION u;
+        }
+
+        public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
+
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
@@ -122,6 +199,60 @@ namespace SilkWarpWinHelper
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool AllowSetForegroundWindow(int dwProcessId);
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr MonitorFromWindow(IntPtr hWnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        public static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SetWindowsHookEx(int idHook, LowLevelKeyboardProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("user32.dll")]
+        public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+        [DllImport("user32.dll")]
+        public static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+
+        [DllImport("user32.dll")]
+        public static extern bool TranslateMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
 
         [DllImport("user32.dll")]
         public static extern uint MapVirtualKey(uint uCode, uint uMapType);
@@ -565,13 +696,271 @@ namespace SilkWarpWinHelper
         }
     }
 
+    internal static class KeyboardHookManager
+    {
+        private const int WhKeyboardLl = 13;
+        private const int WmKeyDown = 0x0100;
+        private const int WmSysKeyDown = 0x0104;
+        private const uint WmQuit = 0x0012u;
+        private const uint WmAppReinstallHook = 0x8001u;
+        private const uint GaRoot = 2u;
+
+        public const int PresetCtrlAltF = 0;
+        public const int PresetAltEnter = 1;
+        public const int PresetCtrlShiftF11 = 2;
+
+        // Keep the hook delegate in a static field so GC never collects it.
+        private static readonly Win32Native.LowLevelKeyboardProc HookProc = HookCallback;
+        private static readonly ConcurrentQueue<string> HotkeyQueue = new ConcurrentQueue<string>();
+
+        private static volatile int _targetPid = 0;
+        private static long _overlayHwndRaw = 0L;
+        private static volatile int _hotkeyPreset = PresetCtrlAltF;
+        private static IntPtr _hookHandle = IntPtr.Zero;
+        private static uint _hookThreadId = 0;
+        private static long _lastFullscreenMs = 0L;
+        private static long _lastBubbleMs = 0L;
+        private static AutoResetEvent _signal = null;
+        private static Thread _thread = null;
+
+        public static int ParsePreset(string raw)
+        {
+            string norm = (raw ?? "").Trim().ToLowerInvariant();
+            if (norm == "alt_enter") return PresetAltEnter;
+            if (norm == "ctrl_shift_f11") return PresetCtrlShiftF11;
+            return PresetCtrlAltF;
+        }
+
+        public static void SetPreset(string raw)
+        {
+            _hotkeyPreset = ParsePreset(raw);
+        }
+
+        public static void SetOverlayHwnd(long hwndRaw)
+        {
+            Interlocked.Exchange(ref _overlayHwndRaw, hwndRaw);
+        }
+
+        public static void Start(int targetPid, long overlayHwndRaw, string preset, AutoResetEvent signal)
+        {
+            Stop();
+            _targetPid = targetPid;
+            Interlocked.Exchange(ref _overlayHwndRaw, overlayHwndRaw);
+            _hotkeyPreset = ParsePreset(preset);
+            _signal = signal;
+
+            ManualResetEvent ready = new ManualResetEvent(false);
+            try
+            {
+                _thread = new Thread(HookThreadProc);
+                _thread.IsBackground = true;
+                _thread.Start(ready);
+                ready.WaitOne(1000);
+            }
+            finally
+            {
+                ready.Close();
+            }
+        }
+
+        public static void RequestReinstall()
+        {
+            uint tid = _hookThreadId;
+            if (tid != 0u)
+            {
+                Win32Native.PostThreadMessage(tid, WmAppReinstallHook, IntPtr.Zero, IntPtr.Zero);
+            }
+        }
+
+        public static bool TryDequeueEvent(out string action)
+        {
+            return HotkeyQueue.TryDequeue(out action);
+        }
+
+        public static void Stop()
+        {
+            uint tid = _hookThreadId;
+            if (tid != 0u)
+            {
+                Win32Native.PostThreadMessage(tid, WmQuit, IntPtr.Zero, IntPtr.Zero);
+            }
+            Thread t = _thread;
+            _thread = null;
+            if (t != null)
+            {
+                try
+                {
+                    t.Join(300);
+                }
+                catch
+                {
+                }
+            }
+        }
+
+        private static void InstallOrReinstallHook()
+        {
+            UninstallHook();
+            IntPtr hMod = Win32Native.GetModuleHandle(null);
+            _hookHandle = Win32Native.SetWindowsHookEx(WhKeyboardLl, HookProc, hMod, 0u);
+        }
+
+        private static void UninstallHook()
+        {
+            if (_hookHandle != IntPtr.Zero)
+            {
+                Win32Native.UnhookWindowsHookEx(_hookHandle);
+                _hookHandle = IntPtr.Zero;
+            }
+        }
+
+        private static void HookThreadProc(object state)
+        {
+            ManualResetEvent ready = (ManualResetEvent)state;
+            _hookThreadId = Win32Native.GetCurrentThreadId();
+            Win32Native.MSG msg;
+            // Ensure the thread message queue exists before Start() signals ready.
+            Win32Native.PeekMessage(out msg, IntPtr.Zero, 0u, 0u, 0u);
+            InstallOrReinstallHook();
+            ready.Set();
+            try
+            {
+                while (Win32Native.GetMessage(out msg, IntPtr.Zero, 0u, 0u) > 0)
+                {
+                    if (msg.message == WmAppReinstallHook)
+                    {
+                        InstallOrReinstallHook();
+                        continue;
+                    }
+                    Win32Native.TranslateMessage(ref msg);
+                    Win32Native.DispatchMessage(ref msg);
+                }
+            }
+            finally
+            {
+                UninstallHook();
+                _hookThreadId = 0u;
+            }
+        }
+
+        private static bool IsTargetOrOverlayForeground()
+        {
+            IntPtr fg = Win32Native.GetForegroundWindow();
+            if (fg == IntPtr.Zero) return false;
+
+            uint fgPid;
+            Win32Native.GetWindowThreadProcessId(fg, out fgPid);
+            if (_targetPid > 0 && fgPid == (uint)_targetPid)
+            {
+                return true;
+            }
+
+            long overlayRaw = Interlocked.Read(ref _overlayHwndRaw);
+            if (overlayRaw != 0L)
+            {
+                IntPtr overlay = new IntPtr(overlayRaw);
+                if (fg == overlay || Win32Native.GetAncestor(fg, GaRoot) == overlay)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool MatchesFullscreenHotkey(int preset, bool ctrl, bool alt, bool shift, int vk)
+        {
+            if (preset == PresetAltEnter)
+            {
+                if (!ctrl && alt && !shift && vk == 0x0D) return true;
+                return ctrl && alt && !shift && vk == 0x46;
+            }
+            if (preset == PresetCtrlShiftF11)
+            {
+                if (ctrl && !alt && shift && vk == 0x7A) return true;
+                return ctrl && alt && !shift && vk == 0x46;
+            }
+            return ctrl && alt && !shift && (vk == 0x46 || vk == 0x0D);
+        }
+
+        private static bool TryConsumeCooldown(ref long lastMs, long cooldownMs)
+        {
+            long nowMs = (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
+            long prev = Interlocked.Read(ref lastMs);
+            if (nowMs - prev < cooldownMs) return false;
+            Interlocked.Exchange(ref lastMs, nowMs);
+            return true;
+        }
+
+        private static void EnqueueHotkey(string action)
+        {
+            HotkeyQueue.Enqueue(action);
+            AutoResetEvent sig = _signal;
+            if (sig != null) sig.Set();
+        }
+
+        private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0)
+            {
+                int w = wParam.ToInt32();
+                if (w == WmKeyDown || w == WmSysKeyDown)
+                {
+                    Win32Native.KBDLLHOOKSTRUCT kb = (Win32Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(
+                        lParam,
+                        typeof(Win32Native.KBDLLHOOKSTRUCT)
+                    );
+                    if ((kb.flags & 0x10u) == 0u)
+                    {
+                        int vk = (int)kb.vkCode;
+                        if (vk == 0x46 || vk == 0x0D || vk == 0x7A || vk == 0x42)
+                        {
+                            if (IsTargetOrOverlayForeground())
+                            {
+                                bool ctrl = (Win32Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
+                                bool alt = ((Win32Native.GetAsyncKeyState(0x12) & 0x8000) != 0) || ((kb.flags & 0x20u) != 0u);
+                                bool shift = (Win32Native.GetAsyncKeyState(0x10) & 0x8000) != 0;
+                                bool win = ((Win32Native.GetAsyncKeyState(0x5B) & 0x8000) != 0)
+                                    || ((Win32Native.GetAsyncKeyState(0x5C) & 0x8000) != 0);
+
+                                if (!win)
+                                {
+                                    if (ctrl && alt && !shift && vk == 0x42)
+                                    {
+                                        if (TryConsumeCooldown(ref _lastBubbleMs, 250L))
+                                        {
+                                            EnqueueHotkey("bubble");
+                                        }
+                                        return (IntPtr)1;
+                                    }
+                                    if (MatchesFullscreenHotkey(_hotkeyPreset, ctrl, alt, shift, vk))
+                                    {
+                                        if (TryConsumeCooldown(ref _lastFullscreenMs, 280L))
+                                        {
+                                            EnqueueHotkey("fullscreen");
+                                        }
+                                        return (IntPtr)1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Win32Native.CallNextHookEx(_hookHandle, nCode, wParam, lParam);
+        }
+    }
+
     internal static class WindowTrackerHelper
     {
         private const int PollIntervalMs = 200;
         private const uint WmClose = 0x0010;
-        private const byte VkControl = 0x11;
-        private const byte VkMenu = 0x12;
-        private const byte VkShift = 0x10;
+        private const ushort VkControl = 0x11;
+        private const ushort VkMenu = 0x12;
+        private const ushort VkShift = 0x10;
+        private const uint KeyeventfKeyup = 0x0002u;
+        private const int GwlStyle = -16;
+        private const int WsCaption = 0x00C00000;
+        private const uint MonitorDefaultToNearest = 2u;
 
         private static readonly ConcurrentQueue<string> InputQueue = new ConcurrentQueue<string>();
         // Wakes the poll loop as soon as a command arrives so FOCUS/HOTKEY/CLOSE
@@ -681,30 +1070,130 @@ namespace SilkWarpWinHelper
             }
         }
 
+        private static void FocusWindowReliably(IntPtr hWnd)
+        {
+            if (hWnd == IntPtr.Zero) return;
+            try
+            {
+                IntPtr fg = Win32Native.GetForegroundWindow();
+                if (fg == hWnd)
+                {
+                    Win32Native.BringWindowToTop(hWnd);
+                    return;
+                }
+                uint fgPid;
+                uint fgTid = fg != IntPtr.Zero ? Win32Native.GetWindowThreadProcessId(fg, out fgPid) : 0u;
+                uint targetPid;
+                uint targetTid = Win32Native.GetWindowThreadProcessId(hWnd, out targetPid);
+                uint curTid = Win32Native.GetCurrentThreadId();
+                bool attachedFg = false;
+                bool attachedTarget = false;
+                try
+                {
+                    if (fgTid != 0u && fgTid != curTid)
+                    {
+                        attachedFg = Win32Native.AttachThreadInput(curTid, fgTid, true);
+                    }
+                    if (targetTid != 0u && targetTid != curTid && targetTid != fgTid)
+                    {
+                        attachedTarget = Win32Native.AttachThreadInput(curTid, targetTid, true);
+                    }
+                    if (targetPid != 0u)
+                    {
+                        Win32Native.AllowSetForegroundWindow((int)targetPid);
+                    }
+                    Win32Native.BringWindowToTop(hWnd);
+                    Win32Native.SetForegroundWindow(hWnd);
+                }
+                finally
+                {
+                    if (attachedTarget) Win32Native.AttachThreadInput(curTid, targetTid, false);
+                    if (attachedFg) Win32Native.AttachThreadInput(curTid, fgTid, false);
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsWindowFullscreen(IntPtr hwnd, Win32Native.RECT wr, bool visible, bool minimized)
+        {
+            if (hwnd == IntPtr.Zero || !visible || minimized) return false;
+            IntPtr hMon = Win32Native.MonitorFromWindow(hwnd, MonitorDefaultToNearest);
+            if (hMon == IntPtr.Zero) return false;
+            Win32Native.MONITORINFOEX mi = new Win32Native.MONITORINFOEX();
+            mi.cbSize = Marshal.SizeOf(typeof(Win32Native.MONITORINFOEX));
+            if (!Win32Native.GetMonitorInfo(hMon, ref mi)) return false;
+
+            int style = Win32Native.GetWindowLong(hwnd, GwlStyle);
+            bool hasCaption = (style & WsCaption) == WsCaption;
+            if (hasCaption) return false;
+
+            return wr.Left <= mi.rcMonitor.Left + 2
+                && wr.Top <= mi.rcMonitor.Top + 2
+                && wr.Right >= mi.rcMonitor.Right - 2
+                && wr.Bottom >= mi.rcMonitor.Bottom - 2;
+        }
+
+        private static Win32Native.INPUT MakeKeyInput(ushort vk, uint flags)
+        {
+            Win32Native.INPUT inp = new Win32Native.INPUT();
+            inp.type = 1u; // INPUT_KEYBOARD
+            inp.u.ki.wVk = vk;
+            inp.u.ki.wScan = (ushort)Win32Native.MapVirtualKey((uint)vk, 0u);
+            inp.u.ki.dwFlags = flags;
+            inp.u.ki.time = 0u;
+            inp.u.ki.dwExtraInfo = IntPtr.Zero;
+            return inp;
+        }
+
+        private static void WaitPhysicalHotkeyRelease()
+        {
+            int[] watchKeys = new int[] { 0x11, 0x12, 0x10, 0x46, 0x0D, 0x7A, 0x42 };
+            for (int step = 0; step < 16; step++)
+            {
+                bool anyDown = false;
+                for (int i = 0; i < watchKeys.Length; i++)
+                {
+                    if ((Win32Native.GetAsyncKeyState(watchKeys[i]) & 0x8000) != 0)
+                    {
+                        anyDown = true;
+                        break;
+                    }
+                }
+                if (!anyDown) return;
+                Thread.Sleep(20);
+            }
+        }
+
         private static void SendHotkey(int vk)
         {
-            byte[] stales = new byte[] { 0x46, 0x0D };
-            for (int i = 0; i < stales.Length; i++)
-            {
-                byte s = stales[i];
-                Win32Native.keybd_event(s, (byte)Win32Native.MapVirtualKey((uint)s, 0), 0x0002u, UIntPtr.Zero);
-            }
+            WaitPhysicalHotkeyRelease();
 
-            byte scan = (byte)Win32Native.MapVirtualKey((uint)vk, 0);
-            byte[] mods = new byte[] { VkControl, VkMenu, VkShift };
-            for (int i = 0; i < mods.Length; i++)
+            int cbSize = Marshal.SizeOf(typeof(Win32Native.INPUT));
+            ushort key = (ushort)vk;
+            Win32Native.INPUT[] down = new Win32Native.INPUT[]
             {
-                byte m = mods[i];
-                Win32Native.keybd_event(m, (byte)Win32Native.MapVirtualKey((uint)m, 0), 0u, UIntPtr.Zero);
-            }
-            Win32Native.keybd_event((byte)vk, scan, 0u, UIntPtr.Zero);
-            Thread.Sleep(25);
-            Win32Native.keybd_event((byte)vk, scan, 0x0002u, UIntPtr.Zero);
-            for (int i = mods.Length - 1; i >= 0; i--)
+                MakeKeyInput(0x46, KeyeventfKeyup),
+                MakeKeyInput(0x0D, KeyeventfKeyup),
+                MakeKeyInput(0x7A, KeyeventfKeyup),
+                MakeKeyInput(0x42, KeyeventfKeyup),
+                MakeKeyInput(VkControl, 0u),
+                MakeKeyInput(VkMenu, 0u),
+                MakeKeyInput(VkShift, 0u),
+                MakeKeyInput(key, 0u),
+            };
+            Win32Native.SendInput((uint)down.Length, down, cbSize);
+            Thread.Sleep(30);
+
+            Win32Native.INPUT[] up = new Win32Native.INPUT[]
             {
-                byte m = mods[i];
-                Win32Native.keybd_event(m, (byte)Win32Native.MapVirtualKey((uint)m, 0), 0x0002u, UIntPtr.Zero);
-            }
+                MakeKeyInput(key, KeyeventfKeyup),
+                MakeKeyInput(VkShift, KeyeventfKeyup),
+                MakeKeyInput(VkMenu, KeyeventfKeyup),
+                MakeKeyInput(VkControl, KeyeventfKeyup),
+            };
+            Win32Native.SendInput((uint)up.Length, up, cbSize);
         }
 
         private static int ResolveHotkeyVk(string action)
@@ -712,6 +1201,7 @@ namespace SilkWarpWinHelper
             if (action == "FULLSCREEN") return 0x58; // X
             if (action == "PERF") return 0x53; // S
             if (action == "MOUSE") return 0x5A; // Z
+            if (action == "MOUSE_MODE") return 0x4D; // M
             return 0;
         }
 
@@ -725,6 +1215,8 @@ namespace SilkWarpWinHelper
 
             string desiredTitle = "";
             bool suppressLocalIme = true;
+            long overlayHwndRaw = 0L;
+            string fullscreenHotkey = "ctrl_alt_f";
             for (int i = 2; i < args.Length; i++)
             {
                 string arg = args[i];
@@ -747,9 +1239,22 @@ namespace SilkWarpWinHelper
                 {
                     suppressLocalIme = false;
                 }
+                else if (arg == "--overlay-hwnd" && i + 1 < args.Length)
+                {
+                    long parsedHwnd;
+                    if (long.TryParse(args[++i], out parsedHwnd))
+                    {
+                        overlayHwndRaw = parsedHwnd;
+                    }
+                }
+                else if (arg == "--fullscreen-hotkey" && i + 1 < args.Length)
+                {
+                    fullscreenHotkey = args[++i] ?? "ctrl_alt_f";
+                }
             }
 
             StartStdinReader();
+            KeyboardHookManager.Start(targetPid, overlayHwndRaw, fullscreenHotkey, InputSignal);
 
             string lastSig = "";
             bool exited = false;
@@ -758,6 +1263,9 @@ namespace SilkWarpWinHelper
             DateTime lastTitleSyncUtc = DateTime.MinValue;
             IntPtr lastImeHwnd = IntPtr.Zero;
             bool wasForeground = false;
+            bool wasFullscreen = false;
+            bool firstRect = true;
+            long rehookDueMs = 0L;
 
             Process targetProc = null;
             try
@@ -766,6 +1274,7 @@ namespace SilkWarpWinHelper
             }
             catch
             {
+                KeyboardHookManager.Stop();
                 EmitJson("{\"type\":\"exit\"}");
                 return 0;
             }
@@ -791,10 +1300,17 @@ namespace SilkWarpWinHelper
                         break;
                     }
 
+                    string hkAction;
+                    while (KeyboardHookManager.TryDequeueEvent(out hkAction))
+                    {
+                        EmitJson("{\"type\":\"hotkey\",\"action\":\"" + hkAction + "\"}");
+                    }
+
                     string cmd;
                     while (InputQueue.TryDequeue(out cmd))
                     {
-                        string upper = (cmd ?? "").Trim().ToUpperInvariant();
+                        string trimmed = (cmd ?? "").Trim();
+                        string upper = trimmed.ToUpperInvariant();
                         if (upper == "QUIT")
                         {
                             exited = true;
@@ -804,7 +1320,7 @@ namespace SilkWarpWinHelper
                         {
                             if (hwnd != IntPtr.Zero)
                             {
-                                Win32Native.SetForegroundWindow(hwnd);
+                                FocusWindowReliably(hwnd);
                             }
                             continue;
                         }
@@ -819,13 +1335,27 @@ namespace SilkWarpWinHelper
                             }
                             continue;
                         }
+                        if (upper.StartsWith("SET_HOTKEY:"))
+                        {
+                            KeyboardHookManager.SetPreset(trimmed.Substring(11));
+                            continue;
+                        }
+                        if (upper.StartsWith("SET_OVERLAY:"))
+                        {
+                            long nextOverlay;
+                            if (long.TryParse(trimmed.Substring(12).Trim(), out nextOverlay))
+                            {
+                                KeyboardHookManager.SetOverlayHwnd(nextOverlay);
+                            }
+                            continue;
+                        }
                         if (upper.StartsWith("HOTKEY:"))
                         {
                             string action = upper.Substring(7).Trim();
-                            if (hwnd != IntPtr.Zero)
+                            if (hwnd != IntPtr.Zero && Win32Native.GetForegroundWindow() != hwnd)
                             {
-                                Win32Native.SetForegroundWindow(hwnd);
-                                Thread.Sleep(60);
+                                FocusWindowReliably(hwnd);
+                                Thread.Sleep(45);
                             }
                             int vk = ResolveHotkeyVk(action);
                             if (vk > 0)
@@ -846,6 +1376,13 @@ namespace SilkWarpWinHelper
                         eofSince = DateTime.MinValue;
                     }
 
+                    long nowMs = (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
+                    if (rehookDueMs > 0L && nowMs >= rehookDueMs)
+                    {
+                        rehookDueMs = 0L;
+                        KeyboardHookManager.RequestReinstall();
+                    }
+
                     if (hwnd != IntPtr.Zero)
                     {
                         Win32Native.RECT wr;
@@ -859,6 +1396,7 @@ namespace SilkWarpWinHelper
                                 bool visible = Win32Native.IsWindowVisible(hwnd);
                                 bool minimized = Win32Native.IsIconic(hwnd);
                                 bool foreground = (Win32Native.GetForegroundWindow() == hwnd);
+                                bool fullscreen = IsWindowFullscreen(hwnd, wr, visible, minimized);
 
                                 if (!string.IsNullOrEmpty(desiredTitle))
                                 {
@@ -876,7 +1414,15 @@ namespace SilkWarpWinHelper
                                     SuppressLocalIme(hwnd);
                                     lastImeHwnd = hwnd;
                                 }
+
+                                if ((!wasForeground && foreground) || (!firstRect && fullscreen != wasFullscreen))
+                                {
+                                    // Re-seat our LL hook after SDL installs captureSystemKeys on focus/fullscreen entry.
+                                    rehookDueMs = nowMs + 180L;
+                                }
                                 wasForeground = foreground;
+                                wasFullscreen = fullscreen;
+                                firstRect = false;
 
                                 string sig = string.Concat(
                                     wr.Left.ToString(), ",",
@@ -887,7 +1433,8 @@ namespace SilkWarpWinHelper
                                     cr.Bottom.ToString(), ",",
                                     visible ? "1" : "0", ",",
                                     minimized ? "1" : "0", ",",
-                                    foreground ? "1" : "0"
+                                    foreground ? "1" : "0", ",",
+                                    fullscreen ? "1" : "0"
                                 );
                                 if (!string.Equals(sig, lastSig, StringComparison.Ordinal))
                                 {
@@ -902,7 +1449,8 @@ namespace SilkWarpWinHelper
                                     json.Append("\"clientHeight\":").Append(cr.Bottom).Append(",");
                                     json.Append("\"visible\":").Append(visible ? "true" : "false").Append(",");
                                     json.Append("\"minimized\":").Append(minimized ? "true" : "false").Append(",");
-                                    json.Append("\"foreground\":").Append(foreground ? "true" : "false");
+                                    json.Append("\"foreground\":").Append(foreground ? "true" : "false").Append(",");
+                                    json.Append("\"fullscreen\":").Append(fullscreen ? "true" : "false");
                                     json.Append("}");
                                     EmitJson(json.ToString());
                                 }
@@ -910,11 +1458,19 @@ namespace SilkWarpWinHelper
                         }
                     }
 
-                    InputSignal.WaitOne(PollIntervalMs);
+                    int waitMs = PollIntervalMs;
+                    if (rehookDueMs > 0L)
+                    {
+                        long rem = rehookDueMs - ((Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency);
+                        if (rem < 10L) waitMs = 10;
+                        else if (rem < waitMs) waitMs = (int)rem;
+                    }
+                    InputSignal.WaitOne(waitMs);
                 }
             }
             finally
             {
+                KeyboardHookManager.Stop();
                 if (targetProc != null)
                 {
                     targetProc.Dispose();

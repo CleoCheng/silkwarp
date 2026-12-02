@@ -6,6 +6,7 @@ import type {
   DeviceAgentSessionResult,
   DeviceInfo,
   DisplayMonitorInfo,
+  FloatingBarMode,
   InvitePreview,
   InviteTicket,
   NetworkDiagnosticsReport,
@@ -130,6 +131,10 @@ function buildPreviewSession(device: DeviceInfo): ActiveSessionState {
     clientDisplayRefreshHz: 144,
     hostDisplayResolution: "3840x2160",
     windowRect: null,
+    isFullscreen: previewState.settings.preset.displayMode !== "windowed",
+    floatingMode: "bubble",
+    bubbleEdge: "right",
+    bubbleExpanded: false,
     reconnecting: false,
     startedAt: Date.now(),
     agentConnected: true,
@@ -237,7 +242,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.4.1",
+  appVersion: "3.6.0",
   authenticated: false,
   user: null,
   bootstrap: null,
@@ -264,6 +269,7 @@ let previewState: AppRuntimeState = {
       showPerfOverlay: false,
       captureSystemKeys: "fullscreen",
       packetSize: "auto",
+      fullscreenHotkey: "ctrl_alt_f",
     },
     requireAccessPassword: true,
     hasAccessPassword: true,
@@ -602,11 +608,28 @@ const previewFallback: SilkWarpBridge = {
   fitSessionWindow: async () => previewSessionState,
   toggleSessionFullscreen: async () => {
     if (!previewSessionState) return null;
-    const nextMode = previewSessionState.preset.displayMode === "fullscreen" ? "windowed" : "fullscreen";
+    const nextIsFs = !previewSessionState.isFullscreen;
+    const nextMode = nextIsFs ? "borderless" : "windowed";
     previewSessionState = {
       ...previewSessionState,
+      isFullscreen: nextIsFs,
       preset: { ...previewSessionState.preset, displayMode: nextMode },
       effectivePreset: { ...previewSessionState.effectivePreset, displayMode: nextMode },
+    };
+    previewState = {
+      ...previewState,
+      settings: { ...previewState.settings, preset: previewSessionState.preset },
+    };
+    return previewSessionState;
+  },
+  toggleSessionMouseMode: async (absolute?: boolean) => {
+    if (!previewSessionState) return null;
+    const nextAbsolute =
+      typeof absolute === "boolean" ? absolute : !previewSessionState.preset.absoluteMouse;
+    previewSessionState = {
+      ...previewSessionState,
+      preset: { ...previewSessionState.preset, absoluteMouse: nextAbsolute },
+      effectivePreset: { ...previewSessionState.effectivePreset, absoluteMouse: nextAbsolute },
     };
     previewState = {
       ...previewState,
@@ -620,7 +643,18 @@ const previewFallback: SilkWarpBridge = {
   disconnectSession: async () => {
     previewSessionState = null;
   },
-  setSessionBarExpanded: async () => {},
+  setSessionBarExpanded: async (expanded: boolean) => {
+    if (previewSessionState) {
+      previewSessionState = { ...previewSessionState, bubbleExpanded: Boolean(expanded) };
+    }
+  },
+  setSessionFloatingMode: async (mode: FloatingBarMode) => {
+    if (!previewSessionState) return null;
+    previewSessionState = { ...previewSessionState, floatingMode: mode };
+    return previewSessionState;
+  },
+  moveSessionBubble: async () => {},
+  finishSessionBubbleDrag: async () => {},
   nudgeSessionBarOffset: async () => {},
   refreshSessionDisplays: async () => previewSessionState,
   selectSessionDisplay: async (displayId: string) => {

@@ -62,11 +62,14 @@ const QUALITY_BADGES: Record<StreamQualitySummary["level"], { label: string; cla
   poor: { label: "卡顿", className: "text-rose-300" },
 };
 
-/** Measured numbers for the device card: frame drops, network RTT, decode time. */
+/** Measured numbers for the device card: frame drops, network/host RTT, decode time. */
 function formatQualityDetail(q: StreamQualitySummary): string {
   const drop = (q.networkDropPercent ?? 0) + (q.jitterDropPercent ?? 0);
   const parts = [`丢帧 ${drop.toFixed(1)}%`];
   if (q.networkLatencyMs != null) parts.push(`网络 ${Math.round(q.networkLatencyMs)} ms`);
+  if (q.hostLatencyAvgMs != null && q.hostLatencyAvgMs >= 10) {
+    parts.push(`主机 ${Math.round(q.hostLatencyAvgMs)} ms`);
+  }
   if (q.decodeMs != null) parts.push(`解码 ${q.decodeMs.toFixed(1)} ms`);
   return parts.join(" · ");
 }
@@ -609,7 +612,6 @@ export function DevicesView({
                           ...preset,
                           resolutionMode: "follow_client",
                           resolution: localDisplayRes || preset.resolution,
-                          streamApp: "Virtual Display",
                         });
                       } else if (m.value === "follow_host") {
                         updatePresetSafe({
@@ -634,13 +636,22 @@ export function DevicesView({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5" title="连接后按 Ctrl+Alt+F 或 Ctrl+Alt+Enter 快速切换全屏/窗口">
+          <div
+            className="flex items-center gap-1.5"
+            title={`连接后按 ${
+              preset.fullscreenHotkey === "alt_enter"
+                ? "Alt+Enter"
+                : preset.fullscreenHotkey === "ctrl_shift_f11"
+                  ? "Ctrl+Shift+F11"
+                  : "Ctrl+Alt+F / Ctrl+Alt+Enter"
+            } 快速切换全屏/窗口（可在悬浮气泡中自定义）`}
+          >
             <span className="text-slate-500">显示模式</span>
             <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
               {([
                 { value: "windowed", label: "窗口" },
-                { value: "borderless", label: "无边框" },
-                { value: "fullscreen", label: "全屏" },
+                { value: "borderless", label: "无边框全屏" },
+                { value: "fullscreen", label: "独占全屏" },
               ] as const).map((m) => (
                 <button
                   key={m.value}
@@ -683,7 +694,7 @@ export function DevicesView({
 
           <div
             className="flex items-center gap-1.5"
-            title="桌面绝对适合自由跨窗办公；1000Hz+ 电竞鼠标若拖动微卡，切换「极速原生」可批量传输原始输入（按 Ctrl+Alt+Shift+Z 释放指针）"
+            title="桌面绝对适合自由跨窗办公（已禁用加速与 DPI 纠偏）；1000Hz+ 电竞鼠标若拖动微卡，切换「极速原生」可批量传输原始输入（支持会话内零断流秒切，按 Ctrl+Alt+Shift+Z 释放指针）"
           >
             <span className="text-slate-500">鼠标模式</span>
             <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">

@@ -1,6 +1,7 @@
 import type {
   DisplayMode,
   DisplayMonitorInfo,
+  FullscreenHotkeyPreset,
   ResolutionMode,
   StreamAppTarget,
   StreamPreset,
@@ -33,7 +34,18 @@ export const DEFAULT_STREAM_PRESET: StreamPreset = {
   showPerfOverlay: false,
   captureSystemKeys: "fullscreen",
   packetSize: "auto",
+  fullscreenHotkey: "ctrl_alt_f",
 };
+
+const FULLSCREEN_HOTKEY_LABELS: Record<FullscreenHotkeyPreset, string> = {
+  ctrl_alt_f: "Ctrl+Alt+F",
+  alt_enter: "Alt+Enter",
+  ctrl_shift_f11: "Ctrl+Shift+F11",
+};
+
+export function formatFullscreenHotkeyLabel(preset?: FullscreenHotkeyPreset): string {
+  return (preset && FULLSCREEN_HOTKEY_LABELS[preset]) || FULLSCREEN_HOTKEY_LABELS.ctrl_alt_f;
+}
 
 /**
  * Picks the cadence-matched FPS tier for a client display refresh rate so
@@ -108,8 +120,23 @@ export function isLocalLanLink(routeType: string, link?: StreamLinkQuality | nul
   return loss < 0.5;
 }
 
+/**
+ * Detects a low-latency local/near-LAN relay hop (e.g. symmetric-NAT peers on the
+ * same LAN hopping through a local node at <15ms UDP RTT with negligible loss)
+ * so we do not needlessly force VSync queuing or 60fps/12Mbps WAN throttling.
+ */
+export function isLowLatencyRelay(routeType: string, link?: StreamLinkQuality | null): boolean {
+  if (!routeType.trim().toLowerCase().startsWith("relay")) return false;
+  if (isTcpOnlyTunnel(link?.tunnel)) return false;
+  if (typeof link?.latencyMs !== "number" || !Number.isFinite(link.latencyMs) || link.latencyMs >= 15) {
+    return false;
+  }
+  const loss = typeof link?.lossPercent === "number" && Number.isFinite(link.lossPercent) ? link.lossPercent : 0;
+  return loss < 0.5;
+}
+
 export function isDegradedLink(routeType: string, link?: StreamLinkQuality | null): boolean {
-  if (routeType.trim().toLowerCase().startsWith("relay")) return true;
+  if (routeType.trim().toLowerCase().startsWith("relay") && !isLowLatencyRelay(routeType, link)) return true;
   if (isTcpOnlyTunnel(link?.tunnel)) return true;
   if (typeof link?.latencyMs === "number" && Number.isFinite(link.latencyMs) && link.latencyMs >= 60) {
     return true;
@@ -127,6 +154,7 @@ const ALLOWED_DISPLAY_MODES: DisplayMode[] = ["windowed", "borderless", "fullscr
 const ALLOWED_RESOLUTION_MODES: ResolutionMode[] = ["follow_client", "follow_host", "fit_window", "fixed"];
 const ALLOWED_STREAM_APPS: StreamAppTarget[] = ["Virtual Display", "Desktop"];
 const ALLOWED_SYSTEM_KEY_MODES: SystemKeyCaptureMode[] = ["always", "fullscreen", "never"];
+const ALLOWED_FULLSCREEN_HOTKEYS: FullscreenHotkeyPreset[] = ["ctrl_alt_f", "alt_enter", "ctrl_shift_f11"];
 
 const MIN_BITRATE_MBPS = 4;
 const MAX_BITRATE_MBPS = 100;
@@ -185,6 +213,10 @@ export function normalizeStreamPreset(raw?: Partial<StreamPreset> | null): Strea
     ? (src.captureSystemKeys as SystemKeyCaptureMode)
     : d.captureSystemKeys;
 
+  const fullscreenHotkey = ALLOWED_FULLSCREEN_HOTKEYS.includes(src.fullscreenHotkey as FullscreenHotkeyPreset)
+    ? (src.fullscreenHotkey as FullscreenHotkeyPreset)
+    : d.fullscreenHotkey;
+
   return {
     resolution,
     resolutionMode,
@@ -201,6 +233,7 @@ export function normalizeStreamPreset(raw?: Partial<StreamPreset> | null): Strea
     showPerfOverlay: boolOr(src.showPerfOverlay, d.showPerfOverlay),
     captureSystemKeys,
     packetSize: normalizePacketSize(src.packetSize),
+    fullscreenHotkey,
   };
 }
 
@@ -312,8 +345,9 @@ export function resolveTargetResolution(
 }
 
 /**
- * Configures SDL3/SDL2 environment variables so the local client IME does not
- * hijack text input and relative mouse scaling/clickthrough remain 1:1 on Windows DPI.
+ * Configures SDL2 environment variables so the local client IME does not
+ * hijack text input, relative mouse scaling/warp stay 1:1 on Windows DPI,
+ * and focus loss does not minimize full-screen sessions.
  */
 export function buildMoonlightSpawnEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return {
@@ -322,7 +356,12 @@ export function buildMoonlightSpawnEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.Proc
     SDL_IME_IMPLEMENTED_UI: "composition,candidates",
     SDL_MOUSE_RELATIVE_SCALING: "0",
     SDL_MOUSE_RELATIVE_SYSTEM_SCALE: "0",
+    SDL_MOUSE_RELATIVE_MODE_WARP: "0",
+    SDL_MOUSE_AUTO_CAPTURE: "1",
     SDL_MOUSE_FOCUS_CLICKTHROUGH: "1",
+    SDL_WINDOWS_DPI_AWARENESS: "permonitorv2",
+    SDL_TIMER_RESOLUTION: "1",
+    SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS: "0",
   };
 }
 
@@ -375,6 +414,7 @@ export function computeEffectivePreset(
 
   const tcpOnly = isTcpOnlyTunnel(link?.tunnel);
   const isRelay = routeType.trim().toLowerCase().startsWith("relay");
+  const wanRelay = isRelay && !isLowLatencyRelay(routeType, link);
   const loss = typeof link?.lossPercent === "number" && Number.isFinite(link.lossPercent) ? link.lossPercent : 0;
   const refresh60Only =
     typeof link?.clientRefreshHz === "number" &&
@@ -383,9 +423,9 @@ export function computeEffectivePreset(
     link.clientRefreshHz <= 65;
 
   const fps: StreamPreset["fps"] =
-    (refresh60Only || isRelay || tcpOnly) && preset.fps > 60 ? 60 : preset.fps;
+    (refresh60Only || wanRelay || tcpOnly) && preset.fps > 60 ? 60 : preset.fps;
 
-  if (isRelay || tcpOnly || loss >= 2) {
+  if (wanRelay || tcpOnly || loss >= 2) {
     const m = /^(\d{3,4})x(\d{3,4})$/.exec(preset.resolution);
     const pixels = m ? Number(m[1]) * Number(m[2]) : 2560 * 1440;
     let ceiling = pixels <= 1920 * 1080 ? 10 : pixels <= 2560 * 1440 ? 12 : 18;
@@ -396,7 +436,7 @@ export function computeEffectivePreset(
   }
 
   const yuv444 =
-    Boolean(preset.yuv444) && !isRelay && !tcpOnly && loss < 2 && !hasRecoveryCap;
+    Boolean(preset.yuv444) && !wanRelay && !tcpOnly && loss < 2 && !hasRecoveryCap;
 
   return {
     ...preset,

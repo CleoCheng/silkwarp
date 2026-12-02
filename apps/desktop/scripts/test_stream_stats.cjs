@@ -193,6 +193,20 @@ test("assessStreamQuality: latency variance alone is fair", () => {
   assert.deepEqual(result.reasons, ["网络延迟波动 ±15 ms"]);
 });
 
+test("assessStreamQuality: flags high host capture/encode latency", () => {
+  const fairHost = assessStreamQuality(cleanStats({ hostLatencyAvgMs: 18, hostLatencyMaxMs: 32 }), { targetFps: 60 });
+  assert.equal(fairHost.level, "fair");
+  assert.deepEqual(fairHost.reasons, ["主机编码延迟 18 ms"]);
+  assert.match(fairHost.hint, /采集\/编码延迟偏高/);
+
+  const poorHostAvg = assessStreamQuality(cleanStats({ hostLatencyAvgMs: 25, hostLatencyMaxMs: 76 }), { targetFps: 60 });
+  assert.equal(poorHostAvg.level, "poor");
+
+  const poorHostPeak = assessStreamQuality(cleanStats({ hostLatencyAvgMs: 9, hostLatencyMaxMs: 68 }), { targetFps: 60 });
+  assert.equal(poorHostPeak.level, "poor");
+  assert.deepEqual(poorHostPeak.reasons, ["主机编码峰值 68 ms"]);
+});
+
 test("summarizeSessionRecord: skips short or stat-less sessions", () => {
   assert.equal(summarizeSessionRecord(sessionRecord({ durationSec: MIN_SUMMARY_DURATION_SEC - 1 })), null);
   assert.equal(summarizeSessionRecord(sessionRecord({ stats: null, quality: null })), null);
@@ -207,6 +221,7 @@ test("summarizeSessionRecord: keeps what the device card shows", () => {
   assert.equal(summary.networkLatencyMs, 12);
   assert.equal(summary.resolution, "2560x1440");
   assert.equal(summary.vsyncPacing, false);
+  assert.equal(summary.hostLatencyAvgMs, 3);
   assert.match(summary.hint, /「码率」/);
 });
 

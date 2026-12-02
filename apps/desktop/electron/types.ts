@@ -113,7 +113,15 @@ export type DisplayMode = "windowed" | "borderless" | "fullscreen";
 export type ResolutionMode = "follow_client" | "follow_host" | "fit_window" | "fixed";
 export type StreamAppTarget = "Virtual Display" | "Desktop";
 export type SystemKeyCaptureMode = "always" | "fullscreen" | "never";
-export type SessionHotkeyAction = "fullscreen" | "perf" | "mouse";
+export type SessionHotkeyAction = "fullscreen" | "perf" | "mouse" | "mouse_mode";
+export type FullscreenHotkeyPreset = "ctrl_alt_f" | "alt_enter" | "ctrl_shift_f11";
+export type FloatingBarMode = "bubble" | "bar";
+export type BubbleDockEdge = "left" | "right" | "top";
+
+export interface FloatingBubbleAnchor {
+  edge: BubbleDockEdge;
+  ratio: number;
+}
 
 export interface StreamPreset {
   resolution: string;
@@ -131,6 +139,7 @@ export interface StreamPreset {
   showPerfOverlay: boolean;
   captureSystemKeys: SystemKeyCaptureMode;
   packetSize: "auto" | number;
+  fullscreenHotkey?: FullscreenHotkeyPreset;
 }
 
 export interface ConnectProgressEvent {
@@ -155,6 +164,7 @@ export interface WindowRect {
   visible: boolean;
   minimized: boolean;
   foreground: boolean;
+  fullscreen?: boolean;
 }
 
 export interface ActiveSessionState {
@@ -172,6 +182,10 @@ export interface ActiveSessionState {
   clientDisplayRefreshHz?: number;
   hostDisplayResolution?: string;
   windowRect: WindowRect | null;
+  isFullscreen: boolean;
+  floatingMode: FloatingBarMode;
+  bubbleEdge: BubbleDockEdge;
+  bubbleExpanded: boolean;
   reconnecting: boolean;
   reconnectAttempt?: number;
   reconnectStatus?: string;

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronUp,
+  CircleDot,
   ClipboardCheck,
   ClipboardCopy,
   Crosshair,
@@ -22,6 +23,7 @@ import {
   Monitor,
   MonitorOff,
   MousePointer2,
+  PanelTop,
   Power,
   Radio,
   RefreshCw,
@@ -35,6 +37,7 @@ import type {
   ActiveSessionState,
   ClipboardKind,
   DisplayMode,
+  FullscreenHotkeyPreset,
   RemoteFileListing,
   ResolutionMode,
   StreamAppTarget,
@@ -53,6 +56,12 @@ const RESOLUTION_PRESETS: Array<{ label: string; value: string }> = [
 
 const FPS_PRESETS: Array<StreamPreset["fps"]> = [30, 60, 120, 144];
 
+const FULLSCREEN_HOTKEY_LABELS: Record<FullscreenHotkeyPreset, string> = {
+  ctrl_alt_f: "Ctrl+Alt+F",
+  alt_enter: "Alt+Enter",
+  ctrl_shift_f11: "Ctrl+Shift+F11",
+};
+
 function resolutionBadgeLabel(preset: StreamPreset): string {
   if (preset.resolutionMode === "follow_client") return "跟随主控端";
   if (preset.resolutionMode === "follow_host") return "跟随被控端";
@@ -61,9 +70,9 @@ function resolutionBadgeLabel(preset: StreamPreset): string {
   return matched ? matched.label : preset.resolution.replace("x", "×");
 }
 
-function routeLabel(routeType: string): string {
+function routeLabel(routeType: string, lowLatencyRelay = false): string {
   const r = routeType.toLowerCase();
-  if (r.startsWith("relay")) return "私有中继";
+  if (r.startsWith("relay")) return lowLatencyRelay ? "局域网中继" : "私有中继";
   if (r === "p2p") return "极速直连";
   if (r === "local") return "局域网";
   return routeType || "连接中";
@@ -415,6 +424,9 @@ export function SessionBar() {
   const [dragActive, setDragActive] = useState(false);
   const [fileDrawerOpen, setFileDrawerOpen] = useState(false);
   const [clipboardBusy, setClipboardBusy] = useState(false);
+  const [bubbleActive, setBubbleActive] = useState(true);
+  const [bubbleHovered, setBubbleHovered] = useState(false);
+  const [bubbleDragging, setBubbleDragging] = useState(false);
   const dragRef = useRef<{ lastX: number; moved: boolean } | null>(null);
   const dragDepthRef = useRef(0);
   const confirmTimerRef = useRef<number | null>(null);
@@ -424,6 +436,42 @@ export function SessionBar() {
     void bridge.getSessionState().then(setState);
     return bridge.onSessionChanged(setState);
   }, [bridge]);
+
+  useEffect(() => {
+    if (state && typeof state.bubbleExpanded === "boolean") {
+      setExpanded(state.bubbleExpanded);
+    }
+  }, [state?.bubbleExpanded]);
+
+  useEffect(() => {
+    if (
+      expanded ||
+      state?.floatingMode !== "bubble" ||
+      bubbleHovered ||
+      bubbleDragging ||
+      dragActive ||
+      state?.reconnecting
+    ) {
+      setBubbleActive(true);
+      return;
+    }
+    setBubbleActive(true);
+    const timer = window.setTimeout(() => setBubbleActive(false), 3500);
+    return () => window.clearTimeout(timer);
+  }, [expanded, state?.floatingMode, state?.bubbleEdge, bubbleHovered, bubbleDragging, dragActive, state?.reconnecting]);
+
+  useEffect(() => {
+    if (!expanded) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setExpanded(false);
+        void bridge.setSessionBarExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [bridge, expanded]);
 
   useEffect(() => {
     if (!state?.reconnecting) return;
@@ -575,6 +623,73 @@ export function SessionBar() {
     window.addEventListener("pointerup", onUp);
   }
 
+  function startBubblePointer(e: React.PointerEvent<HTMLButtonElement>) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const targetEl = e.currentTarget;
+    try {
+      targetEl.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if synthetic event lacks pointer capture support
+    }
+
+    const startScreenX = e.screenX;
+    const startScreenY = e.screenY;
+    const winOriginX = e.screenX - e.clientX;
+    const winOriginY = e.screenY - e.clientY;
+    let moved = false;
+    let rafId: number | null = null;
+    let pendingX = winOriginX;
+    let pendingY = winOriginY;
+
+    const flushMove = () => {
+      rafId = null;
+      void bridge.moveSessionBubble(pendingX, pendingY);
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.screenX - startScreenX;
+      const dy = ev.screenY - startScreenY;
+      if (!moved && Math.hypot(dx, dy) >= 4) {
+        moved = true;
+        setBubbleDragging(true);
+      }
+      if (!moved) return;
+      pendingX = Math.round(winOriginX + dx);
+      pendingY = Math.round(winOriginY + dy);
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushMove);
+      }
+    };
+
+    const finish = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      try {
+        if (targetEl.hasPointerCapture?.(e.pointerId)) {
+          targetEl.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      if (moved) {
+        setBubbleDragging(false);
+        void bridge.moveSessionBubble(pendingX, pendingY).then(() => bridge.finishSessionBubbleDrag());
+      } else {
+        toggleExpanded();
+      }
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  }
+
   // --- Stage 3: OS drag-and-drop file transfer ---
 
   function handleDragEnter(e: React.DragEvent) {
@@ -681,13 +796,21 @@ export function SessionBar() {
   }
 
   const preset = state.preset;
-  const route = routeLabel(state.routeType);
+  const floatingMode = state.floatingMode ?? "bubble";
+  const lowLatencyRelay =
+    state.routeType.toLowerCase().startsWith("relay") &&
+    state.latencyMs != null &&
+    state.latencyMs < 15 &&
+    (state.lossPercent ?? 0) < 0.5;
+  const route = routeLabel(state.routeType, lowLatencyRelay);
   const latency = state.latencyMs != null ? `${Math.round(state.latencyMs)}ms` : "--";
   const protoUpper = (state.tunnelProto || "").toLowerCase();
   const protoTag = protoUpper && protoUpper !== "-" ? (protoUpper.includes("udp") ? "UDP" : "TCP") : "";
   const lossTag =
     state.lossPercent != null && state.lossPercent >= 1 ? ` · 丢包 ${state.lossPercent.toFixed(0)}%` : "";
-  const isFullscreen = preset.displayMode === "fullscreen";
+  const isFullscreen =
+    typeof state.isFullscreen === "boolean" ? state.isFullscreen : preset.displayMode !== "windowed";
+  const hotkeyLabel = FULLSCREEN_HOTKEY_LABELS[preset.fullscreenHotkey ?? "ctrl_alt_f"];
   const cappedByRelay =
     state.effectivePreset.bitrateMbps < preset.bitrateMbps ||
     state.effectivePreset.fps < preset.fps;
@@ -697,6 +820,50 @@ export function SessionBar() {
   ) : (
     <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
   );
+
+  if (!expanded && floatingMode === "bubble") {
+    return (
+      <div className="flex h-screen w-screen items-center justify-center bg-transparent select-none" {...dragProps}>
+        <button
+          type="button"
+          aria-label="展开远程控制气泡"
+          title={`${state.device.name} · ${route} ${latency} · 单击展开工具箱 / 拖动贴边 / ${hotkeyLabel} 全屏 / Ctrl+Alt+B 开关`}
+          onPointerEnter={() => setBubbleHovered(true)}
+          onPointerLeave={() => setBubbleHovered(false)}
+          onPointerDown={startBubblePointer}
+          className={`relative flex h-[46px] w-[46px] flex-col items-center justify-center rounded-full border backdrop-blur-xl transition-all duration-200 ${
+            dragActive
+              ? "scale-110 border-sky-400 bg-sky-500/35 ring-2 ring-sky-400/70"
+              : state.reconnecting
+                ? "border-amber-400/75 bg-[#12192b]/95 shadow-[0_8px_24px_rgba(0,0,0,0.6)]"
+                : "border-sky-400/45 bg-[#0d1424]/92 shadow-[0_8px_24px_rgba(0,0,0,0.58)] hover:border-sky-300/80"
+          } ${bubbleDragging ? "scale-105 cursor-grabbing" : "cursor-pointer hover:scale-105"} ${
+            bubbleActive ? "opacity-100" : "opacity-60 hover:opacity-100"
+          }`}
+        >
+          <span
+            className={`absolute top-1 right-1 h-2 w-2 rounded-full ${
+              state.reconnecting
+                ? pulse
+                  ? "bg-amber-300"
+                  : "bg-amber-500/40"
+                : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.95)]"
+            }`}
+          />
+          {dragActive ? (
+            <Upload className="h-4 w-4 text-sky-100" />
+          ) : (
+            <>
+              <span className="text-[11px] font-black leading-none tracking-tight text-sky-100">SW</span>
+              <span className="mt-0.5 text-[8px] font-mono leading-none text-slate-300">
+                {state.reconnecting ? "重连" : latency}
+              </span>
+            </>
+          )}
+        </button>
+      </div>
+    );
+  }
 
   if (!expanded) {
     return (
@@ -752,6 +919,18 @@ export function SessionBar() {
 
           <button
             type="button"
+            aria-label="切换为悬浮工具气泡"
+            title="切换为悬浮工具气泡"
+            onClick={() =>
+              void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)
+            }
+            className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-sky-200"
+          >
+            <CircleDot className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             aria-label={state.clipboardSyncEnabled ? "暂停双向剪贴板同步" : "开启双向剪贴板同步"}
             title={state.clipboardSyncEnabled ? "双向剪贴板同步已开启（点击暂停）" : "双向剪贴板同步已暂停（点击开启）"}
             onClick={() => void handleClipboardToggle(!state.clipboardSyncEnabled)}
@@ -768,7 +947,7 @@ export function SessionBar() {
           <button
             type="button"
             aria-label={isFullscreen ? "退出全屏" : "进入全屏"}
-            title={isFullscreen ? "退出全屏 (Ctrl+Alt+F)" : "进入全屏 (Ctrl+Alt+F)"}
+            title={isFullscreen ? `退出全屏 (${hotkeyLabel})` : `进入全屏 (${hotkeyLabel})`}
             onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
             className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
           >
@@ -815,8 +994,10 @@ export function SessionBar() {
         )}
         {/* Title bar */}
         <div
-          onPointerDown={startDrag}
-          className="flex cursor-grab items-center gap-2 border-b border-white/10 px-3 py-2 active:cursor-grabbing"
+          onPointerDown={floatingMode === "bar" ? startDrag : undefined}
+          className={`flex items-center gap-2 border-b border-white/10 px-3 py-2 ${
+            floatingMode === "bar" ? "cursor-grab active:cursor-grabbing" : ""
+          }`}
         >
           {statusDot}
           <span className="text-[11px] font-bold text-slate-100">{state.device.name}</span>
@@ -833,6 +1014,20 @@ export function SessionBar() {
           <div className="ml-auto flex items-center gap-1">
             <button
               type="button"
+              onClick={() =>
+                void bridge
+                  .setSessionFloatingMode(floatingMode === "bubble" ? "bar" : "bubble")
+                  .then(applySession)
+                  .catch(reportSessionError)
+              }
+              title={floatingMode === "bubble" ? "切换为顶部悬浮条" : "切换为悬浮工具气泡"}
+              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-400/40 hover:text-white"
+            >
+              {floatingMode === "bubble" ? <PanelTop className="h-3 w-3" /> : <CircleDot className="h-3 w-3" />}
+              {floatingMode === "bubble" ? "顶部条" : "悬浮球"}
+            </button>
+            <button
+              type="button"
               onClick={() => void bridge.focusSessionRemote()}
               className="rounded-md px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-white/10 hover:text-white"
             >
@@ -841,7 +1036,7 @@ export function SessionBar() {
             <button
               type="button"
               aria-label="收起设置"
-              title="收起设置"
+              title="收起设置 (Esc)"
               onClick={toggleExpanded}
               className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-white"
             >
@@ -865,6 +1060,64 @@ export function SessionBar() {
         )}
 
         <div className="flex-1 space-y-3 overflow-y-auto px-3 py-2.5 text-slate-200">
+          {/* Quick hero controls (1-click frequent actions) */}
+          <div className="grid grid-cols-4 gap-1.5">
+            <button
+              type="button"
+              onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
+              title={`快捷切换全屏/窗口（${hotkeyLabel}）`}
+              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-2 text-[10px] font-semibold transition-colors ${
+                isFullscreen
+                  ? "border-sky-400/60 bg-sky-400/15 text-sky-100"
+                  : "border-white/10 bg-black/25 text-slate-200 hover:border-sky-400/40 hover:text-white"
+              }`}
+            >
+              {isFullscreen ? <Minimize2 className="h-3.5 w-3.5 text-sky-300" /> : <Maximize2 className="h-3.5 w-3.5 text-sky-300" />}
+              <span>{isFullscreen ? "退出全屏" : "进入全屏"}</span>
+              <span className="font-mono text-[8px] text-slate-400">{hotkeyLabel}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void bridge.toggleSessionMouseMode().then(applySession).catch(reportSessionError)}
+              title="零断流秒切鼠标模式：桌面绝对 / 极速原生"
+              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-2 text-[10px] font-semibold transition-colors ${
+                !preset.absoluteMouse
+                  ? "border-emerald-400/55 bg-emerald-500/15 text-emerald-100"
+                  : "border-white/10 bg-black/25 text-slate-200 hover:border-sky-400/40 hover:text-white"
+              }`}
+            >
+              <MousePointer2 className="h-3.5 w-3.5 text-emerald-300" />
+              <span>{preset.absoluteMouse ? "桌面绝对" : "极速原生"}</span>
+              <span className="text-[8px] text-slate-400">点击秒切</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={clipboardBusy || !state.agentConnected}
+              onClick={() => void handleClipboardToggle(!state.clipboardSyncEnabled)}
+              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-2 text-[10px] font-semibold transition-colors disabled:opacity-40 ${
+                state.clipboardSyncEnabled
+                  ? "border-sky-400/50 bg-sky-400/10 text-sky-100"
+                  : "border-white/10 bg-black/25 text-slate-400 hover:text-white"
+              }`}
+            >
+              <ClipboardCopy className="h-3.5 w-3.5 text-fuchsia-300" />
+              <span>剪贴板同步</span>
+              <span className="text-[8px] text-slate-400">{state.clipboardSyncEnabled ? "已开启" : "已暂停"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void bridge.disconnectSession()}
+              className="flex flex-col items-center justify-center gap-0.5 rounded-xl border border-red-400/35 bg-red-500/10 px-2 py-2 text-[10px] font-semibold text-red-200 hover:bg-red-500/20"
+            >
+              <Unplug className="h-3.5 w-3.5" />
+              <span>断开连接</span>
+              <span className="text-[8px] text-red-300/75">结束会话</span>
+            </button>
+          </div>
+
           {/* Section 1: display */}
           <div className="space-y-1.5">
             <SectionTitle icon={<Monitor className="h-3 w-3 text-sky-400" />}>画面与窗口</SectionTitle>
@@ -874,22 +1127,25 @@ export function SessionBar() {
                 <div className="mb-0.5 flex items-center justify-between text-[9px] text-slate-500">
                   <span>显示模式</span>
                   <kbd
-                    title="全屏切换快捷键：Ctrl+Alt+F 或 Ctrl+Alt+Enter"
+                    title={`当前全屏切换快捷键：${hotkeyLabel}`}
                     className="rounded border border-white/15 bg-black/30 px-1 font-mono text-[8px] text-slate-400"
                   >
-                    Ctrl+Alt+F
+                    {hotkeyLabel}
                   </kbd>
                 </div>
                 <Segmented<DisplayMode>
                   value={preset.displayMode}
                   options={[
                     { value: "windowed", label: "窗口" },
-                    { value: "borderless", label: "无边框" },
-                    { value: "fullscreen", label: "全屏" },
+                    { value: "borderless", label: "无边框全屏" },
+                    { value: "fullscreen", label: "独占全屏" },
                   ]}
                   onChange={(displayMode) => {
                     if (displayMode === preset.displayMode) return;
-                    if (displayMode !== "borderless" && preset.displayMode !== "borderless") {
+                    if (
+                      (displayMode === "borderless" && preset.displayMode === "windowed") ||
+                      (displayMode === "windowed" && preset.displayMode !== "windowed")
+                    ) {
                       void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError);
                     } else {
                       patchOptions({ displayMode });
@@ -908,6 +1164,22 @@ export function SessionBar() {
                   onChange={(streamApp) => patchOptions({ streamApp })}
                 />
               </div>
+            </div>
+
+            <div>
+              <div className="mb-0.5 flex items-center justify-between text-[9px] text-slate-500">
+                <span>全屏切换快捷键</span>
+                <span className="text-slate-400">Ctrl+Alt+B 开关工具箱 · Esc 收起</span>
+              </div>
+              <Segmented<FullscreenHotkeyPreset>
+                value={preset.fullscreenHotkey ?? "ctrl_alt_f"}
+                options={[
+                  { value: "ctrl_alt_f", label: "Ctrl+Alt+F" },
+                  { value: "alt_enter", label: "Alt+Enter" },
+                  { value: "ctrl_shift_f11", label: "Ctrl+Shift+F11" },
+                ]}
+                onChange={(fullscreenHotkey) => patchOptions({ fullscreenHotkey })}
+              />
             </div>
 
             <div>
@@ -1062,8 +1334,8 @@ export function SessionBar() {
                 checked={preset.lowLatency}
                 onChange={(lowLatency) => patchOptions({ lowLatency })}
                 label="极速低延迟"
-                hint="25ms 内直连零排队渲染"
-                title="25ms 内直连启用 --no-vsync --no-frame-pacing 零缓冲；跨网波动或关闭时自动开启 VSync+帧平滑"
+                hint="15ms 内直连/近端中继零排队渲染"
+                title="25ms 内直连或 15ms 内局域网中继启用 --no-vsync --no-frame-pacing 零缓冲；跨网波动或关闭时自动开启 VSync+帧平滑"
               />
               <Toggle
                 checked={preset.muteHostAudio}
@@ -1094,20 +1366,22 @@ export function SessionBar() {
 
             <div>
               <div className="mb-0.5 flex items-center justify-between gap-2 text-[9px] text-slate-500">
-                <span>鼠标模式</span>
+                <span>鼠标模式（零断流秒切）</span>
                 <span className="truncate text-slate-400">
                   {preset.absoluteMouse
-                    ? "桌面绝对 · 自由跨窗"
-                    : "极速原生 · 批量原始输入（按 Ctrl+Alt+Shift+Z 释放指针）"}
+                    ? "桌面绝对（自由跨窗，已禁加速与 DPI 纠偏）"
+                    : "极速原生（Raw Input 批量传输 · Ctrl+Alt+Shift+Z 释放指针）"}
                 </span>
               </div>
               <Segmented<"absolute" | "relative">
                 value={preset.absoluteMouse ? "absolute" : "relative"}
                 options={[
                   { value: "absolute", label: "桌面绝对" },
-                  { value: "relative", label: "极速原生 (高刷/电竞鼠)" },
+                  { value: "relative", label: "极速原生 (高刷/零漂移)" },
                 ]}
-                onChange={(m) => patchOptions({ absoluteMouse: m === "absolute" })}
+                onChange={(m) =>
+                  void bridge.toggleSessionMouseMode(m === "absolute").then(applySession).catch(reportSessionError)
+                }
               />
             </div>
 
@@ -1144,10 +1418,10 @@ export function SessionBar() {
                 type="button"
                 onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
                 className="inline-flex items-center gap-1 rounded-md border border-sky-400/35 bg-sky-500/10 px-2 py-1 text-[10px] font-semibold text-sky-200 hover:bg-sky-500/20"
-                title="快捷切换全屏/窗口（支持 Ctrl+Alt+F 或 Ctrl+Alt+Enter）"
+                title={`快捷切换全屏/窗口（${hotkeyLabel}）`}
               >
                 {isFullscreen ? <Minimize2 className="h-3 w-3" /> : <Maximize2 className="h-3 w-3" />}
-                {isFullscreen ? "退出全屏" : "切换全屏"} (Ctrl+Alt+F)
+                {isFullscreen ? "退出全屏" : "切换全屏"} ({hotkeyLabel})
               </button>
               <button
                 type="button"
