@@ -1,7 +1,8 @@
-import { BrowserWindow, screen } from "electron";
+import { app, BrowserWindow, screen } from "electron";
 import path from "node:path";
 import type { ActiveSessionState, FloatingBarMode, FloatingBubbleAnchor, WindowRect } from "../types";
 import {
+  BAR_SIZE,
   BUBBLE_SIZE,
   DEFAULT_BUBBLE_ANCHOR,
   type Rect,
@@ -9,6 +10,8 @@ import {
   computeFloatingWindowBounds,
   normalizeBubbleAnchor,
   normalizeBubbleMode,
+  resolveFloatingBarHtmlPath,
+  resolveViewportRect,
   snapBubbleToEdge,
 } from "./floatingBubbleLayout";
 
@@ -50,7 +53,7 @@ export class FloatingBarWindow {
   }
 
   private create(): void {
-    const initialSize = this.mode === "bubble" ? BUBBLE_SIZE : { width: 390, height: 42 };
+    const initialSize = this.mode === "bubble" ? BUBBLE_SIZE : BAR_SIZE;
     this.win = new BrowserWindow({
       ...initialSize,
       frame: false,
@@ -71,10 +74,19 @@ export class FloatingBarWindow {
     const win = this.win;
     win.setAlwaysOnTop(true, "screen-saver", 1);
 
+    win.webContents.on("did-fail-load", (_evt, code, desc, url) => {
+      console.error(`FloatingBarWindow failed to load (${code}) ${url}: ${desc}`);
+    });
+
     if (process.env.VITE_DEV_SERVER_URL) {
-      void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}#session-bar`);
+      void win.loadURL(`${process.env.VITE_DEV_SERVER_URL}#session-bar`).catch((err) => {
+        console.error("FloatingBarWindow dev load failed:", err);
+      });
     } else {
-      void win.loadFile(path.resolve(__dirname, "../dist/index.html"), { hash: "session-bar" });
+      const htmlPath = resolveFloatingBarHtmlPath(__dirname, app.getAppPath());
+      void win.loadFile(htmlPath, { hash: "session-bar" }).catch((err) => {
+        console.error(`FloatingBarWindow failed loading ${htmlPath}:`, err);
+      });
     }
 
     win.once("ready-to-show", () => {
@@ -82,6 +94,7 @@ export class FloatingBarWindow {
       this.positionFor(this.lastRect);
       win.showInactive();
       win.setAlwaysOnTop(true, "screen-saver", 1);
+      win.moveTop();
       const hwnd = this.getNativeHwndDecimal();
       if (hwnd) this.onReadyHwnd?.(hwnd);
       this.flushState();
@@ -130,11 +143,12 @@ export class FloatingBarWindow {
       const primary = screen.getPrimaryDisplay();
       return { containerRect: primary.workArea, boundsRect: primary.workArea };
     }
+    const viewport = resolveViewportRect(winRect);
     const dipRect = screen.screenToDipRect(null, {
-      x: winRect.x,
-      y: winRect.y,
-      width: Math.max(1, winRect.width),
-      height: Math.max(1, winRect.height),
+      x: viewport.x,
+      y: viewport.y,
+      width: Math.max(1, viewport.width),
+      height: Math.max(1, viewport.height),
     });
     const display = screen.getDisplayMatching(dipRect);
     const boundsRect = winRect.fullscreen ? display.bounds : display.workArea;
@@ -172,6 +186,7 @@ export class FloatingBarWindow {
     if (!win || win.isDestroyed()) return;
 
     const prevFullscreen = Boolean(this.lastRect?.fullscreen);
+    const prevForeground = Boolean(this.lastRect?.foreground);
     this.lastRect = winRect;
 
     if (winRect !== null && (winRect.minimized || !winRect.visible)) {
@@ -183,8 +198,13 @@ export class FloatingBarWindow {
     if (this.ready && !win.isVisible()) {
       win.showInactive();
       win.setAlwaysOnTop(true, "screen-saver", 1);
-    } else if (this.ready && Boolean(winRect?.fullscreen) !== prevFullscreen) {
+      win.moveTop();
+    } else if (
+      this.ready &&
+      (Boolean(winRect?.fullscreen) !== prevFullscreen || (Boolean(winRect?.foreground) && !prevForeground))
+    ) {
       win.setAlwaysOnTop(true, "screen-saver", 1);
+      win.moveTop();
     }
   }
 

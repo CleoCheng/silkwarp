@@ -4,7 +4,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
 
-const { buildWindowTrackerHelperArgs, resolveWinHelperExe } = require("../dist-electron/services/winHelper.js");
+const {
+  buildWindowTrackerHelperArgs,
+  resolveWinHelperExe,
+  resolveWindowIconPath,
+} = require("../dist-electron/services/winHelper.js");
 const { WindowTracker } = require("../dist-electron/services/windowTracker.js");
 const { getHostMasterMute, listHostDisplays } = require("../dist-electron/services/hostSystemControl.js");
 
@@ -16,16 +20,25 @@ test("buildWindowTrackerHelperArgs: builds track args with optional b64 title, I
     suppressLocalIme: true,
     overlayHwnd: "987654",
     fullscreenHotkey: "alt_enter",
+    iconPath: "C:\\SilkWarp\\icon.ico",
   });
   assert.equal(args1[0], "track");
   assert.equal(args1[1], "4242");
   assert.equal(args1[2], "--title-b64");
   assert.equal(Buffer.from(args1[3], "base64").toString("utf8"), "SilkWarp · Test");
   assert.equal(args1.includes("--no-suppress-ime"), false);
-  assert.deepEqual(args1.slice(4), ["--overlay-hwnd", "987654", "--fullscreen-hotkey", "alt_enter"]);
+  assert.deepEqual(args1.slice(4), [
+    "--overlay-hwnd",
+    "987654",
+    "--fullscreen-hotkey",
+    "alt_enter",
+    "--icon-path",
+    "C:\\SilkWarp\\icon.ico",
+  ]);
 
-  const args2 = buildWindowTrackerHelperArgs(777, { suppressLocalIme: false, overlayHwnd: "bad" });
+  const args2 = buildWindowTrackerHelperArgs(777, { suppressLocalIme: false, overlayHwnd: "bad", iconPath: "   " });
   assert.deepEqual(args2, ["track", "777", "--no-suppress-ime"]);
+  assert.ok(resolveWindowIconPath(), "expected resolveWindowIconPath() to locate build/icon.ico");
 });
 
 test("resolveWinHelperExe: respects none/off env disable switch", () => {

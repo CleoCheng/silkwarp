@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray } from "electron";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -1049,6 +1049,7 @@ function getIconPath(): string {
 }
 
 function createWindow(): void {
+  nativeTheme.themeSource = "dark";
   const icon = nativeImage.createFromPath(getIconPath());
   mainWindow = new BrowserWindow({
     width: 1180,

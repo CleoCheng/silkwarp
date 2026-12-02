@@ -123,7 +123,7 @@ export class StateStore {
       hostDisplayResolutions: {},
       hostDisplayRefreshRates: {},
       streamQualityByDevice: {},
-      floatingBarMode: "bubble",
+      floatingBarMode: "bar",
       floatingBubbleAnchor: { ...DEFAULT_BUBBLE_ANCHOR },
     };
     try {

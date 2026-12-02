@@ -159,6 +159,8 @@ export interface WindowRect {
   y: number;
   width: number;
   height: number;
+  clientX?: number;
+  clientY?: number;
   clientWidth: number;
   clientHeight: number;
   visible: boolean;

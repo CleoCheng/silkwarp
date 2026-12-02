@@ -38,6 +38,24 @@ export function resolveWinHelperExe(overridePath?: string): string | null {
 }
 
 /**
+ * Locates `icon.ico` across packaged resources and local dev build folders.
+ */
+export function resolveWindowIconPath(overridePath?: string): string | undefined {
+  const candidates = [
+    overridePath?.trim() || "",
+    path.join(process.resourcesPath || "", "icon.ico"),
+    path.resolve(__dirname, "../../build/icon.ico"),
+    path.resolve(process.cwd(), "build/icon.ico"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Builds argv for `silkwarp-win-helper.exe track <pid> ...`.
  */
 export function buildWindowTrackerHelperArgs(
@@ -47,6 +65,7 @@ export function buildWindowTrackerHelperArgs(
     suppressLocalIme?: boolean;
     overlayHwnd?: string | number;
     fullscreenHotkey?: FullscreenHotkeyPreset;
+    iconPath?: string;
   } = {},
 ): string[] {
   const args = ["track", String(targetPid)];
@@ -68,6 +87,9 @@ export function buildWindowTrackerHelperArgs(
   }
   if (options.fullscreenHotkey) {
     args.push("--fullscreen-hotkey", options.fullscreenHotkey);
+  }
+  if (options.iconPath && options.iconPath.trim()) {
+    args.push("--icon-path", options.iconPath.trim());
   }
   return args;
 }

@@ -36,6 +36,7 @@ export interface WindowTrackerOptions {
   suppressLocalIme?: boolean;
   overlayHwnd?: string;
   fullscreenHotkey?: FullscreenHotkeyPreset;
+  iconPath?: string;
 }
 
 export function buildTrackerScript(targetPid: number, options: WindowTrackerOptions = {}): string {
@@ -72,11 +73,20 @@ public static class SwWin32 {
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct POINT { public int X; public int Y; }
+
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
 
     [DllImport("user32.dll")]
     public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+
+    [DllImport("user32.dll")]
+    public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref uint pvAttribute, int cbAttribute);
 
     [DllImport("user32.dll")]
     public static extern bool IsWindowVisible(IntPtr hWnd);
@@ -122,6 +132,15 @@ public static class SwWin32 {
 
     [DllImport("imm32.dll")]
     public static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
+
+    public static void ApplyDarkWindowChrome(IntPtr hwnd, bool fullscreen) {
+        if (hwnd == IntPtr.Zero) return;
+        try { uint dark = 1u; if (DwmSetWindowAttribute(hwnd, 20, ref dark, 4) != 0) DwmSetWindowAttribute(hwnd, 19, ref dark, 4); } catch {}
+        try { uint cap = 0x001E140Du; DwmSetWindowAttribute(hwnd, 35, ref cap, 4); } catch {}
+        try { uint txt = 0x00F0E8E2u; DwmSetWindowAttribute(hwnd, 36, ref txt, 4); } catch {}
+        try { uint brd = fullscreen ? 0xFFFFFFFEu : 0x003D2C1Fu; DwmSetWindowAttribute(hwnd, 34, ref brd, 4); } catch {}
+        try { uint cor = fullscreen ? 1u : 2u; DwmSetWindowAttribute(hwnd, 33, ref cor, 4); } catch {}
+    }
 
     public static void EnsureWindowTitle(IntPtr hWnd, string desired) {
         if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(desired)) return;
@@ -230,6 +249,8 @@ $exited = $false
 $eofSince = [DateTime]::MinValue
 $lastTitleHwnd = [IntPtr]::Zero
 $lastTitleSyncUtc = [DateTime]::MinValue
+$lastChromeHwnd = [IntPtr]::Zero
+$lastChromeFs = $false
 $lastImeHwnd = [IntPtr]::Zero
 $wasForeground = $false
 
@@ -294,6 +315,18 @@ while (-not $exited) {
                 $foreground = ([SwWin32]::GetForegroundWindow() -eq $hwnd)
                 $style = [SwWin32]::GetWindowLong($hwnd, -16)
                 $fullscreen = $visible -and (-not $minimized) -and (($style -band 0x00C00000) -ne 0x00C00000) -and ($width -ge 800) -and ($height -ge 600)
+                $ptOrigin = New-Object SwWin32+POINT
+                $ptOrigin.X = 0
+                $ptOrigin.Y = 0
+                if (-not [SwWin32]::ClientToScreen($hwnd, [ref]$ptOrigin)) {
+                    $ptOrigin.X = $wr.Left
+                    $ptOrigin.Y = $wr.Top
+                }
+                if (($hwnd -ne $lastChromeHwnd) -or ($fullscreen -ne $lastChromeFs)) {
+                    [SwWin32]::ApplyDarkWindowChrome($hwnd, $fullscreen)
+                    $lastChromeHwnd = $hwnd
+                    $lastChromeFs = $fullscreen
+                }
                 if ($desiredTitle -ne '') {
                     $nowUtc = [DateTime]::UtcNow
                     if (($hwnd -ne $lastTitleHwnd) -or ((-not $foreground) -and ($nowUtc - $lastTitleSyncUtc).TotalSeconds -ge 10)) {
@@ -307,7 +340,7 @@ while (-not $exited) {
                     $lastImeHwnd = $hwnd
                 }
                 $wasForeground = $foreground
-                $sig = "$($wr.Left),$($wr.Top),$width,$height,$($cr.Right),$($cr.Bottom),$visible,$minimized,$foreground,$fullscreen"
+                $sig = "$($wr.Left),$($wr.Top),$width,$height,$($ptOrigin.X),$($ptOrigin.Y),$($cr.Right),$($cr.Bottom),$visible,$minimized,$foreground,$fullscreen"
                 if ($sig -ne $lastSig) {
                     $lastSig = $sig
                     $obj = [ordered]@{
@@ -316,6 +349,8 @@ while (-not $exited) {
                         y = $wr.Top
                         width = $width
                         height = $height
+                        clientX = $ptOrigin.X
+                        clientY = $ptOrigin.Y
                         clientWidth = $cr.Right
                         clientHeight = $cr.Bottom
                         visible = [bool]$visible
@@ -449,6 +484,8 @@ export class WindowTracker {
       y: Number(parsed.y) || 0,
       width: Number(parsed.width) || 0,
       height: Number(parsed.height) || 0,
+      clientX: typeof parsed.clientX === "number" && Number.isFinite(parsed.clientX) ? parsed.clientX : undefined,
+      clientY: typeof parsed.clientY === "number" && Number.isFinite(parsed.clientY) ? parsed.clientY : undefined,
       clientWidth: Number(parsed.clientWidth) || 0,
       clientHeight: Number(parsed.clientHeight) || 0,
       visible: Boolean(parsed.visible),

@@ -189,6 +189,21 @@ namespace SilkWarpWinHelper
         public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
 
         [DllImport("user32.dll")]
+        public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern IntPtr LoadImageW(IntPtr hInst, string name, uint type, int cx, int cy, uint fuLoad);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool DestroyIcon(IntPtr hIcon);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref int pvAttribute, int cbAttribute);
+
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref uint pvAttribute, int cbAttribute);
+
+        [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -997,6 +1012,90 @@ namespace SilkWarpWinHelper
             Console.Out.Flush();
         }
 
+        private const uint WmSetIcon = 0x0080u;
+        private const uint ImageIcon = 1u;
+        private const uint LrLoadFromFile = 0x0010u;
+        private const int DwmwaUseImmersiveDarkMode = 20;
+        private const int DwmwaUseImmersiveDarkModeLegacy = 19;
+        private const int DwmwaWindowCornerPreference = 33;
+        private const int DwmwaBorderColor = 34;
+        private const int DwmwaCaptionColor = 35;
+        private const int DwmwaTextColor = 36;
+        private const int DwmWcpDoNotRound = 1;
+        private const int DwmWcpRound = 2;
+        private const uint DwmColorNone = 0xFFFFFFFEu;
+        private const uint SilkWarpCaptionColorRef = 0x001E140Du; // #0D141E
+        private const uint SilkWarpTextColorRef = 0x00F0E8E2u;    // #E2E8F0
+        private const uint SilkWarpBorderColorRef = 0x003D2C1Fu;  // #1F2C3D
+
+        private static void ApplyDarkWindowChrome(IntPtr hwnd, bool fullscreen)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                int dark = 1;
+                if (Win32Native.DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkMode, ref dark, sizeof(int)) != 0)
+                {
+                    Win32Native.DwmSetWindowAttribute(hwnd, DwmwaUseImmersiveDarkModeLegacy, ref dark, sizeof(int));
+                }
+            }
+            catch
+            {
+            }
+            try
+            {
+                uint caption = SilkWarpCaptionColorRef;
+                Win32Native.DwmSetWindowAttribute(hwnd, DwmwaCaptionColor, ref caption, sizeof(uint));
+            }
+            catch
+            {
+            }
+            try
+            {
+                uint text = SilkWarpTextColorRef;
+                Win32Native.DwmSetWindowAttribute(hwnd, DwmwaTextColor, ref text, sizeof(uint));
+            }
+            catch
+            {
+            }
+            try
+            {
+                uint border = fullscreen ? DwmColorNone : SilkWarpBorderColorRef;
+                Win32Native.DwmSetWindowAttribute(hwnd, DwmwaBorderColor, ref border, sizeof(uint));
+            }
+            catch
+            {
+            }
+            try
+            {
+                int corner = fullscreen ? DwmWcpDoNotRound : DwmWcpRound;
+                Win32Native.DwmSetWindowAttribute(hwnd, DwmwaWindowCornerPreference, ref corner, sizeof(int));
+            }
+            catch
+            {
+            }
+        }
+
+        private static void ApplyWindowIcons(IntPtr hwnd, IntPtr hSmallIcon, IntPtr hBigIcon)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                IntPtr res;
+                if (hSmallIcon != IntPtr.Zero)
+                {
+                    Win32Native.SendMessageTimeoutW(hwnd, WmSetIcon, (IntPtr)0, hSmallIcon, 0x0002u, 80u, out res);
+                }
+                if (hBigIcon != IntPtr.Zero)
+                {
+                    Win32Native.SendMessageTimeoutW(hwnd, WmSetIcon, (IntPtr)1, hBigIcon, 0x0002u, 80u, out res);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static void EnsureWindowTitle(IntPtr hWnd, string desired)
         {
             if (hWnd == IntPtr.Zero || string.IsNullOrEmpty(desired)) return;
@@ -1217,6 +1316,7 @@ namespace SilkWarpWinHelper
             bool suppressLocalIme = true;
             long overlayHwndRaw = 0L;
             string fullscreenHotkey = "ctrl_alt_f";
+            string iconPath = "";
             for (int i = 2; i < args.Length; i++)
             {
                 string arg = args[i];
@@ -1251,6 +1351,24 @@ namespace SilkWarpWinHelper
                 {
                     fullscreenHotkey = args[++i] ?? "ctrl_alt_f";
                 }
+                else if (arg == "--icon-path" && i + 1 < args.Length)
+                {
+                    iconPath = (args[++i] ?? "").Trim();
+                }
+            }
+
+            IntPtr hSmallIcon = IntPtr.Zero;
+            IntPtr hBigIcon = IntPtr.Zero;
+            if (!string.IsNullOrEmpty(iconPath) && File.Exists(iconPath))
+            {
+                try
+                {
+                    hSmallIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, 16, 16, LrLoadFromFile);
+                    hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, 32, 32, LrLoadFromFile);
+                }
+                catch
+                {
+                }
             }
 
             StartStdinReader();
@@ -1261,6 +1379,9 @@ namespace SilkWarpWinHelper
             DateTime eofSince = DateTime.MinValue;
             IntPtr lastTitleHwnd = IntPtr.Zero;
             DateTime lastTitleSyncUtc = DateTime.MinValue;
+            IntPtr lastChromeHwnd = IntPtr.Zero;
+            bool lastChromeFullscreen = false;
+            IntPtr lastIconHwnd = IntPtr.Zero;
             IntPtr lastImeHwnd = IntPtr.Zero;
             bool wasForeground = false;
             bool wasFullscreen = false;
@@ -1398,6 +1519,28 @@ namespace SilkWarpWinHelper
                                 bool foreground = (Win32Native.GetForegroundWindow() == hwnd);
                                 bool fullscreen = IsWindowFullscreen(hwnd, wr, visible, minimized);
 
+                                Win32Native.POINT clientOrigin = new Win32Native.POINT();
+                                clientOrigin.X = 0;
+                                clientOrigin.Y = 0;
+                                if (!Win32Native.ClientToScreen(hwnd, ref clientOrigin))
+                                {
+                                    clientOrigin.X = wr.Left;
+                                    clientOrigin.Y = wr.Top;
+                                }
+
+                                if (hwnd != lastChromeHwnd || fullscreen != lastChromeFullscreen)
+                                {
+                                    ApplyDarkWindowChrome(hwnd, fullscreen);
+                                    lastChromeHwnd = hwnd;
+                                    lastChromeFullscreen = fullscreen;
+                                }
+
+                                if (hwnd != lastIconHwnd && (hSmallIcon != IntPtr.Zero || hBigIcon != IntPtr.Zero))
+                                {
+                                    ApplyWindowIcons(hwnd, hSmallIcon, hBigIcon);
+                                    lastIconHwnd = hwnd;
+                                }
+
                                 if (!string.IsNullOrEmpty(desiredTitle))
                                 {
                                     DateTime nowUtc = DateTime.UtcNow;
@@ -1429,6 +1572,8 @@ namespace SilkWarpWinHelper
                                     wr.Top.ToString(), ",",
                                     width.ToString(), ",",
                                     height.ToString(), ",",
+                                    clientOrigin.X.ToString(), ",",
+                                    clientOrigin.Y.ToString(), ",",
                                     cr.Right.ToString(), ",",
                                     cr.Bottom.ToString(), ",",
                                     visible ? "1" : "0", ",",
@@ -1445,6 +1590,8 @@ namespace SilkWarpWinHelper
                                     json.Append("\"y\":").Append(wr.Top).Append(",");
                                     json.Append("\"width\":").Append(width).Append(",");
                                     json.Append("\"height\":").Append(height).Append(",");
+                                    json.Append("\"clientX\":").Append(clientOrigin.X).Append(",");
+                                    json.Append("\"clientY\":").Append(clientOrigin.Y).Append(",");
                                     json.Append("\"clientWidth\":").Append(cr.Right).Append(",");
                                     json.Append("\"clientHeight\":").Append(cr.Bottom).Append(",");
                                     json.Append("\"visible\":").Append(visible ? "true" : "false").Append(",");
@@ -1471,6 +1618,8 @@ namespace SilkWarpWinHelper
             finally
             {
                 KeyboardHookManager.Stop();
+                if (hSmallIcon != IntPtr.Zero) Win32Native.DestroyIcon(hSmallIcon);
+                if (hBigIcon != IntPtr.Zero) Win32Native.DestroyIcon(hBigIcon);
                 if (targetProc != null)
                 {
                     targetProc.Dispose();

@@ -1,14 +1,16 @@
-import type { BubbleDockEdge, FloatingBarMode, FloatingBubbleAnchor } from "../types";
+import fs from "node:fs";
+import path from "node:path";
+import type { BubbleDockEdge, FloatingBarMode, FloatingBubbleAnchor, WindowRect } from "../types";
 
 /**
- * Pure floating tool bubble & session bar positioning helpers.
+ * Pure floating tool bubble & session bar positioning and resource helpers.
  *
  * IMPORTANT: this module must not import `electron` so Node unit tests can
  * load the compiled CommonJS module directly.
  */
 
 export const BUBBLE_SIZE = { width: 64, height: 64 } as const;
-export const BAR_SIZE = { width: 390, height: 42 } as const;
+export const BAR_SIZE = { width: 500, height: 46 } as const;
 export const PANEL_MAX_SIZE = { width: 616, height: 590 } as const;
 export const EDGE_MARGIN = 6;
 
@@ -31,7 +33,60 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 export function normalizeBubbleMode(raw: unknown): FloatingBarMode {
-  return raw === "bar" ? "bar" : "bubble";
+  return raw === "bubble" ? "bubble" : "bar";
+}
+
+/**
+ * Resolves the built renderer `dist/index.html` from compiled
+ * `dist-electron/services/`, falling back to `app.getAppPath()/dist/index.html`.
+ */
+export function resolveFloatingBarHtmlPath(
+  serviceDir: string,
+  appPath?: string,
+  existsFn: (candidate: string) => boolean = fs.existsSync,
+): string {
+  const primary = path.resolve(serviceDir, "../../dist/index.html");
+  if (existsFn(primary) || !appPath) {
+    return primary;
+  }
+  const fallback = path.join(appPath, "dist", "index.html");
+  return existsFn(fallback) ? fallback : primary;
+}
+
+/**
+ * Returns the inner desktop stream viewport in physical Win32 pixels so the
+ * floating toolbar/bubble stays inside the remote screen instead of covering the
+ * windowed caption bar.
+ */
+export function resolveViewportRect(winRect: WindowRect): Rect {
+  const outerW = Math.max(1, winRect.width);
+  const outerH = Math.max(1, winRect.height);
+  if (winRect.fullscreen) {
+    return { x: winRect.x, y: winRect.y, width: outerW, height: outerH };
+  }
+  const cw = winRect.clientWidth > 0 ? winRect.clientWidth : outerW;
+  const ch = winRect.clientHeight > 0 ? winRect.clientHeight : outerH;
+  const hasExplicitOrigin =
+    typeof winRect.clientX === "number" &&
+    Number.isFinite(winRect.clientX) &&
+    typeof winRect.clientY === "number" &&
+    Number.isFinite(winRect.clientY);
+  if (hasExplicitOrigin) {
+    return {
+      x: winRect.clientX as number,
+      y: winRect.clientY as number,
+      width: cw,
+      height: ch,
+    };
+  }
+  const border = Math.max(0, Math.round((outerW - cw) / 2));
+  const topChrome = Math.max(0, outerH - ch - border);
+  return {
+    x: winRect.x + border,
+    y: winRect.y + topChrome,
+    width: cw,
+    height: ch,
+  };
 }
 
 export function normalizeBubbleAnchor(raw?: Partial<FloatingBubbleAnchor> | null): FloatingBubbleAnchor {

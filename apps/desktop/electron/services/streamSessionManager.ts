@@ -61,6 +61,7 @@ import {
   type StreamQualitySummary,
   type StreamSessionRecord,
 } from "./streamStats";
+import { resolveWindowIconPath } from "./winHelper";
 import { WindowTracker } from "./windowTracker";
 
 const RELOAD_DEBOUNCE_MS = 250;
@@ -531,10 +532,11 @@ export class StreamSessionManager {
           },
         },
         {
-          windowTitle: `SilkWarp - ${active.device.name}`,
+          windowTitle: `SilkWarp · ${active.device.name}`,
           suppressLocalIme: true,
           overlayHwnd,
           fullscreenHotkey: active.preset.fullscreenHotkey,
+          iconPath: resolveWindowIconPath(),
         },
       );
     }

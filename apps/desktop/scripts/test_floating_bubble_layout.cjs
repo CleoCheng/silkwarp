@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const path = require("node:path");
 
 const {
   BAR_SIZE,
@@ -13,6 +14,8 @@ const {
   computeFloatingWindowBounds,
   normalizeBubbleAnchor,
   normalizeBubbleMode,
+  resolveFloatingBarHtmlPath,
+  resolveViewportRect,
   snapBubbleToEdge,
 } = require("../dist-electron/services/floatingBubbleLayout.js");
 
@@ -22,7 +25,7 @@ const DESKTOP_1440P_FULL = { x: 0, y: 0, width: 2560, height: 1440 };
 test("normalizeBubbleMode & normalizeBubbleAnchor: validate modes and clamp ratio bounds", () => {
   assert.equal(normalizeBubbleMode("bar"), "bar");
   assert.equal(normalizeBubbleMode("bubble"), "bubble");
-  assert.equal(normalizeBubbleMode("unknown"), "bubble");
+  assert.equal(normalizeBubbleMode("unknown"), "bar");
 
   assert.deepEqual(normalizeBubbleAnchor(undefined), DEFAULT_BUBBLE_ANCHOR);
   assert.deepEqual(normalizeBubbleAnchor({ edge: "bottom", ratio: 5 }), { edge: "right", ratio: 0.96 });
@@ -163,4 +166,66 @@ test("snapBubbleToEdge: chooses nearest edge with top-corner anti-hijack guard",
     containerRect,
   });
   assert.equal(topCenter.edge, "top");
+});
+
+test("resolveFloatingBarHtmlPath: points to ../../dist/index.html from dist-electron/services with appPath fallback", () => {
+  const serviceDir = path.resolve(__dirname, "../dist-electron/services");
+  const fallbackApp = path.resolve(__dirname, "fallback-app");
+  const resolved = resolveFloatingBarHtmlPath(serviceDir, fallbackApp, (candidate) =>
+    candidate === path.resolve(__dirname, "../dist/index.html"),
+  );
+  assert.equal(resolved, path.resolve(__dirname, "../dist/index.html"));
+
+  const fallback = resolveFloatingBarHtmlPath(serviceDir, fallbackApp, (candidate) =>
+    candidate === path.join(fallbackApp, "dist", "index.html"),
+  );
+  assert.equal(fallback, path.join(fallbackApp, "dist", "index.html"));
+});
+
+test("resolveViewportRect: strips outer Win32 frame when windowed and keeps full bounds in fullscreen", () => {
+  const windowedExplicit = resolveViewportRect({
+    x: 100,
+    y: 40,
+    width: 1616,
+    height: 939,
+    clientX: 108,
+    clientY: 71,
+    clientWidth: 1600,
+    clientHeight: 900,
+    visible: true,
+    minimized: false,
+    foreground: true,
+    fullscreen: false,
+  });
+  assert.deepEqual(windowedExplicit, { x: 108, y: 71, width: 1600, height: 900 });
+
+  const windowedInferred = resolveViewportRect({
+    x: 100,
+    y: 40,
+    width: 1616,
+    height: 939,
+    clientWidth: 1600,
+    clientHeight: 900,
+    visible: true,
+    minimized: false,
+    foreground: true,
+    fullscreen: false,
+  });
+  assert.deepEqual(windowedInferred, { x: 108, y: 71, width: 1600, height: 900 });
+
+  const full = resolveViewportRect({
+    x: 0,
+    y: 0,
+    width: 2560,
+    height: 1440,
+    clientX: 0,
+    clientY: 0,
+    clientWidth: 2560,
+    clientHeight: 1440,
+    visible: true,
+    minimized: false,
+    foreground: true,
+    fullscreen: true,
+  });
+  assert.deepEqual(full, { x: 0, y: 0, width: 2560, height: 1440 });
 });

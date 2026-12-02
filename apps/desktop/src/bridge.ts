@@ -132,7 +132,7 @@ function buildPreviewSession(device: DeviceInfo): ActiveSessionState {
     hostDisplayResolution: "3840x2160",
     windowRect: null,
     isFullscreen: previewState.settings.preset.displayMode !== "windowed",
-    floatingMode: "bubble",
+    floatingMode: "bar",
     bubbleEdge: "right",
     bubbleExpanded: false,
     reconnecting: false,

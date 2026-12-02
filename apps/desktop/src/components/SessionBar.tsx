@@ -62,14 +62,6 @@ const FULLSCREEN_HOTKEY_LABELS: Record<FullscreenHotkeyPreset, string> = {
   ctrl_shift_f11: "Ctrl+Shift+F11",
 };
 
-function resolutionBadgeLabel(preset: StreamPreset): string {
-  if (preset.resolutionMode === "follow_client") return "跟随主控端";
-  if (preset.resolutionMode === "follow_host") return "跟随被控端";
-  if (preset.resolutionMode === "fit_window") return "适应窗口";
-  const matched = RESOLUTION_PRESETS.find((r) => r.value === preset.resolution);
-  return matched ? matched.label : preset.resolution.replace("x", "×");
-}
-
 function routeLabel(routeType: string, lowLatencyRelay = false): string {
   const r = routeType.toLowerCase();
   if (r.startsWith("relay")) return lowLatencyRelay ? "局域网中继" : "私有中继";
@@ -831,18 +823,18 @@ export function SessionBar() {
           onPointerEnter={() => setBubbleHovered(true)}
           onPointerLeave={() => setBubbleHovered(false)}
           onPointerDown={startBubblePointer}
-          className={`relative flex h-[46px] w-[46px] flex-col items-center justify-center rounded-full border backdrop-blur-xl transition-all duration-200 ${
+          className={`relative flex h-[48px] w-[48px] flex-col items-center justify-center rounded-full border backdrop-blur-2xl transition-all duration-200 ${
             dragActive
               ? "scale-110 border-sky-400 bg-sky-500/35 ring-2 ring-sky-400/70"
               : state.reconnecting
-                ? "border-amber-400/75 bg-[#12192b]/95 shadow-[0_8px_24px_rgba(0,0,0,0.6)]"
-                : "border-sky-400/45 bg-[#0d1424]/92 shadow-[0_8px_24px_rgba(0,0,0,0.58)] hover:border-sky-300/80"
+                ? "border-amber-400/75 bg-gradient-to-b from-[#20263a]/95 to-[#101522]/95 shadow-[0_8px_24px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.16)]"
+                : "border-sky-400/55 bg-gradient-to-b from-[#162238]/95 to-[#0b111e]/95 shadow-[0_8px_24px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.18)] hover:border-sky-300/90 hover:shadow-[0_10px_28px_rgba(14,165,233,0.28)]"
           } ${bubbleDragging ? "scale-105 cursor-grabbing" : "cursor-pointer hover:scale-105"} ${
-            bubbleActive ? "opacity-100" : "opacity-60 hover:opacity-100"
+            bubbleActive ? "opacity-100" : "opacity-65 hover:opacity-100"
           }`}
         >
           <span
-            className={`absolute top-1 right-1 h-2 w-2 rounded-full ${
+            className={`absolute top-1 right-1 h-2 w-2 rounded-full ring-2 ring-[#0b111e] ${
               state.reconnecting
                 ? pulse
                   ? "bg-amber-300"
@@ -855,7 +847,7 @@ export function SessionBar() {
           ) : (
             <>
               <span className="text-[11px] font-black leading-none tracking-tight text-sky-100">SW</span>
-              <span className="mt-0.5 text-[8px] font-mono leading-none text-slate-300">
+              <span className="mt-0.5 font-mono text-[8px] leading-none text-slate-300">
                 {state.reconnecting ? "重连" : latency}
               </span>
             </>
@@ -867,12 +859,12 @@ export function SessionBar() {
 
   if (!expanded) {
     return (
-      <div className="flex h-full w-full items-center bg-transparent px-1 py-1" {...dragProps}>
+      <div className="flex h-screen w-screen items-center bg-transparent px-1 py-0.5 select-none" {...dragProps}>
         <div
-          className={`relative flex h-full w-full items-center gap-2 rounded-full border px-2.5 shadow-[0_8px_30px_rgba(0,0,0,0.45)] backdrop-blur-xl transition-colors ${
+          className={`relative flex h-[38px] w-full items-center gap-1.5 rounded-full border px-2.5 shadow-[0_10px_32px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.14)] backdrop-blur-2xl transition-colors ${
             dragActive
-              ? "border-sky-400/80 bg-sky-500/25 ring-2 ring-sky-400/60"
-              : "border-white/10 bg-[#0d1220]/85"
+              ? "border-sky-400/85 bg-sky-500/25 ring-2 ring-sky-400/60"
+              : "border-white/15 bg-[#0b111e]/92"
           }`}
         >
           {dragActive && (
@@ -883,10 +875,11 @@ export function SessionBar() {
           <button
             type="button"
             aria-label="拖动悬浮条"
+            title="按住左右拖动悬浮工具条"
             onPointerDown={startDrag}
             className="cursor-grab touch-none rounded px-0.5 text-slate-500 hover:text-slate-200 active:cursor-grabbing"
           >
-            <span className="block h-3 w-1 rounded-full bg-current" />
+            <span className="block h-3.5 w-1 rounded-full bg-current" />
           </button>
 
           {statusDot}
@@ -899,34 +892,43 @@ export function SessionBar() {
             </span>
           </span>
 
-          <button
-            type="button"
-            onClick={toggleExpanded}
-            title="点击展开调整分辨率、画面与键鼠设置"
-            className="shrink-0 rounded-full border border-white/10 bg-white/5 px-1.5 py-0.5 text-[9px] font-medium text-slate-300 hover:border-sky-400/50 hover:text-sky-200"
-          >
-            {resolutionBadgeLabel(preset)}
-          </button>
-
           {cappedByRelay && (
             <span
-              className="rounded-full border border-amber-400/30 bg-amber-400/10 px-1.5 py-0.5 text-[9px] font-bold text-amber-200"
+              className="shrink-0 rounded-full border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[9px] font-bold text-amber-200"
               title={`保持 ${state.effectivePreset.resolution} 原分辨率，自动稳流 ${state.effectivePreset.bitrateMbps}Mbps · ${state.effectivePreset.fps}FPS（手动拉高码率/帧率可解除）`}
             >
-              原画稳流
+              稳流
             </span>
           )}
 
           <button
             type="button"
-            aria-label="切换为悬浮工具气泡"
-            title="切换为悬浮工具气泡"
-            onClick={() =>
-              void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)
-            }
-            className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-sky-200"
+            aria-label={isFullscreen ? "退出全屏" : "进入全屏"}
+            title={isFullscreen ? `退出全屏 (${hotkeyLabel})` : `切换全屏 (${hotkeyLabel})`}
+            onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
+              isFullscreen
+                ? "border-sky-400/65 bg-sky-400/20 text-sky-100 hover:bg-sky-400/30"
+                : "border-white/15 bg-white/8 text-slate-100 hover:border-sky-400/55 hover:bg-sky-400/15 hover:text-white"
+            }`}
           >
-            <CircleDot className="h-3.5 w-3.5" />
+            {isFullscreen ? <Minimize2 className="h-3 w-3 text-sky-300" /> : <Maximize2 className="h-3 w-3 text-sky-300" />}
+            <span>{isFullscreen ? "窗口" : "全屏"}</span>
+          </button>
+
+          <button
+            type="button"
+            aria-label={preset.absoluteMouse ? "切换为极速原生鼠标" : "切换为桌面绝对鼠标"}
+            title={`当前：${preset.absoluteMouse ? "桌面绝对鼠标" : "极速原生鼠标"}（点击秒切）`}
+            onClick={() => void bridge.toggleSessionMouseMode().then(applySession).catch(reportSessionError)}
+            className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+              !preset.absoluteMouse
+                ? "border-emerald-400/55 bg-emerald-500/15 text-emerald-100"
+                : "border-white/12 bg-white/5 text-slate-200 hover:border-sky-400/45 hover:text-white"
+            }`}
+          >
+            <MousePointer2 className="h-3 w-3 text-emerald-300" />
+            <span>{preset.absoluteMouse ? "绝对" : "原生"}</span>
           </button>
 
           <button
@@ -935,10 +937,10 @@ export function SessionBar() {
             title={state.clipboardSyncEnabled ? "双向剪贴板同步已开启（点击暂停）" : "双向剪贴板同步已暂停（点击开启）"}
             onClick={() => void handleClipboardToggle(!state.clipboardSyncEnabled)}
             disabled={clipboardBusy || !state.agentConnected}
-            className={`rounded-full p-1 disabled:opacity-40 ${
+            className={`shrink-0 rounded-full p-1 disabled:opacity-40 ${
               state.clipboardSyncEnabled
                 ? "bg-sky-400/20 text-sky-200 hover:bg-sky-400/30"
-                : "text-slate-500 hover:bg-white/10 hover:text-slate-200"
+                : "text-slate-400 hover:bg-white/10 hover:text-slate-100"
             }`}
           >
             <ClipboardCopy className="h-3.5 w-3.5" />
@@ -946,30 +948,32 @@ export function SessionBar() {
 
           <button
             type="button"
-            aria-label={isFullscreen ? "退出全屏" : "进入全屏"}
-            title={isFullscreen ? `退出全屏 (${hotkeyLabel})` : `进入全屏 (${hotkeyLabel})`}
-            onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
-            className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-          >
-            {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-          </button>
-
-          <button
-            type="button"
-            aria-label="展开设置"
-            title="展开设置"
+            aria-label="展开控制面板"
+            title="展开画质、多屏、系统操作与文件传输面板 (Ctrl+Alt+B)"
             onClick={toggleExpanded}
-            className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+            className="shrink-0 rounded-full p-1 text-slate-300 hover:bg-white/10 hover:text-white"
           >
             <ChevronDown className="h-3.5 w-3.5" />
           </button>
 
           <button
             type="button"
+            aria-label="收起为悬浮球气泡"
+            title="收起为贴边悬浮球气泡"
+            onClick={() =>
+              void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)
+            }
+            className="shrink-0 rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-sky-200"
+          >
+            <CircleDot className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             aria-label="断开连接"
-            title="断开连接"
+            title="断开远程连接"
             onClick={() => void bridge.disconnectSession()}
-            className="rounded-full p-1 text-slate-400 hover:bg-red-500/20 hover:text-red-300"
+            className="shrink-0 rounded-full p-1 text-slate-400 hover:bg-red-500/25 hover:text-red-300"
           >
             <Unplug className="h-3.5 w-3.5" />
           </button>

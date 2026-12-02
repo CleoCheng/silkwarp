@@ -24,6 +24,8 @@ extraResources:
     to: installers
   - from: build/icon.png
     to: icon.png
+  - from: build/icon.ico
+    to: icon.ico
 asar: true
 win:
   icon: build/icon.ico
