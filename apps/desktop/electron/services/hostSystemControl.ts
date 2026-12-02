@@ -758,7 +758,7 @@ export async function setHostMasterMute(muted: boolean): Promise<boolean> {
 }
 
 /** Process names whose priority SilkWarp may raise (data-plane processes only). */
-export const PRIORITY_BOOST_ALLOWED_NAMES = ["easytier-core"] as const;
+export const PRIORITY_BOOST_ALLOWED_NAMES = ["easytier-core", "apollo", "sunshine"] as const;
 export type PriorityBoostTarget = "normal" | "abovenormal" | "high";
 
 const PRIORITY_MARKER_PATTERN = /<<<SILKWARP_PRIORITY:raised=(\d+),already=(\d+),failed=(\d+)>>>/i;

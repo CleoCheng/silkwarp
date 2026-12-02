@@ -10,6 +10,7 @@ import {
   ClipboardCheck,
   ClipboardCopy,
   Crosshair,
+  EyeOff,
   File as FileIcon,
   Folder,
   FolderOpen,
@@ -64,6 +65,7 @@ const FULLSCREEN_HOTKEY_LABELS: Record<FullscreenHotkeyPreset, string> = {
 
 function routeLabel(routeType: string, lowLatencyRelay = false): string {
   const r = routeType.toLowerCase();
+  if (r === "lan_direct") return "局域网直连";
   if (r.startsWith("relay")) return lowLatencyRelay ? "局域网中继" : "私有中继";
   if (r === "p2p") return "极速直连";
   if (r === "local") return "局域网";
@@ -780,7 +782,7 @@ export function SessionBar() {
   if (!state) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-transparent">
-        <div className="rounded-full border border-white/10 bg-[#101522]/90 px-4 py-1.5 text-[11px] text-slate-400 backdrop-blur-xl">
+        <div className="rounded-full border border-white/12 bg-[#0d1420]/94 px-4 py-1.5 text-[11px] text-slate-300 shadow-[0_8px_24px_rgba(0,0,0,0.55)]">
           正在连接远程桌面…
         </div>
       </div>
@@ -788,7 +790,7 @@ export function SessionBar() {
   }
 
   const preset = state.preset;
-  const floatingMode = state.floatingMode ?? "bubble";
+  const floatingMode = state.floatingMode ?? "bar";
   const lowLatencyRelay =
     state.routeType.toLowerCase().startsWith("relay") &&
     state.latencyMs != null &&
@@ -823,12 +825,12 @@ export function SessionBar() {
           onPointerEnter={() => setBubbleHovered(true)}
           onPointerLeave={() => setBubbleHovered(false)}
           onPointerDown={startBubblePointer}
-          className={`relative flex h-[48px] w-[48px] flex-col items-center justify-center rounded-full border backdrop-blur-2xl transition-all duration-200 ${
+          className={`relative flex h-[48px] w-[48px] flex-col items-center justify-center rounded-full border transition-all duration-200 ${
             dragActive
               ? "scale-110 border-sky-400 bg-sky-500/35 ring-2 ring-sky-400/70"
               : state.reconnecting
-                ? "border-amber-400/75 bg-gradient-to-b from-[#20263a]/95 to-[#101522]/95 shadow-[0_8px_24px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.16)]"
-                : "border-sky-400/55 bg-gradient-to-b from-[#162238]/95 to-[#0b111e]/95 shadow-[0_8px_24px_rgba(0,0,0,0.65),inset_0_1px_0_rgba(255,255,255,0.18)] hover:border-sky-300/90 hover:shadow-[0_10px_28px_rgba(14,165,233,0.28)]"
+                ? "border-amber-400/75 bg-gradient-to-b from-[#20263a]/96 to-[#101522]/96 shadow-[0_8px_22px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.16)]"
+                : "border-sky-400/55 bg-gradient-to-b from-[#162238]/96 to-[#0b111e]/96 shadow-[0_8px_22px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.18)] hover:border-sky-300/90 hover:shadow-[0_10px_26px_rgba(14,165,233,0.28)]"
           } ${bubbleDragging ? "scale-105 cursor-grabbing" : "cursor-pointer hover:scale-105"} ${
             bubbleActive ? "opacity-100" : "opacity-65 hover:opacity-100"
           }`}
@@ -861,10 +863,10 @@ export function SessionBar() {
     return (
       <div className="flex h-screen w-screen items-center bg-transparent px-1 py-0.5 select-none" {...dragProps}>
         <div
-          className={`relative flex h-[38px] w-full items-center gap-1.5 rounded-full border px-2.5 shadow-[0_10px_32px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.14)] backdrop-blur-2xl transition-colors ${
+          className={`relative flex h-[38px] w-full items-center gap-1.5 rounded-full border px-2.5 shadow-[0_10px_28px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.14)] transition-colors ${
             dragActive
               ? "border-sky-400/85 bg-sky-500/25 ring-2 ring-sky-400/60"
-              : "border-white/15 bg-[#0b111e]/92"
+              : "border-white/15 bg-[#0c1322]/95"
           }`}
         >
           {dragActive && (
@@ -970,6 +972,18 @@ export function SessionBar() {
 
           <button
             type="button"
+            aria-label="零覆盖隐藏悬浮条"
+            title="隐藏悬浮条以恢复 Windows 独立翻转最低延迟（随时按 Ctrl+Alt+B 呼出面板）"
+            onClick={() =>
+              void bridge.setSessionFloatingMode("hidden").then(applySession).catch(reportSessionError)
+            }
+            className="shrink-0 rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-emerald-300"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             aria-label="断开连接"
             title="断开远程连接"
             onClick={() => void bridge.disconnectSession()}
@@ -985,8 +999,8 @@ export function SessionBar() {
   return (
     <div className="flex h-screen w-full justify-center bg-transparent p-1" {...dragProps}>
       <div
-        className={`relative flex h-full w-full max-w-[610px] flex-col overflow-hidden rounded-2xl border shadow-[0_16px_50px_rgba(0,0,0,0.6)] backdrop-blur-2xl transition-colors ${
-          dragActive ? "border-sky-400/80 bg-[#0d1220]/98 ring-2 ring-sky-400/50" : "border-white/10 bg-[#0d1220]/92"
+        className={`relative flex h-full w-full max-w-[610px] flex-col overflow-hidden rounded-2xl border shadow-[0_16px_46px_rgba(0,0,0,0.62)] transition-colors ${
+          dragActive ? "border-sky-400/80 bg-[#0d1220]/98 ring-2 ring-sky-400/50" : "border-white/12 bg-[#0d1322]/96"
         }`}
       >
         {dragActive && (
@@ -1016,20 +1030,51 @@ export function SessionBar() {
             </span>
           )}
           <div className="ml-auto flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() =>
-                void bridge
-                  .setSessionFloatingMode(floatingMode === "bubble" ? "bar" : "bubble")
-                  .then(applySession)
-                  .catch(reportSessionError)
-              }
-              title={floatingMode === "bubble" ? "切换为顶部悬浮条" : "切换为悬浮工具气泡"}
-              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-300 hover:border-sky-400/40 hover:text-white"
-            >
-              {floatingMode === "bubble" ? <PanelTop className="h-3 w-3" /> : <CircleDot className="h-3 w-3" />}
-              {floatingMode === "bubble" ? "顶部条" : "悬浮球"}
-            </button>
+            <div className="inline-flex items-center rounded-md border border-white/10 bg-white/5 p-0.5 text-[10px]">
+              <button
+                type="button"
+                onClick={() =>
+                  void bridge.setSessionFloatingMode("bar").then(applySession).catch(reportSessionError)
+                }
+                title="顶部悬浮条"
+                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors ${
+                  floatingMode === "bar" ? "bg-sky-400/20 text-sky-200" : "text-slate-400 hover:text-slate-100"
+                }`}
+              >
+                <PanelTop className="h-3 w-3" /> 条
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)
+                }
+                title="贴边悬浮球"
+                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors ${
+                  floatingMode === "bubble" ? "bg-sky-400/20 text-sky-200" : "text-slate-400 hover:text-slate-100"
+                }`}
+              >
+                <CircleDot className="h-3 w-3" /> 球
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void bridge
+                    .setSessionFloatingMode("hidden")
+                    .then((next) => {
+                      applySession(next);
+                      setExpanded(false);
+                      return bridge.setSessionBarExpanded(false);
+                    })
+                    .catch(reportSessionError);
+                }}
+                title="零覆盖隐藏（恢复 DWM 独立翻转最低延迟，按 Ctrl+Alt+B 随时呼出）"
+                className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors ${
+                  floatingMode === "hidden" ? "bg-emerald-500/20 text-emerald-200" : "text-slate-400 hover:text-emerald-200"
+                }`}
+              >
+                <EyeOff className="h-3 w-3" /> 隐藏
+              </button>
+            </div>
             <button
               type="button"
               onClick={() => void bridge.focusSessionRemote()}

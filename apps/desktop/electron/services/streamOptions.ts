@@ -77,11 +77,14 @@ export function shouldUseVSyncPacing(
   link?: StreamLinkQuality | null,
 ): boolean {
   if (!effective.lowLatency) return true;
+  if (routeType.trim().toLowerCase() === "lan_direct") return false;
   if (isDegradedLink(routeType, link)) return true;
+  const loss = typeof link?.lossPercent === "number" && Number.isFinite(link.lossPercent) ? link.lossPercent : 0;
+  if (loss >= 0.5) return true;
   return (
     typeof link?.latencyMs === "number" &&
     Number.isFinite(link.latencyMs) &&
-    link.latencyMs >= 25
+    link.latencyMs >= 45
   );
 }
 
@@ -110,14 +113,14 @@ export function isTcpOnlyTunnel(tunnel?: string | null): boolean {
 
 export function isLocalLanLink(routeType: string, link?: StreamLinkQuality | null): boolean {
   const route = routeType.trim().toLowerCase();
-  if (route === "local") return true;
+  if (route === "local" || route === "lan_direct") return true;
   if (route !== "p2p") return false;
   if (isTcpOnlyTunnel(link?.tunnel)) return false;
-  if (typeof link?.latencyMs !== "number" || !Number.isFinite(link.latencyMs) || link.latencyMs >= 8) {
-    return false;
+  if (typeof link?.latencyMs === "number" && Number.isFinite(link.latencyMs) && link.latencyMs < 8) {
+    const loss = typeof link?.lossPercent === "number" && Number.isFinite(link.lossPercent) ? link.lossPercent : 0;
+    return loss < 0.5;
   }
-  const loss = typeof link?.lossPercent === "number" && Number.isFinite(link.lossPercent) ? link.lossPercent : 0;
-  return loss < 0.5;
+  return false;
 }
 
 /**
@@ -158,8 +161,9 @@ const ALLOWED_FULLSCREEN_HOTKEYS: FullscreenHotkeyPreset[] = ["ctrl_alt_f", "alt
 
 const MIN_BITRATE_MBPS = 4;
 const MAX_BITRATE_MBPS = 100;
-const MIN_PACKET_SIZE = 512;
-const MAX_PACKET_SIZE = 1320;
+const MIN_PACKET_SIZE = 1024;
+const MAX_PACKET_SIZE = 1392;
+const MAX_TUNNEL_PACKET_SIZE = 1320;
 
 function clampBitrate(raw: unknown): number {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_STREAM_PRESET.bitrateMbps;
@@ -366,21 +370,106 @@ export function buildMoonlightSpawnEnv(baseEnv?: NodeJS.ProcessEnv): NodeJS.Proc
 }
 
 /**
- * Resolves the UDP payload size passed to Moonlight. The default 1392-byte
- * payload fragments over SilkWarp's 1360-MTU Wintun adapter, so we stay below
- * it; WAN/degraded/TCP/relay hops get a smaller 1024-byte payload to avoid
- * fragmentation or bufferbloat without reducing picture quality.
+ * Resolves the UDP payload size passed to Moonlight:
+ * - Direct physical LAN (`lan_direct`, Ethernet/Wi-Fi MTU 1500): 1392 bytes
+ *   (Moonlight native zero-fragmentation LAN payload).
+ * - Healthy EasyTier tunnel (Wintun MTU 1360): 1240 bytes (`1240 + 28 IP/UDP +
+ *   ~16 RTP/NV = 1284 < 1360`), eliminating IP fragmentation while cutting
+ *   UDP packets-per-second and tunnel encryption overhead vs 1024 bytes.
+ * - Degraded / relay / TCP / lossy links: 1024 bytes (Moonlight 6.2.0 CLI minimum).
  */
 export function resolvePacketSize(
   preset: StreamPreset,
   routeType: string,
   link?: StreamLinkQuality | null,
 ): number {
+  const isLanDirect = routeType.trim().toLowerCase() === "lan_direct";
+  const ceiling = isLanDirect ? MAX_PACKET_SIZE : MAX_TUNNEL_PACKET_SIZE;
   if (typeof preset.packetSize === "number" && Number.isFinite(preset.packetSize)) {
-    return Math.min(MAX_PACKET_SIZE, Math.max(MIN_PACKET_SIZE, Math.round(preset.packetSize)));
+    return Math.min(ceiling, Math.max(MIN_PACKET_SIZE, Math.round(preset.packetSize)));
   }
-  const wanLatency = typeof link?.latencyMs === "number" && Number.isFinite(link.latencyMs) && link.latencyMs >= 25;
-  return isDegradedLink(routeType, link) || wanLatency ? 1024 : 1200;
+  if (isLanDirect) return 1392;
+  return isDegradedLink(routeType, link) ? 1024 : 1240;
+}
+
+function parseIpv4ToUint32(ip: string): number | null {
+  const parts = String(ip || "").trim().split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    value = ((value << 8) | n) >>> 0;
+  }
+  return value;
+}
+
+function parseCidrMask(cidr: string): { network: number; mask: number } | null {
+  const [base, prefixRaw] = String(cidr || "").trim().split("/");
+  const baseInt = parseIpv4ToUint32(base);
+  const prefix = Number(prefixRaw);
+  if (baseInt === null || !Number.isInteger(prefix) || prefix < 0 || prefix > 32) return null;
+  const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+  return { network: (baseInt & mask) >>> 0, mask };
+}
+
+/**
+ * Returns true if `ip` is a routable RFC1918 private LAN IPv4 address outside
+ * SilkWarp's virtual mesh CIDR (`10.144.0.0/24` by default).
+ */
+export function isPrivateLanIpv4(ip: string, meshCidr = "10.144.0.0/24"): boolean {
+  const v = parseIpv4ToUint32(ip);
+  if (v === null) return false;
+  const a = (v >>> 24) & 0xff;
+  const b = (v >>> 16) & 0xff;
+  const isRfc1918 =
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168);
+  if (!isRfc1918) return false;
+  const mesh = parseCidrMask(meshCidr);
+  if (mesh && ((v & mesh.mask) >>> 0) === mesh.network) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Selects remote LAN IPv4 candidates that share an exact IPv4 subnet with at
+ * least one local physical interface, avoiding needless LAN probes over WAN.
+ */
+export function pickSameSubnetLanCandidates(
+  localInterfaces: readonly { address: string; netmask: string }[],
+  remoteLanIps: readonly string[],
+  meshCidr = "10.144.0.0/24",
+): string[] {
+  const localNets: Array<{ addr: number; net: number; mask: number }> = [];
+  for (const nic of localInterfaces) {
+    if (!isPrivateLanIpv4(nic.address, meshCidr)) continue;
+    const addr = parseIpv4ToUint32(nic.address);
+    const mask = parseIpv4ToUint32(nic.netmask);
+    if (addr === null || mask === null || mask === 0) continue;
+    localNets.push({ addr, net: (addr & mask) >>> 0, mask });
+  }
+  if (localNets.length === 0) return [];
+
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of remoteLanIps) {
+    const ip = String(raw || "").trim();
+    if (!ip || seen.has(ip) || !isPrivateLanIpv4(ip, meshCidr)) continue;
+    const remoteInt = parseIpv4ToUint32(ip);
+    if (remoteInt === null) continue;
+    const sameSubnet = localNets.some(
+      (local) => remoteInt !== local.addr && ((remoteInt & local.mask) >>> 0) === local.net,
+    );
+    if (sameSubnet) {
+      seen.add(ip);
+      matched.push(ip);
+    }
+  }
+  return matched;
 }
 
 /**
@@ -416,14 +505,21 @@ export function computeEffectivePreset(
   const isRelay = routeType.trim().toLowerCase().startsWith("relay");
   const wanRelay = isRelay && !isLowLatencyRelay(routeType, link);
   const loss = typeof link?.lossPercent === "number" && Number.isFinite(link.lossPercent) ? link.lossPercent : 0;
-  const refresh60Only =
+  const hasDisplayHz =
     typeof link?.clientRefreshHz === "number" &&
     Number.isFinite(link.clientRefreshHz) &&
-    link.clientRefreshHz > 0 &&
-    link.clientRefreshHz <= 65;
+    link.clientRefreshHz > 0;
+  const displayCadenceCap = hasDisplayHz
+    ? pickOptimalFpsForDisplay(link?.clientRefreshHz, preset.fps)
+    : preset.fps;
 
-  const fps: StreamPreset["fps"] =
-    (refresh60Only || wanRelay || tcpOnly) && preset.fps > 60 ? 60 : preset.fps;
+  let fps: StreamPreset["fps"] = preset.fps;
+  if (hasDisplayHz && displayCadenceCap < fps) {
+    fps = displayCadenceCap;
+  }
+  if ((wanRelay || tcpOnly) && fps > 60) {
+    fps = 60;
+  }
 
   if (wanRelay || tcpOnly || loss >= 2) {
     const m = /^(\d{3,4})x(\d{3,4})$/.exec(preset.resolution);
@@ -505,11 +601,7 @@ export function buildMoonlightStreamArgs(
   ];
 
   if (useVSyncPacing) {
-    args.push("--vsync", "--frame-pacing");
-    if (effective.lowLatency) {
-      args.push("--no-game-optimization");
-    }
-    args.push("--video-decoder", "auto");
+    args.push("--vsync", "--frame-pacing", "--no-game-optimization", "--video-decoder", "auto");
   } else {
     args.push(
       "--no-vsync",

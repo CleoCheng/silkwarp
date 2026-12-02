@@ -25,6 +25,7 @@ const DESKTOP_1440P_FULL = { x: 0, y: 0, width: 2560, height: 1440 };
 test("normalizeBubbleMode & normalizeBubbleAnchor: validate modes and clamp ratio bounds", () => {
   assert.equal(normalizeBubbleMode("bar"), "bar");
   assert.equal(normalizeBubbleMode("bubble"), "bubble");
+  assert.equal(normalizeBubbleMode("hidden"), "hidden");
   assert.equal(normalizeBubbleMode("unknown"), "bar");
 
   assert.deepEqual(normalizeBubbleAnchor(undefined), DEFAULT_BUBBLE_ANCHOR);

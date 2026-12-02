@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import http from "node:http";
+import type net from "node:net";
 import path from "node:path";
 import type { DisplayMonitorInfo, HostAgentInfoPayload, SystemActionType } from "./hostAgentServer";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
@@ -62,7 +63,27 @@ interface RequestOptions {
   token?: string;
   body?: unknown;
   timeoutMs?: number;
+  headers?: Record<string, string>;
 }
+
+class UnrefKeepAliveAgent extends http.Agent {
+  override keepSocketAlive(socket: net.Socket): void {
+    super.keepSocketAlive(socket);
+    socket.unref();
+  }
+
+  override reuseSocket(socket: net.Socket, req: http.ClientRequest): void {
+    socket.ref();
+    super.reuseSocket(socket, req);
+  }
+}
+
+const SHARED_KEEP_ALIVE_AGENT = new UnrefKeepAliveAgent({
+  keepAlive: true,
+  keepAliveMsecs: 10_000,
+  maxSockets: 6,
+  maxFreeSockets: 2,
+});
 
 interface ParsedResponse {
   statusCode: number;
@@ -80,7 +101,10 @@ function requestRaw(
   return new Promise((resolve, reject) => {
     const payload =
       options.body === undefined ? undefined : Buffer.from(JSON.stringify(options.body), "utf8");
-    const headers: Record<string, string> = { Accept: "application/json" };
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      ...(options.headers ?? {}),
+    };
     if (payload) {
       headers["Content-Type"] = "application/json";
       headers["Content-Length"] = String(payload.length);
@@ -90,11 +114,21 @@ function requestRaw(
     }
 
     const req = http.request(
-      { host, port, method, path, headers, agent: false, timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS },
+      {
+        host,
+        port,
+        method,
+        path,
+        headers,
+        agent: SHARED_KEEP_ALIVE_AGENT,
+        timeout: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      },
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
+          // Unref idle pooled sockets so short-lived CLI/test processes never hang on exit.
+          res.socket?.unref?.();
           resolve({
             statusCode: res.statusCode ?? 0,
             headers: res.headers,
@@ -107,6 +141,9 @@ function requestRaw(
       },
     );
 
+    req.on("socket", (socket) => {
+      socket.ref?.();
+    });
     req.on("timeout", () => {
       req.destroy(new AgentClientError("请求超时", 0, { code: "timeout" }));
     });
@@ -218,7 +255,7 @@ export class HostAgentClient {
     port: number,
     payload: { password?: string; clientUserId?: string; deviceId?: string },
     timeoutMs = DEFAULT_TIMEOUT_MS,
-  ): Promise<{ ok: boolean; token: string; expiresAt: number }> {
+  ): Promise<{ ok: boolean; token: string; expiresAt: number; lanIps?: string[] }> {
     return this.requestJson(host, port, "POST", "/api/agent/auth", { body: payload, timeoutMs });
   }
 
@@ -392,7 +429,10 @@ export class HostAgentClient {
         },
       );
 
-      req.on("timeout", () => {
+      req.on("socket", (socket) => {
+      socket.ref?.();
+    });
+    req.on("timeout", () => {
         req.destroy(new AgentClientError("上传超时", 0, { code: "timeout" }));
       });
       req.on("error", (err: Error) => {
@@ -563,7 +603,10 @@ export class HostAgentClient {
         },
       );
 
-      req.on("timeout", () => {
+      req.on("socket", (socket) => {
+      socket.ref?.();
+    });
+    req.on("timeout", () => {
         req.destroy(new AgentClientError("下载超时", 0, { code: "timeout" }));
       });
       req.on("error", (err: Error) => {
@@ -577,12 +620,53 @@ export class HostAgentClient {
     });
   }
 
-  getRemoteClipboard(
+  async getRemoteClipboard(
     host: string,
     port: number,
     token: string,
-  ): Promise<{ ok: boolean; payload: ClipboardPayload }> {
-    return this.requestJson(host, port, "GET", "/api/agent/clipboard", { token });
+    opts: { ifNoneMatch?: string } = {},
+  ): Promise<{ ok: boolean; notModified?: boolean; payload: ClipboardPayload | null; fingerprint?: string }> {
+    const reqPath = opts.ifNoneMatch
+      ? `/api/agent/clipboard?ifNoneMatch=${encodeURIComponent(opts.ifNoneMatch)}`
+      : "/api/agent/clipboard";
+    const headers = opts.ifNoneMatch ? { "If-None-Match": opts.ifNoneMatch } : undefined;
+    let response: ParsedResponse;
+    try {
+      response = await requestRaw(host, port, "GET", reqPath, { token, headers });
+    } catch (err) {
+      if (err instanceof AgentClientError) throw err;
+      const message = err instanceof Error ? err.message : String(err);
+      throw new AgentClientError(message, 0, { code: "network_error" });
+    }
+    if (response.statusCode === 304) {
+      return {
+        ok: true,
+        notModified: true,
+        payload: null,
+        fingerprint: typeof response.headers.etag === "string" ? response.headers.etag : opts.ifNoneMatch,
+      };
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw buildErrorFromResponse(response.statusCode, response.headers, response.text);
+    }
+    let json: Record<string, unknown> = {};
+    if (response.text.trim()) {
+      try {
+        const parsed: unknown = JSON.parse(response.text);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          json = parsed as Record<string, unknown>;
+        }
+      } catch {
+        throw new AgentClientError(`HTTP ${response.statusCode}: 非 JSON 响应`, response.statusCode, {
+          code: "invalid_json",
+        });
+      }
+    }
+    return {
+      ok: json.ok !== false,
+      payload: (json.payload as ClipboardPayload | null) ?? null,
+      fingerprint: typeof json.fingerprint === "string" ? json.fingerprint : undefined,
+    };
   }
 
   setRemoteClipboard(

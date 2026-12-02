@@ -15,6 +15,7 @@ import { buildNetworkDiagnostics, inspectLocalIpv6Interfaces } from "./services/
 import {
   checkApolloAuthStatus,
   collectHostInfo,
+  collectLocalPhysicalLanInterfaces,
   configureAutoStartTask,
   configureBootTunnelTask,
   configureRustDeskClient,
@@ -26,6 +27,7 @@ import {
   ensureApolloStreamingTuning,
   ensureAutoStartTaskTuned,
   ensureEasyTierDataPlanePriority,
+  ensureEnhancedFirewallRules,
   ensureMoonlightConfigWritable,
   getApolloOutputName,
   grantAllApolloClientPermissions,
@@ -125,6 +127,9 @@ const SESSION_FULLSCREEN_SHORTCUTS_BY_PRESET: Record<FullscreenHotkeyPreset, rea
 };
 let registeredSessionShortcuts: string[] = [];
 
+let lastTelemetryPollAt = 0;
+let lastHeartbeatSyncAt = 0;
+
 function syncSessionTelemetryLoop(active: boolean): void {
   if (!active || isQuitting) {
     if (sessionTelemetryTimer) {
@@ -134,7 +139,18 @@ function syncSessionTelemetryLoop(active: boolean): void {
     return;
   }
   if (!sessionTelemetryTimer) {
+    lastTelemetryPollAt = Date.now();
     sessionTelemetryTimer = setInterval(() => {
+      const current = sessionManager.getState();
+      if (!current) return;
+      const highFreq = Boolean(current.bubbleExpanded || current.reconnecting);
+      // Direct LAN bypasses EasyTier; only poll peers when the user opens the
+      // drawer or the session is reconnecting.
+      if (current.routeType === "lan_direct" && !highFreq) return;
+      const minIntervalMs = highFreq ? 5_000 : 15_000;
+      const now = Date.now();
+      if (now - lastTelemetryPollAt < minIntervalMs) return;
+      lastTelemetryPollAt = now;
       void easyTier
         .refreshPeers()
         .then((peers) => {
@@ -342,6 +358,7 @@ const hostAgentServer = new HostAgentServer({
         emitState();
       },
     }),
+    getLanIps: () => collectLocalPhysicalLanInterfaces(getDefaultMeshCidr()).map((n) => n.address),
     getHostInfo: async () => {
       const s = store.get();
       const muted = await getHostMasterMute().catch(() => false);
@@ -352,6 +369,7 @@ const hostAgentServer = new HostAgentServer({
         // listHostDisplays() uses as a stable display id.
         if (output.startsWith("\\\\.\\DISPLAY")) hostSelectedDisplayId = output;
       }
+      const lanIps = collectLocalPhysicalLanInterfaces(getDefaultMeshCidr()).map((n) => n.address);
       return {
         hostDeviceId: s.deviceId,
         hostname: os.hostname(),
@@ -361,6 +379,7 @@ const hostAgentServer = new HostAgentServer({
         autoLockOnDisconnect: s.autoLockOnDisconnect,
         apolloPort: hostInfoCache.apolloPort,
         apolloReady: hostInfoCache.apolloRunning && apolloAuthReady,
+        lanIps,
         capabilities: [
           "displays",
           "audio_mute",
@@ -499,7 +518,15 @@ async function prewarmSingleDevice(device: DeviceInfo): Promise<void> {
         1000,
       );
       if (auth?.token) {
-        prewarmCache.setAgentToken(device.id, device.mesh_ip, agentPort, userId, auth.token, auth.expiresAt);
+        prewarmCache.setAgentToken(
+          device.id,
+          device.mesh_ip,
+          agentPort,
+          userId,
+          auth.token,
+          auth.expiresAt,
+          auth.lanIps,
+        );
       }
     } catch {
       // ignore passive pre-warm agent auth misses
@@ -582,10 +609,14 @@ function buildRuntimeState(): AppRuntimeState {
   };
 }
 
-function emitState(): void {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send("app:stateChanged", buildRuntimeState());
+function emitState(force = false): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  // Avoid redundant React/Chromium repaints in the hidden background main window
+  // while streaming on the same GPU; restoring/showing the window flushes immediately.
+  if (!force && sessionManager.getState() !== null && (!mainWindow.isVisible() || mainWindow.isMinimized())) {
+    return;
   }
+  mainWindow.webContents.send("app:stateChanged", buildRuntimeState());
 }
 
 async function autoProvisionHostIfNeeded(forceManualRetry = false): Promise<void> {
@@ -807,7 +838,14 @@ async function runSyncAllPass(opts: SyncAllOptions = {}): Promise<void> {
       lastBootstrapSyncAt = Date.now();
     }
 
-    await easyTier.ensureStarted(bootstrapCache, hostInfoCache.isElevated);
+    const streamActive = sessionManager.getState() !== null;
+    if (!streamActive || !easyTier.getStatus().running || Date.now() - lastTelemetryPollAt >= 15_000) {
+      await easyTier.ensureStarted(bootstrapCache, hostInfoCache.isElevated);
+      lastTelemetryPollAt = Date.now();
+    }
+    if (!streamActive && hostInfoCache.isElevated) {
+      void easyTier.maybeRecoverUdpFromTcp(bootstrapCache, hostInfoCache.isElevated).catch(() => false);
+    }
     if (
       easyTier.consumeMachineConfigChanged() &&
       easyTier.getStatus().externalService &&
@@ -816,11 +854,12 @@ async function runSyncAllPass(opts: SyncAllOptions = {}): Promise<void> {
       await restartBootTunnelTask(true);
     }
 
-    // One-shot per run: lift the EasyTier data plane to ABOVE_NORMAL and repair
-    // logon/boot tasks registered by older builds (BELOW_NORMAL, battery stop).
+    // One-shot per run: lift EasyTier + Apollo data plane to ABOVE_NORMAL,
+    // repair older logon/boot tasks, and add LAN + EasyTier UDP firewall rules.
     if (hostInfoCache.isElevated && easyTier.getStatus().running && !schedulerTasksTuned) {
       schedulerTasksTuned = true;
       void ensureEasyTierDataPlanePriority(true).catch(() => null);
+      void ensureEnhancedFirewallRules(true).catch(() => false);
       if (s.autoStart) {
         void ensureAutoStartTaskTuned(true).catch(() => false);
       }
@@ -977,6 +1016,13 @@ async function syncAll(opts: SyncAllOptions = {}): Promise<void> {
 function startHeartbeatLoop(): void {
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   heartbeatTimer = setInterval(() => {
+    const now = Date.now();
+    // Back off background heartbeat/device sync to 45s while actively streaming
+    // so process spawning & control-plane traffic do not contend with video frames.
+    if (sessionManager.getState() !== null && now - lastHeartbeatSyncAt < 45_000) {
+      return;
+    }
+    lastHeartbeatSyncAt = now;
     void syncAll();
   }, 15_000);
 }
@@ -997,11 +1043,12 @@ function schedulePairPoll(): void {
   const windowVisible = Boolean(
     mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized(),
   );
-  const delayMs = computePairPollDelayMs({
+  const baseDelayMs = computePairPollDelayMs({
     windowVisible,
     now: Date.now(),
     lastPairActivityAt,
   });
+  const delayMs = sessionManager.getState() !== null ? Math.max(baseDelayMs, 20_000) : baseDelayMs;
 
   pairPollTimer = setTimeout(async () => {
     pairPollTimer = null;
@@ -1084,6 +1131,7 @@ function createWindow(): void {
     if (!pairPollStopped && !isQuitting && store.get().token) {
       schedulePairPoll();
       if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+        emitState(true);
         void scheduleBackgroundPrewarm(devicesCache, easyTier.getStatus().peers);
       }
     }
@@ -1859,7 +1907,7 @@ async function assertRemoteInputPermission(device: DeviceInfo): Promise<void> {
 }
 
 type AgentSessionResult =
-  | { ok: true; agentConnected: boolean; port: number; token: string }
+  | { ok: true; agentConnected: boolean; port: number; token: string; lanIps?: string[] }
   | { ok: false; needsPassword?: boolean; retryAfterSec?: number; message: string };
 
 /**
@@ -1883,7 +1931,14 @@ async function ensureRemoteAgentSession(
   if (!explicitPassword) {
     const cachedToken = prewarmCache.getValidAgentToken(device.id, device.mesh_ip, port, userId);
     if (cachedToken) {
-      return { ok: true, agentConnected: true, port, token: cachedToken };
+      const cachedLanIps = prewarmCache.getCachedLanIps(device.id, device.mesh_ip, port);
+      return {
+        ok: true,
+        agentConnected: true,
+        port,
+        token: cachedToken,
+        ...(cachedLanIps.length > 0 ? { lanIps: cachedLanIps } : {}),
+      };
     }
   }
 
@@ -1909,8 +1964,22 @@ async function ensureRemoteAgentSession(
     if (explicitPassword && opts?.rememberPassword) {
       store.setSavedDevicePassword(device.id, explicitPassword);
     }
-    prewarmCache.setAgentToken(device.id, device.mesh_ip, port, userId, auth.token, auth.expiresAt);
-    return { ok: true, agentConnected: true, port, token: auth.token };
+    prewarmCache.setAgentToken(
+      device.id,
+      device.mesh_ip,
+      port,
+      userId,
+      auth.token,
+      auth.expiresAt,
+      auth.lanIps,
+    );
+    return {
+      ok: true,
+      agentConnected: true,
+      port,
+      token: auth.token,
+      ...(Array.isArray(auth.lanIps) && auth.lanIps.length > 0 ? { lanIps: auth.lanIps } : {}),
+    };
   } catch (err) {
     if (err instanceof AgentClientError) {
       if (err.statusCode === 0) {
@@ -2028,6 +2097,7 @@ function wireDeferredAgentAttachment(
         agentConnected: true,
         agentPort: late.port,
         agentToken: late.token,
+        lanIps: late.lanIps,
       });
     }
   });
@@ -2068,6 +2138,7 @@ ipcMain.handle(
               agentConnected: settledAgent.agentConnected,
               agentPort: settledAgent.port,
               agentToken: settledAgent.token,
+              lanIps: settledAgent.lanIps,
             }
           : {
               agentConnected: false,
@@ -2103,6 +2174,7 @@ ipcMain.handle(
             currentGameId: permInfo.currentGameId,
             onFirstWindow: () => emitConnectProgress(null),
             linkQuality: liveLink.linkQuality,
+            meshCidr: getDefaultMeshCidr(),
           },
         );
         wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2162,6 +2234,7 @@ ipcMain.handle(
             prefetchedAppEntries: appEntries,
             onFirstWindow: () => emitConnectProgress(null),
             linkQuality: liveLink.linkQuality,
+            meshCidr: getDefaultMeshCidr(),
           },
         );
         wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2232,6 +2305,7 @@ ipcMain.handle(
               {
                 onFirstWindow: () => emitConnectProgress(null),
                 linkQuality: liveLink.linkQuality,
+                meshCidr: getDefaultMeshCidr(),
               },
             );
             wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2317,6 +2391,7 @@ ipcMain.handle(
               agentConnected: settledAgent.agentConnected,
               agentPort: settledAgent.port,
               agentToken: settledAgent.token,
+              lanIps: settledAgent.lanIps,
             }
           : {
               agentConnected: false,
@@ -2334,6 +2409,7 @@ ipcMain.handle(
           currentGameId: permInfo?.currentGameId,
           onFirstWindow: () => emitConnectProgress(null),
           linkQuality: liveLink.linkQuality,
+          meshCidr: getDefaultMeshCidr(),
         },
       );
       wireDeferredAgentAttachment(session, settledAgent, agentPromise);

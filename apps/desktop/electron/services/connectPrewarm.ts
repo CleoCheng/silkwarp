@@ -40,6 +40,7 @@ interface CachedAgentToken {
   port: number;
   userId: string;
   token: string;
+  lanIps?: string[];
   expiresAt: number;
 }
 
@@ -116,6 +117,13 @@ export class ConnectPrewarmCache {
     return cached.token;
   }
 
+  getCachedLanIps(deviceId: string, meshIp: string, port: number): string[] {
+    const cached = this.agentTokens.get(deviceId);
+    if (!cached || cached.meshIp !== meshIp || cached.port !== port) return [];
+    if (this.nowFn() >= cached.expiresAt - AGENT_TOKEN_SAFETY_MARGIN_MS) return [];
+    return cached.lanIps ? [...cached.lanIps] : [];
+  }
+
   setAgentToken(
     deviceId: string,
     meshIp: string,
@@ -123,6 +131,7 @@ export class ConnectPrewarmCache {
     userId: string,
     token: string,
     serverExpiresAt?: number,
+    lanIps?: string[],
   ): void {
     if (!deviceId || !meshIp || !token) return;
     const now = this.nowFn();
@@ -135,6 +144,7 @@ export class ConnectPrewarmCache {
       port,
       userId,
       token,
+      lanIps: Array.isArray(lanIps) && lanIps.length > 0 ? [...lanIps] : undefined,
       expiresAt: boundedExpiry,
     });
   }

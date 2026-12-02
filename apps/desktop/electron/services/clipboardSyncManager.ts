@@ -34,7 +34,7 @@ const execFileAsync = promisify(execFile);
 export const MAX_CLIPBOARD_AUTO_FILES_BYTES = 50 * 1024 * 1024;
 
 /** Polling cadence for {@link ClipboardSyncManager.start}. */
-export const CLIPBOARD_SYNC_INTERVAL_MS = 900;
+export const CLIPBOARD_SYNC_INTERVAL_MS = 1800;
 
 const CFILES_START_MARKER = "<<<SILKWARP_CFILES>>>";
 const CFILES_END_MARKER = "<<<SILKWARP_END>>>";
@@ -228,6 +228,38 @@ function readClipboardDropSignature(clipboardObj: ElectronClipboardLike): string
   return hash.digest("hex");
 }
 
+function hashBufferSample(hash: crypto.Hash, buf: Buffer): void {
+  hash.update(String(buf.length));
+  if (buf.length <= 12288) {
+    hash.update(buf);
+    return;
+  }
+  hash.update(buf.subarray(0, 4096));
+  const mid = Math.floor((buf.length - 4096) / 2);
+  hash.update(buf.subarray(mid, mid + 4096));
+  hash.update(buf.subarray(buf.length - 4096));
+}
+
+function readClipboardImageSignature(clipboardObj: ElectronClipboardLike): string | null {
+  if (typeof clipboardObj.readBuffer !== "function") return null;
+  const hash = crypto.createHash("sha256");
+  let found = false;
+  for (const fmt of ["PNG", "image/png", "CF_DIBV5", "CF_DIB"]) {
+    try {
+      const buf = clipboardObj.readBuffer(fmt);
+      if (Buffer.isBuffer(buf) && buf.length > 0) {
+        hash.update(fmt);
+        hashBufferSample(hash, buf);
+        found = true;
+        break;
+      }
+    } catch {
+      // ignore unsupported/unavailable buffer formats
+    }
+  }
+  return found ? hash.digest("hex") : null;
+}
+
 /**
  * Builds the real Electron clipboard adapter.
  *
@@ -238,25 +270,34 @@ export function createElectronClipboardAdapter(deps?: ElectronClipboardDeps): Cl
   const resolved = deps ?? loadElectronClipboardDeps();
   const fileDropList = resolved.fileDropList ?? createWindowsFileDropListHelper();
   let cachedFileDrop: { sig: string; files: string[] } | null = null;
+  let cachedImage: { sig: string; imageBase64: string } | null = null;
 
   return {
     async read(): Promise<ClipboardPayload> {
       const updatedAt = Date.now();
 
-      // 1. Explorer file copies (CF_HDROP). Only probe when the clipboard could
-      // plausibly hold files: Electron's format list tells us cheaply, and a
-      // text/image clipboard skips the PowerShell round-trip entirely.
-      let maybeFiles = true;
+      let formats: string[] | null = null;
       try {
-        const formats = resolved.clipboard.availableFormats?.();
-        if (Array.isArray(formats) && formats.length > 0) {
-          maybeFiles = formats.some((format) => /filenamew|cf_hdrop|filename/i.test(format));
+        const rawFormats = resolved.clipboard.availableFormats?.();
+        if (Array.isArray(rawFormats)) {
+          formats = rawFormats;
         }
       } catch {
-        maybeFiles = true;
+        formats = null;
       }
+
+      // 1. Explorer file copies (CF_HDROP). Check cheap native clipboard buffers
+      // first; never spawn PowerShell when the clipboard is empty (`formats=[]`)
+      // and has no native file-drop signature.
+      const sig = readClipboardDropSignature(resolved.clipboard);
+      const maybeFiles =
+        sig !== null
+          ? true
+          : formats !== null
+            ? formats.some((format) => /filenamew|cf_hdrop|filename/i.test(format))
+            : typeof resolved.clipboard.readBuffer !== "function";
+
       if (maybeFiles) {
-        const sig = readClipboardDropSignature(resolved.clipboard);
         let rawFiles: string[];
         if (sig && cachedFileDrop && cachedFileDrop.sig === sig) {
           rawFiles = cachedFileDrop.files;
@@ -269,34 +310,53 @@ export function createElectronClipboardAdapter(deps?: ElectronClipboardDeps): Cl
         }
         const files = normalizeFileList(rawFiles).filter(isRegularFile);
         if (files.length > 0) {
+          cachedImage = null;
           return { kind: "files", files, updatedAt };
         }
       } else {
         cachedFileDrop = null;
       }
 
-      // 2. Image payloads (PNG re-encoded so the remote side can write them
-      // back with nativeImage.createFromBuffer).
-      try {
-        const image = resolved.clipboard.readImage();
-        if (image && typeof image.isEmpty === "function" && !image.isEmpty()) {
-          const png = image.toPNG();
-          if (png && png.length > 0 && png.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
-            return { kind: "image", imageBase64: png.toString("base64"), updatedAt };
+      // 2. Image payloads (cache base64 PNG by cheap raw DIB/PNG buffer sample
+      // so a screenshot left in the clipboard does not re-encode PNG every tick).
+      const maybeImage =
+        formats === null ? true : formats.some((format) => /image\/|dib|bitmap|png/i.test(format));
+      if (maybeImage) {
+        try {
+          const imgSig = readClipboardImageSignature(resolved.clipboard);
+          if (imgSig && cachedImage && cachedImage.sig === imgSig) {
+            return { kind: "image", imageBase64: cachedImage.imageBase64, updatedAt };
           }
+          const image = resolved.clipboard.readImage();
+          if (image && typeof image.isEmpty === "function" && !image.isEmpty()) {
+            const png = image.toPNG();
+            if (png && png.length > 0 && png.length <= MAX_CLIPBOARD_IMAGE_BYTES) {
+              const imageBase64 = png.toString("base64");
+              cachedImage = imgSig ? { sig: imgSig, imageBase64 } : null;
+              return { kind: "image", imageBase64, updatedAt };
+            }
+          }
+          cachedImage = null;
+        } catch {
+          cachedImage = null;
+          // A failed image read must not hide plain text.
         }
-      } catch {
-        // A failed image read must not hide plain text.
+      } else {
+        cachedImage = null;
       }
 
       // 3. Plain text.
-      try {
-        const text = resolved.clipboard.readText();
-        if (typeof text === "string" && text.length > 0) {
-          return { kind: "text", text, updatedAt };
+      const maybeText =
+        formats === null ? true : formats.some((format) => /text\/|utf|unicode|string/i.test(format));
+      if (maybeText) {
+        try {
+          const text = resolved.clipboard.readText();
+          if (typeof text === "string" && text.length > 0) {
+            return { kind: "text", text, updatedAt };
+          }
+        } catch {
+          // Fall through to the empty payload.
         }
-      } catch {
-        // Fall through to the empty payload.
       }
 
       return { kind: "empty", updatedAt };
@@ -304,6 +364,7 @@ export function createElectronClipboardAdapter(deps?: ElectronClipboardDeps): Cl
 
     async write(payload: ClipboardPayload): Promise<{ ok: boolean; kind: ClipboardKind; message?: string }> {
       cachedFileDrop = null;
+      cachedImage = null;
       if (!payload || payload.kind === "empty") {
         return { ok: false, kind: "empty", message: "剪贴板载荷为空，未写入" };
       }
@@ -574,11 +635,15 @@ export class ClipboardSyncManager {
   }
 
   private async pullRemoteChanges(target: ClipboardSyncTarget): Promise<void> {
-    const response = await this.client.getRemoteClipboard(target.host, target.port, target.token);
+    const knownFp = this.lastRemoteFp || this.lastLocalFp || undefined;
+    const response = await this.client.getRemoteClipboard(target.host, target.port, target.token, {
+      ifNoneMatch: knownFp,
+    });
+    if (response?.notModified) return;
     const remote = response?.payload;
     if (!remote || remote.kind === "empty") return;
 
-    const remoteFp = computeClipboardFingerprint(remote);
+    const remoteFp = response.fingerprint || computeClipboardFingerprint(remote);
     if (remoteFp === this.lastRemoteFp || remoteFp === this.lastLocalFp) return;
 
     if (remote.kind === "files") {

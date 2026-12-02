@@ -497,6 +497,7 @@ def render_easytier_toml(spec: SelfHostSpec, sec: PlannedSecrets) -> str:
             'compression = "none"',
             "disable_tcp_hole_punching = true",
             "disable_sym_hole_punching = false",
+            "mtu = 1360",
             "",
         ]
         return "\n".join(lines)

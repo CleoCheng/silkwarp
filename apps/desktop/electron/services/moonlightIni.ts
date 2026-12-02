@@ -7,9 +7,13 @@
 
 export const MOONLIGHT_FAST_CONNECT_DEFAULTS = {
   confwarnings: "false",
+  connwarnings: "false",
   mdns: "false",
   detectnetblocking: "false",
   backgroundgamepad: "false",
+  gamepadmouse: "false",
+  gameopts: "false",
+  autoadjustbitrate: "false",
   richpresence: "false",
   mouseacceleration: "false",
 } as const;

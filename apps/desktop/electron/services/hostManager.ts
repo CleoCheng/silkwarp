@@ -12,6 +12,7 @@ import { APOLLO_PERM_ALL, needsApolloPermissionUpgrade } from "./apolloPermissio
 import { APOLLO_READONLY_CONFIG_KEYS, buildOptimalApolloConfigPatch } from "./apolloTuning";
 import { ensureProgramDataEasyTierBinaries, renderEasyTierConfig, resolveEasyTierDir } from "./easytierManager";
 import { ensureOptimizedMoonlightIni, getMoonlightConfigDir } from "./streamLauncher";
+import { isPrivateLanIpv4 } from "./streamOptions";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
 import {
   AUTO_START_TASK_NAME,
@@ -477,6 +478,33 @@ function decodeSchtasksOutput(stdout: Buffer | string): string {
  * 2. Raises the already-running `easytier-core.exe` in place, so the fix takes
  *    effect without restarting the tunnel or dropping an active stream.
  */
+const VIRTUAL_NIC_RE =
+  /silkwarp|wintun|easytier|wireguard|tailscale|zerotier|vethernet|hyper-v|wsl|vmware|virtualbox|vbox|docker|loopback|tap-windows|utun|gameviewer|hamachi|radmin/i;
+
+/**
+ * Enumerates local physical LAN IPv4 interfaces (excluding virtual tunnels,
+ * VM switches, loopback, and SilkWarp's own mesh CIDR) for same-subnet direct
+ * LAN streaming bypass.
+ */
+export function collectLocalPhysicalLanInterfaces(
+  meshCidr = "10.144.0.0/24",
+): Array<{ address: string; netmask: string }> {
+  const results: Array<{ address: string; netmask: string }> = [];
+  const seen = new Set<string>();
+  const ifaces = os.networkInterfaces();
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries || VIRTUAL_NIC_RE.test(name)) continue;
+    for (const info of entries) {
+      if (!info || info.internal || info.family !== "IPv4") continue;
+      if (!isPrivateLanIpv4(info.address, meshCidr)) continue;
+      if (!info.netmask || seen.has(info.address)) continue;
+      seen.add(info.address);
+      results.push({ address: info.address, netmask: info.netmask });
+    }
+  }
+  return results;
+}
+
 export async function ensureEasyTierDataPlanePriority(
   isElevated: boolean,
 ): Promise<{ taskUpgraded: boolean; processes: PriorityBoostResult | null }> {
@@ -503,8 +531,12 @@ export async function ensureEasyTierDataPlanePriority(
     }
   }
 
-  const processes = await raiseProcessPriorityByName("easytier-core", "abovenormal").catch(() => null);
-  return { taskUpgraded, processes };
+  const [etProc] = await Promise.all([
+    raiseProcessPriorityByName("easytier-core", "abovenormal").catch(() => null),
+    raiseProcessPriorityByName("apollo", "abovenormal").catch(() => null),
+    raiseProcessPriorityByName("sunshine", "abovenormal").catch(() => null),
+  ]);
+  return { taskUpgraded, processes: etProc };
 }
 
 export async function restartBootTunnelTask(isElevated: boolean): Promise<void> {
@@ -613,19 +645,45 @@ export async function collectHostInfo(opts: CollectHostInfoOptions = {}): Promis
   };
 }
 
+function buildEasyTierFirewallRuleScript(): string {
+  const exePaths = new Set<string>();
+  const resolved = path.join(resolveEasyTierDir(), "easytier-core.exe");
+  if (fs.existsSync(resolved)) exePaths.add(resolved);
+  const bootExe = path.join(BOOT_TUNNEL_BIN_DIR, "easytier-core.exe");
+  if (fs.existsSync(bootExe)) exePaths.add(bootExe);
+
+  const lines: string[] = [
+    "Get-NetFirewallRule -DisplayName 'SilkWarp-EasyTier-UDP*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue",
+  ];
+  let idx = 0;
+  for (const exePath of exePaths) {
+    const escaped = exePath.replace(/'/g, "''");
+    const suffix = idx === 0 ? "" : `-${idx + 1}`;
+    lines.push(
+      `New-NetFirewallRule -DisplayName 'SilkWarp-EasyTier-UDP${suffix}' -Direction Inbound -Action Allow -Protocol UDP -Program '${escaped}' -Profile Any | Out-Null`,
+    );
+    idx += 1;
+  }
+  return lines.join("\n");
+}
+
 export async function configureWindowsFirewall(meshCidr: string, isElevated = false): Promise<void> {
   const safeCidr = meshCidr.trim();
   if (!/^[0-9./:,a-zA-Z-]+$/.test(safeCidr)) {
     throw new Error(`无效的网段格式: ${meshCidr}`);
   }
+  const etUdpRules = buildEasyTierFirewallRuleScript();
   const script = `
-foreach ($r in @('SilkWarp-Apollo-TCP','SilkWarp-Apollo-UDP','SilkWarp-Mesh-ICMP','SilkWarp-Agent-TCP')) {
+foreach ($r in @('SilkWarp-Apollo-TCP','SilkWarp-Apollo-UDP','SilkWarp-Apollo-LAN-TCP','SilkWarp-Apollo-LAN-UDP','SilkWarp-Mesh-ICMP','SilkWarp-Agent-TCP')) {
   Get-NetFirewallRule -DisplayName $r -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
 }
 New-NetFirewallRule -DisplayName 'SilkWarp-Apollo-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984-48010 -RemoteAddress '${safeCidr}' -Profile Any | Out-Null
 New-NetFirewallRule -DisplayName 'SilkWarp-Apollo-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47984-48010 -RemoteAddress '${safeCidr}' -Profile Any | Out-Null
+New-NetFirewallRule -DisplayName 'SilkWarp-Apollo-LAN-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984-48010 -RemoteAddress LocalSubnet -Profile Private | Out-Null
+New-NetFirewallRule -DisplayName 'SilkWarp-Apollo-LAN-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47984-48010 -RemoteAddress LocalSubnet -Profile Private | Out-Null
 New-NetFirewallRule -DisplayName 'SilkWarp-Mesh-ICMP' -Direction Inbound -Action Allow -Protocol ICMPv4 -RemoteAddress '${safeCidr}' -Profile Any | Out-Null
 New-NetFirewallRule -DisplayName 'SilkWarp-Agent-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 19580 -RemoteAddress '${safeCidr}' -Profile Any | Out-Null
+${etUdpRules}
 `;
   try {
     if (isElevated) {
@@ -643,6 +701,44 @@ New-NetFirewallRule -DisplayName 'SilkWarp-Agent-TCP' -Direction Inbound -Action
     );
   } finally {
     invalidateFirewallCache();
+  }
+}
+
+/**
+ * One-shot elevated upgrade that adds the Private-LAN Apollo rules and
+ * EasyTier inbound UDP hole-punching rules on hosts provisioned by earlier builds.
+ */
+export async function ensureEnhancedFirewallRules(isElevated: boolean): Promise<boolean> {
+  if (process.platform !== "win32" || !isElevated) return false;
+  try {
+    const { stdout } = await execFileAsync(
+      "reg",
+      [
+        "query",
+        "HKLM\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules",
+      ],
+      { timeout: 4000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
+    );
+    const hasLanUdp = stdout.includes("SilkWarp-Apollo-LAN-UDP");
+    const hasEtUdp = stdout.includes("SilkWarp-EasyTier-UDP");
+    if (hasLanUdp && hasEtUdp) return false;
+    const etUdpRules = buildEasyTierFirewallRuleScript();
+    const script = `
+foreach ($r in @('SilkWarp-Apollo-LAN-TCP','SilkWarp-Apollo-LAN-UDP')) {
+  Get-NetFirewallRule -DisplayName $r -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
+}
+New-NetFirewallRule -DisplayName 'SilkWarp-Apollo-LAN-TCP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 47984-48010 -RemoteAddress LocalSubnet -Profile Private | Out-Null
+New-NetFirewallRule -DisplayName 'SilkWarp-Apollo-LAN-UDP' -Direction Inbound -Action Allow -Protocol UDP -LocalPort 47984-48010 -RemoteAddress LocalSubnet -Profile Private | Out-Null
+${etUdpRules}
+`;
+    await execFileAsync(
+      "powershell",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+      { timeout: 15000, windowsHide: true },
+    );
+    return true;
+  } catch {
+    return false;
   }
 }
 

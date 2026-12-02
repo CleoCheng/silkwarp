@@ -10,7 +10,7 @@ import type { BubbleDockEdge, FloatingBarMode, FloatingBubbleAnchor, WindowRect 
  */
 
 export const BUBBLE_SIZE = { width: 64, height: 64 } as const;
-export const BAR_SIZE = { width: 500, height: 46 } as const;
+export const BAR_SIZE = { width: 524, height: 46 } as const;
 export const PANEL_MAX_SIZE = { width: 616, height: 590 } as const;
 export const EDGE_MARGIN = 6;
 
@@ -33,7 +33,9 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 export function normalizeBubbleMode(raw: unknown): FloatingBarMode {
-  return raw === "bubble" ? "bubble" : "bar";
+  if (raw === "bubble") return "bubble";
+  if (raw === "hidden") return "hidden";
+  return "bar";
 }
 
 /**

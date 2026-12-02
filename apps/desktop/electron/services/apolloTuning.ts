@@ -32,21 +32,27 @@ export const APOLLO_READONLY_CONFIG_KEYS = [
 export const SILKWARP_APOLLO_TUNING = {
   fec_percentage: 20,
   lan_encryption_mode: 0,
-  qsv_preset: "fast",
+  wan_encryption_mode: 0,
+  qsv_preset: "veryfast",
   minimum_fps_target: 30,
   double_refreshrate: "disabled",
   limit_framerate: "enabled",
   mouse: "enabled",
   high_resolution_scrolling: "enabled",
   hevc_mode: 0,
+  av1_mode: 0,
   ping_timeout: 20000,
   nvenc_preset: 1,
   nvenc_twopass: "disabled",
+  nvenc_spatial_aq: "disabled",
   nvenc_realtime_hags: "enabled",
   nvenc_intra_refresh: "enabled",
   nvenc_latency_over_power: "enabled",
   amd_usage: "ultralowlatency",
   amd_rc: "vbr_latency",
+  amd_quality: "speed",
+  amd_preanalysis: "disabled",
+  amd_vbaq: "disabled",
 } as const;
 
 export interface ApolloConfigPatchResult {

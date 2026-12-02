@@ -1393,3 +1393,96 @@ test("createElectronClipboardAdapter: caches CF_HDROP probe when native clipboar
   assert.deepEqual(afterWrite.files, [file2]);
   assert.equal(readCalls, 3);
 });
+
+test("createElectronClipboardAdapter: empty clipboard never spawns PowerShell and unchanged image skips re-encoding PNG", async () => {
+  const { createElectronClipboardAdapter } = require("../dist-electron/services/clipboardSyncManager.js");
+
+  let dropReads = 0;
+  let pngCalls = 0;
+  let currentFormats = [];
+  let currentDib = Buffer.alloc(0);
+
+  const adapter = createElectronClipboardAdapter({
+    clipboard: {
+      readText: () => "",
+      writeText: () => {},
+      readImage: () => ({
+        isEmpty: () => currentDib.length === 0,
+        toPNG: () => {
+          pngCalls += 1;
+          return Buffer.from("fake-png-bytes-v1", "utf8");
+        },
+      }),
+      writeImage: () => {},
+      availableFormats: () => currentFormats,
+      readBuffer: (fmt) => (fmt === "CF_DIB" ? currentDib : Buffer.alloc(0)),
+    },
+    nativeImage: { createFromBuffer: (buffer) => ({ buffer }) },
+    fileDropList: {
+      read: async () => {
+        dropReads += 1;
+        return [];
+      },
+      write: async () => true,
+    },
+  });
+
+  // 1. Empty clipboard (`formats = []`) must NOT invoke fileDropList.read() (PowerShell).
+  const empty = await adapter.read();
+  assert.equal(empty.kind, "empty");
+  assert.equal(dropReads, 0);
+  assert.equal(pngCalls, 0);
+
+  // 2. Screenshot in clipboard encodes PNG once, then reuses cached base64 while DIB buffer stays identical.
+  currentFormats = ["image/png"];
+  currentDib = Buffer.from("raw-dib-screenshot-v1", "utf8");
+  const img1 = await adapter.read();
+  const img2 = await adapter.read();
+  const img3 = await adapter.read();
+  assert.equal(img1.kind, "image");
+  assert.equal(img2.imageBase64, img1.imageBase64);
+  assert.equal(img3.imageBase64, img1.imageBase64);
+  assert.equal(pngCalls, 1);
+  assert.equal(dropReads, 0);
+
+  // 3. New screenshot invalidates image cache immediately.
+  currentDib = Buffer.from("raw-dib-screenshot-v2", "utf8");
+  await adapter.read();
+  assert.equal(pngCalls, 2);
+});
+
+test("GET /api/agent/clipboard: supports If-None-Match 304 short-circuit to avoid re-sending unchanged payloads", async () => {
+  const srv = await startTransferServer();
+  try {
+    srv.clipboard.state.current = {
+      kind: "image",
+      imageBase64: Buffer.from("screenshot-payload").toString("base64"),
+      updatedAt: Date.now(),
+    };
+
+    const first = await srv.client.getRemoteClipboard("127.0.0.1", srv.port, srv.token);
+    assert.equal(first.ok, true);
+    assert.equal(first.notModified, undefined);
+    assert.equal(first.payload.kind, "image");
+    assert.ok(first.fingerprint);
+
+    const second = await srv.client.getRemoteClipboard("127.0.0.1", srv.port, srv.token, {
+      ifNoneMatch: first.fingerprint,
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.notModified, true);
+    assert.equal(second.payload, null);
+
+    // Changing clipboard invalidates the 304 and returns the fresh payload.
+    srv.clipboard.state.current = { kind: "text", text: "updated", updatedAt: Date.now() };
+    const third = await srv.client.getRemoteClipboard("127.0.0.1", srv.port, srv.token, {
+      ifNoneMatch: first.fingerprint,
+    });
+    assert.equal(third.ok, true);
+    assert.equal(third.notModified, undefined);
+    assert.equal(third.payload.kind, "text");
+    assert.equal(third.payload.text, "updated");
+  } finally {
+    await srv.server.stop();
+  }
+});

@@ -55,6 +55,7 @@ export interface HostAgentInfoPayload {
   apolloPort: number;
   apolloReady: boolean;
   capabilities: string[];
+  lanIps?: string[];
 }
 
 export interface HostAgentExtraRouteContext {
@@ -70,6 +71,7 @@ export interface HostAgentExtraRouteContext {
 
 export interface HostAgentHandlers {
   getHostInfo: () => Promise<Omit<HostAgentInfoPayload, "ok" | "version">>;
+  getLanIps?: () => string[];
   listDisplays: () => Promise<DisplayMonitorInfo[]>;
   selectDisplay: (displayId: string) => Promise<{
     ok: boolean;
@@ -282,7 +284,13 @@ export class HostAgentServer {
           sendJson(result.statusCode, failure);
           return;
         }
-        sendJson(200, { ok: true, token: result.token, expiresAt: result.expiresAt });
+        const lanIps = this.handlers.getLanIps ? this.handlers.getLanIps() : undefined;
+        sendJson(200, {
+          ok: true,
+          token: result.token,
+          expiresAt: result.expiresAt,
+          ...(lanIps && lanIps.length > 0 ? { lanIps } : {}),
+        });
         return;
       }
 

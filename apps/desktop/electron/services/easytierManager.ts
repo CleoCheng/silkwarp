@@ -72,6 +72,8 @@ export class EasyTierManager {
   private userConfigChanged = false;
   private transportMode: EasyTierTransportMode = "udp_only";
   private tcpFallbackAttempted = false;
+  private tcpFallbackEnteredAt = 0;
+  private udpRecoveryAttempted = false;
   private lastBootstrapCfg: BootstrapConfig | null = null;
   private lastElevated = false;
   private intentionallyStopped = false;
@@ -311,6 +313,8 @@ export class EasyTierManager {
       if (this.proc && !hasConnectedRemotePeer(startedPeers ?? [])) {
         this.transportMode = "udp_and_tcp";
         this.tcpFallbackAttempted = true;
+        this.tcpFallbackEnteredAt = Date.now();
+        this.udpRecoveryAttempted = false;
         cfgPath = this.writeConfig(cfg);
         this.userConfigChanged = false;
         this.killChildOnly();
@@ -331,10 +335,32 @@ export class EasyTierManager {
   async reconnectUdp(cfg: BootstrapConfig, isElevated: boolean): Promise<EasyTierStatus> {
     this.transportMode = "udp_only";
     this.tcpFallbackAttempted = false;
+    this.tcpFallbackEnteredAt = 0;
     this.lastConfigContent = "";
     this.userConfigChanged = true;
     this.killChildOnly();
     return this.ensureStarted(cfg, isElevated);
+  }
+
+  /**
+   * If startup briefly fell back to `udp_and_tcp` (e.g. during wake-from-sleep
+   * before Wi-Fi/NIC stabilized), retry pure-UDP once after 5 minutes while no
+   * stream is active so the node does not stay permanently stuck in TCP mode.
+   */
+  async maybeRecoverUdpFromTcp(cfg: BootstrapConfig, isElevated: boolean): Promise<boolean> {
+    if (
+      this.transportMode !== "udp_and_tcp" ||
+      this.udpRecoveryAttempted ||
+      !isElevated ||
+      !this.proc ||
+      this.tcpFallbackEnteredAt <= 0 ||
+      Date.now() - this.tcpFallbackEnteredAt < 5 * 60_000
+    ) {
+      return false;
+    }
+    this.udpRecoveryAttempted = true;
+    await this.reconnectUdp(cfg, isElevated);
+    return (this.transportMode as EasyTierTransportMode) === "udp_only";
   }
 
   async refreshPeers(): Promise<PeerStatus[]> {

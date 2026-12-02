@@ -38,6 +38,7 @@ export class FloatingBarWindow {
   private dragging = false;
   private offsetX = 0;
   private lastRect: WindowRect | null = null;
+  private lastAppliedBounds: Rect | null = null;
   private lastState: ActiveSessionState | null = null;
   private ready = false;
   private loaded = false;
@@ -91,12 +92,14 @@ export class FloatingBarWindow {
 
     win.once("ready-to-show", () => {
       this.ready = true;
-      this.positionFor(this.lastRect);
-      win.showInactive();
-      win.setAlwaysOnTop(true, "screen-saver", 1);
-      win.moveTop();
       const hwnd = this.getNativeHwndDecimal();
       if (hwnd) this.onReadyHwnd?.(hwnd);
+      if (this.mode !== "hidden" || this.expanded) {
+        this.positionFor(this.lastRect);
+        win.showInactive();
+        win.setAlwaysOnTop(true, "screen-saver", 1);
+        win.moveTop();
+      }
       this.flushState();
     });
 
@@ -110,6 +113,7 @@ export class FloatingBarWindow {
       this.ready = false;
       this.loaded = false;
       this.dragging = false;
+      this.lastAppliedBounds = null;
     });
   }
 
@@ -170,15 +174,24 @@ export class FloatingBarWindow {
     });
     this.offsetX = computed.clampedBarOffsetX;
 
-    win.setBounds(
-      {
-        x: computed.x,
-        y: computed.y,
-        width: computed.width,
-        height: computed.height,
-      },
-      false,
-    );
+    const prev = this.lastAppliedBounds;
+    if (
+      prev &&
+      prev.x === computed.x &&
+      prev.y === computed.y &&
+      prev.width === computed.width &&
+      prev.height === computed.height
+    ) {
+      return;
+    }
+
+    this.lastAppliedBounds = {
+      x: computed.x,
+      y: computed.y,
+      width: computed.width,
+      height: computed.height,
+    };
+    win.setBounds(this.lastAppliedBounds, false);
   }
 
   updateAnchor(winRect: WindowRect | null): void {
@@ -188,6 +201,14 @@ export class FloatingBarWindow {
     const prevFullscreen = Boolean(this.lastRect?.fullscreen);
     const prevForeground = Boolean(this.lastRect?.foreground);
     this.lastRect = winRect;
+
+    // Zero-overlay mode: keep the transparent Electron window completely hidden
+    // unless expanded via hotkey (Ctrl+Alt+B), so Windows DWM stays in
+    // Independent Flip / Direct Flip over Moonlight's D3D11 swapchain.
+    if (this.mode === "hidden" && !this.expanded) {
+      if (win.isVisible()) win.hide();
+      return;
+    }
 
     if (winRect !== null && (winRect.minimized || !winRect.visible)) {
       if (win.isVisible()) win.hide();
@@ -223,8 +244,11 @@ export class FloatingBarWindow {
     this.dragging = false;
     if (!this.win || this.win.isDestroyed()) return;
     this.updateAnchor(this.lastRect);
-    if (expanded && this.win.isVisible()) {
-      this.win.focus();
+    if (expanded) {
+      this.flushState();
+      if (this.win.isVisible()) {
+        this.win.focus();
+      }
     }
   }
 
@@ -254,6 +278,7 @@ export class FloatingBarWindow {
     });
     const boundsRect = this.lastRect?.fullscreen ? display.bounds : display.workArea;
     const clamped = clampBubbleFreeBounds({ x: screenX, y: screenY, boundsRect });
+    this.lastAppliedBounds = clamped;
     win.setBounds(clamped, false);
   }
 
@@ -282,6 +307,7 @@ export class FloatingBarWindow {
 
   private flushState(): void {
     if (!this.loaded) return;
+    if (this.mode === "hidden" && !this.expanded) return;
     const win = this.win;
     if (!win || win.isDestroyed()) return;
     try {
@@ -311,6 +337,7 @@ export class FloatingBarWindow {
     this.ready = false;
     this.loaded = false;
     this.dragging = false;
+    this.lastAppliedBounds = null;
     this.lastState = null;
     if (!win) return;
     try {

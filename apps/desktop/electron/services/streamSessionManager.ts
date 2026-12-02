@@ -36,12 +36,14 @@ import {
   normalizeWindowResolution,
   parseLossPercent,
   pickHostNativeDisplay,
+  pickSameSubnetLanCandidates,
   resolvePacketSize,
   resolveStreamAppTarget,
   resolveTargetResolution,
   shouldUseVSyncPacing,
   type StreamLinkQuality,
 } from "./streamOptions";
+import { collectLocalPhysicalLanInterfaces } from "./hostManager";
 import {
   type ApolloAppEntry,
   cancelRemoteApolloApp,
@@ -110,6 +112,10 @@ export class StreamSessionManager {
   private agentPort = DEFAULT_AGENT_PORT;
   private agentToken = "";
   private agentConnected = false;
+  /** Effective host IP passed to Moonlight (may be a verified direct LAN IP or `device.mesh_ip`). */
+  private streamHostIp = "";
+  private lanDirectBlockedForSession = false;
+  private hostLanIpsCache = new Map<string, string[]>();
 
   private closing = false;
   private generation = 0;
@@ -407,10 +413,37 @@ export class StreamSessionManager {
     await this.reloadChain;
   }
 
+  private async probeDirectLanIp(
+    remoteLanIps: readonly string[],
+    apolloPort: number,
+    meshCidr = "10.144.0.0/24",
+  ): Promise<{ ip: string; latencyMs: number } | null> {
+    if (!remoteLanIps || remoteLanIps.length === 0) return null;
+    const localNics = collectLocalPhysicalLanInterfaces(meshCidr);
+    const candidates = pickSameSubnetLanCandidates(localNics, remoteLanIps, meshCidr);
+    if (candidates.length === 0) return null;
+
+    const checks = candidates.slice(0, 3).map(async (ip) => {
+      const started = Date.now();
+      const perm = await probeRemoteApolloPermission(ip, apolloPort, 280).catch(() => null);
+      if (perm && perm.paired && perm.hasInput) {
+        return { ip, latencyMs: Math.max(1, Date.now() - started) };
+      }
+      return null;
+    });
+    const results = await Promise.all(checks);
+    const valid = results.filter((r): r is { ip: string; latencyMs: number } => r !== null);
+    if (valid.length === 0) return null;
+    valid.sort((a, b) => a.latencyMs - b.latencyMs);
+    return valid[0];
+  }
+
   private spawnFor(active: ActiveSessionState, onFirstWindow?: () => void): void {
     const linkQuality = this.buildLinkQuality(active);
+    const targetIp =
+      !this.lanDirectBlockedForSession && this.streamHostIp ? this.streamHostIp : active.device.mesh_ip;
     const child = spawnMoonlightStreamProcess(
-      active.device.mesh_ip,
+      targetIp,
       active.preset,
       active.routeType,
       active.resolvedApp,
@@ -567,27 +600,41 @@ export class StreamSessionManager {
         const needVideoRecovery = !sawFirstVideoPacket || fatalVideoError;
         let needCancelRemote = fatalVideoError;
         if (needVideoRecovery) {
-          const currentBitrate = active.effectivePreset.bitrateMbps;
-          const stepCap = [10, 8, 6][attempt - 1] ?? 6;
-          this.recoveryBitrateCapMbps = Math.max(
-            4,
-            Math.min(stepCap, Math.max(4, currentBitrate - 2)),
-          );
-          if (
-            active.resolvedApp === "Virtual Display" &&
-            active.availableApps.some((a) => a.trim().toLowerCase() === "desktop")
-          ) {
-            const switched = normalizeStreamPreset({ ...active.preset, streamApp: "Desktop" });
-            active.preset = switched;
-            active.resolvedApp = "Desktop";
-            this.store.update({ preset: switched });
-            needCancelRemote = true;
+          // If direct LAN failed to deliver video (e.g. strict VLAN blocking UDP
+          // 47998-48010), immediately fall back to the EasyTier mesh tunnel without
+          // throttling bitrate unnecessarily.
+          if (this.streamHostIp && this.streamHostIp !== active.device.mesh_ip) {
+            this.lanDirectBlockedForSession = true;
+            this.streamHostIp = active.device.mesh_ip;
+            active.routeType = "p2p";
+            active.effectivePreset = computeEffectivePreset(
+              active.preset,
+              active.routeType,
+              this.buildLinkQuality(active),
+            );
+          } else {
+            const currentBitrate = active.effectivePreset.bitrateMbps;
+            const stepCap = [10, 8, 6][attempt - 1] ?? 6;
+            this.recoveryBitrateCapMbps = Math.max(
+              4,
+              Math.min(stepCap, Math.max(4, currentBitrate - 2)),
+            );
+            if (
+              active.resolvedApp === "Virtual Display" &&
+              active.availableApps.some((a) => a.trim().toLowerCase() === "desktop")
+            ) {
+              const switched = normalizeStreamPreset({ ...active.preset, streamApp: "Desktop" });
+              active.preset = switched;
+              active.resolvedApp = "Desktop";
+              this.store.update({ preset: switched });
+              needCancelRemote = true;
+            }
+            active.effectivePreset = computeEffectivePreset(
+              active.preset,
+              active.routeType,
+              this.buildLinkQuality(active),
+            );
           }
-          active.effectivePreset = computeEffectivePreset(
-            active.preset,
-            active.routeType,
-            this.buildLinkQuality(active),
-          );
         }
 
         this.moonlight = null;
@@ -677,7 +724,7 @@ export class StreamSessionManager {
 
   attachAgentContext(
     sessionId: string,
-    agentContext: { agentConnected: boolean; agentPort: number; agentToken: string },
+    agentContext: { agentConnected: boolean; agentPort: number; agentToken: string; lanIps?: string[] },
   ): void {
     const active = this.active;
     if (this.closing || !active || active.sessionId !== sessionId) return;
@@ -685,6 +732,9 @@ export class StreamSessionManager {
     this.agentPort = agentContext.agentPort || this.agentPort;
     this.agentToken = agentContext.agentToken;
     this.agentConnected = true;
+    if (Array.isArray(agentContext.lanIps) && agentContext.lanIps.length > 0) {
+      this.hostLanIpsCache.set(active.device.id, [...agentContext.lanIps]);
+    }
     active.agentConnected = true;
     this.broadcast();
     void this.hydrateAgentState(active, this.generation).then(() => {
@@ -699,13 +749,14 @@ export class StreamSessionManager {
     device: DeviceInfo,
     routeType: string,
     latencyMs: number | null,
-    agentContext?: { agentConnected: boolean; agentPort: number; agentToken: string },
+    agentContext?: { agentConnected: boolean; agentPort: number; agentToken: string; lanIps?: string[] },
     options?: {
       prefetchedApps?: string[];
       prefetchedAppEntries?: ApolloAppEntry[];
       currentGameId?: number;
       onFirstWindow?: () => void;
       linkQuality?: StreamLinkQuality;
+      meshCidr?: string;
     },
   ): Promise<ActiveSessionState> {
     return this.runLifecycle(() =>
@@ -717,13 +768,14 @@ export class StreamSessionManager {
     device: DeviceInfo,
     routeType: string,
     latencyMs: number | null,
-    agentContext?: { agentConnected: boolean; agentPort: number; agentToken: string },
+    agentContext?: { agentConnected: boolean; agentPort: number; agentToken: string; lanIps?: string[] },
     options?: {
       prefetchedApps?: string[];
       prefetchedAppEntries?: ApolloAppEntry[];
       currentGameId?: number;
       onFirstWindow?: () => void;
       linkQuality?: StreamLinkQuality;
+      meshCidr?: string;
     },
   ): Promise<ActiveSessionState> {
     const generation = ++this.generation;
@@ -733,6 +785,8 @@ export class StreamSessionManager {
     }
     this.autoReconnectCount = 0;
     this.recoveryBitrateCapMbps = null;
+    this.lanDirectBlockedForSession = false;
+    this.streamHostIp = device.mesh_ip;
 
     // A new session replaces the previous one without going through
     // disconnect(); tell the old host to restore mute/privacy and honour its
@@ -777,9 +831,47 @@ export class StreamSessionManager {
       throw new Error("连接请求已被更新的会话取代。");
     }
 
+    const tunnelProto =
+      options?.linkQuality?.tunnel && options.linkQuality.tunnel !== "-" ? options.linkQuality.tunnel : "";
+    const lossPercent = options?.linkQuality?.lossPercent ?? null;
+
+    let effectiveRouteType = routeType;
+    let effectiveLatencyMs = latencyMs;
+    const candidateLanIps =
+      Array.isArray(agentContext?.lanIps) && agentContext.lanIps.length > 0
+        ? agentContext.lanIps
+        : this.hostLanIpsCache.get(device.id) ?? [];
+    if (candidateLanIps.length > 0) {
+      this.hostLanIpsCache.set(device.id, [...candidateLanIps]);
+      const directLan = await this.probeDirectLanIp(
+        candidateLanIps,
+        device.apollo_port || 47984,
+        options?.meshCidr || "10.144.0.0/24",
+      );
+      if (generation !== this.generation) {
+        throw new Error("连接请求已被更新的会话取代。");
+      }
+      if (directLan) {
+        this.streamHostIp = directLan.ip;
+        effectiveRouteType = "lan_direct";
+        effectiveLatencyMs = directLan.latencyMs;
+      }
+    }
+
     const clientSize = this.getClientDisplaySize(null);
     const clientDisplayResolution = normalizeWindowResolution(clientSize.width, clientSize.height);
     const clientDisplayRefreshHz = this.getClientDisplayRefreshHz(null);
+    const initialLink: StreamLinkQuality = {
+      tunnel: effectiveRouteType === "lan_direct" ? "lan" : tunnelProto,
+      latencyMs: effectiveLatencyMs,
+      lossPercent: effectiveRouteType === "lan_direct" ? 0 : lossPercent,
+      clientRefreshHz: clientDisplayRefreshHz,
+      recoveryBitrateCapMbps: this.recoveryBitrateCapMbps,
+    };
+    // Resolve effective FPS first so 60Hz clients do not compare an unclamped
+    // 120fps preset against a 60Hz host display and needlessly force Virtual Display.
+    const precomputedEffective = computeEffectivePreset(basePreset, effectiveRouteType, initialLink);
+
     const cachedHostRes = this.hostNativeResolutionCache.get(device.id) || "";
     const cachedHostHz = this.hostNativeRefreshHzCache.get(device.id) || 0;
     const cachedHostDisplays: DisplayMonitorInfo[] = cachedHostRes
@@ -806,7 +898,7 @@ export class StreamSessionManager {
       hostDisplays: cachedHostDisplays,
       availableApps,
       currentStreamApp: basePreset.streamApp,
-      targetFps: basePreset.fps,
+      targetFps: precomputedEffective.fps,
     });
 
     const preset = normalizeStreamPreset({
@@ -820,7 +912,7 @@ export class StreamSessionManager {
     const resolvedApp = resolveStreamAppTarget(preset.streamApp, availableApps);
 
     await this.cancelConflictingApolloAppIfNeeded(
-      device.mesh_ip,
+      this.streamHostIp || device.mesh_ip,
       device.apollo_port || 47984,
       resolvedApp,
       options?.currentGameId,
@@ -830,27 +922,16 @@ export class StreamSessionManager {
       throw new Error("连接请求已被更新的会话取代。");
     }
 
-    const tunnelProto =
-      options?.linkQuality?.tunnel && options.linkQuality.tunnel !== "-" ? options.linkQuality.tunnel : "";
-    const lossPercent = options?.linkQuality?.lossPercent ?? null;
-    const initialLink: StreamLinkQuality = {
-      tunnel: tunnelProto,
-      latencyMs,
-      lossPercent,
-      clientRefreshHz: clientDisplayRefreshHz,
-      recoveryBitrateCapMbps: this.recoveryBitrateCapMbps,
-    };
-
     const storeState = this.store.get();
     const active: ActiveSessionState = {
       sessionId: crypto.randomUUID(),
       device,
       preset,
-      effectivePreset: computeEffectivePreset(preset, routeType, initialLink),
-      routeType,
-      latencyMs,
-      tunnelProto,
-      lossPercent,
+      effectivePreset: computeEffectivePreset(preset, effectiveRouteType, initialLink),
+      routeType: effectiveRouteType,
+      latencyMs: effectiveLatencyMs,
+      tunnelProto: effectiveRouteType === "lan_direct" ? "lan" : tunnelProto,
+      lossPercent: effectiveRouteType === "lan_direct" ? 0 : lossPercent,
       resolvedApp,
       availableApps,
       clientDisplayResolution,
@@ -932,6 +1013,9 @@ export class StreamSessionManager {
     }
     if (info.status === "fulfilled") {
       active.autoLockOnDisconnect = Boolean(info.value.autoLockOnDisconnect);
+      if (Array.isArray(info.value.lanIps) && info.value.lanIps.length > 0) {
+        this.hostLanIpsCache.set(active.device.id, [...info.value.lanIps]);
+      }
     }
     if (mute.status === "fulfilled") {
       active.hostMuted = Boolean(mute.value.muted);
@@ -969,7 +1053,7 @@ export class StreamSessionManager {
           active.preset.resolutionMode === "follow_client" &&
           active.preset.streamApp === "Desktop" &&
           native.refreshHz &&
-          native.refreshHz + 5 < active.preset.fps &&
+          native.refreshHz + 5 < active.effectivePreset.fps &&
           active.availableApps.some((a) => a.trim().toLowerCase() === "virtual display")
         ) {
           const updated = normalizeStreamPreset({
@@ -1735,6 +1819,10 @@ export class StreamSessionManager {
   updateTelemetry(peers: PeerStatus[]): void {
     const active = this.active;
     if (!active) return;
+    // Direct LAN bypasses EasyTier; keep its route & latency intact.
+    if (active.routeType === "lan_direct" && this.streamHostIp && this.streamHostIp !== active.device.mesh_ip) {
+      return;
+    }
 
     const peer = peers.find((p) => p.ipv4 === active.device.mesh_ip);
     if (!peer) return;
@@ -1744,11 +1832,16 @@ export class StreamSessionManager {
     const nextTunnel = peer.tunnel && peer.tunnel !== "-" ? peer.tunnel : active.tunnelProto || "";
     const nextLoss = parseLossPercent(peer.loss);
 
+    const prevRoundedLatency = active.latencyMs != null ? Math.round(active.latencyMs) : null;
+    const nextRoundedLatency = nextLatency != null ? Math.round(nextLatency) : null;
+    const prevRoundedLoss = active.lossPercent != null ? Math.round(active.lossPercent) : null;
+    const nextRoundedLoss = nextLoss != null ? Math.round(nextLoss) : null;
+
     const telemetryChanged =
       nextRoute !== active.routeType ||
-      nextLatency !== active.latencyMs ||
+      nextRoundedLatency !== prevRoundedLatency ||
       nextTunnel !== (active.tunnelProto || "") ||
-      nextLoss !== (active.lossPercent ?? null);
+      nextRoundedLoss !== prevRoundedLoss;
 
     active.routeType = nextRoute;
     active.latencyMs = nextLatency;
@@ -1847,6 +1940,8 @@ export class StreamSessionManager {
       this.agentConnected = false;
       this.agentToken = "";
       this.agentHost = "";
+      this.streamHostIp = "";
+      this.lanDirectBlockedForSession = false;
       this.stopClipboardSync();
       this.clearTransferTimers();
       this.transfers = [];

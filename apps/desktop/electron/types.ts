@@ -115,7 +115,7 @@ export type StreamAppTarget = "Virtual Display" | "Desktop";
 export type SystemKeyCaptureMode = "always" | "fullscreen" | "never";
 export type SessionHotkeyAction = "fullscreen" | "perf" | "mouse" | "mouse_mode";
 export type FullscreenHotkeyPreset = "ctrl_alt_f" | "alt_enter" | "ctrl_shift_f11";
-export type FloatingBarMode = "bubble" | "bar";
+export type FloatingBarMode = "bubble" | "bar" | "hidden";
 export type BubbleDockEdge = "left" | "right" | "top";
 
 export interface FloatingBubbleAnchor {

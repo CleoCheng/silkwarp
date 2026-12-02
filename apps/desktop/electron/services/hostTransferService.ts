@@ -473,7 +473,21 @@ async function handleClipboardGet(
 
   try {
     const payload = await options.clipboard.read();
-    ctx.sendJson(200, { ok: true, payload });
+    const fingerprint = computeClipboardFingerprint(payload);
+    const headerIfNoneMatch =
+      typeof ctx.req.headers["if-none-match"] === "string" ? ctx.req.headers["if-none-match"].trim() : "";
+    const queryIfNoneMatch = (ctx.query.get("ifNoneMatch") || "").trim();
+    const clientFp = (queryIfNoneMatch || headerIfNoneMatch).replace(/^"|"$/g, "");
+
+    if (clientFp && clientFp === fingerprint) {
+      ctx.res.statusCode = 304;
+      ctx.res.setHeader("ETag", fingerprint);
+      ctx.res.end();
+      return true;
+    }
+
+    ctx.res.setHeader("ETag", fingerprint);
+    ctx.sendJson(200, { ok: true, payload, fingerprint });
   } catch (err) {
     const message = err instanceof Error ? err.message : "clipboard_read_failed";
     ctx.sendJson(500, { ok: false, error: "clipboard_read_failed", message });

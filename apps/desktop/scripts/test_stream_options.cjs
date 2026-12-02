@@ -12,12 +12,14 @@ const {
   isDegradedLink,
   isLocalLanLink,
   isLowLatencyRelay,
+  isPrivateLanIpv4,
   isTcpOnlyTunnel,
   normalizeStreamPreset,
   normalizeWindowResolution,
   parseLossPercent,
   pickHostNativeDisplay,
   pickOptimalFpsForDisplay,
+  pickSameSubnetLanCandidates,
   resolvePacketSize,
   resolveStreamAppTarget,
   resolveTargetResolution,
@@ -88,16 +90,18 @@ test("normalizeWindowResolution: aligns odd sizes down to even pixels", () => {
   assert.equal(normalizeWindowResolution(1920.9, 1080.9), "1920x1080");
 });
 
-test("resolvePacketSize: p2p / relay defaults and explicit overrides", () => {
+test("resolvePacketSize: lan_direct / p2p / relay defaults and explicit overrides", () => {
   const preset = normalizeStreamPreset();
-  assert.equal(resolvePacketSize(preset, "p2p"), 1200);
-  assert.equal(resolvePacketSize(preset, "local"), 1200);
+  assert.equal(resolvePacketSize(preset, "lan_direct"), 1392);
+  assert.equal(resolvePacketSize(preset, "p2p"), 1240);
+  assert.equal(resolvePacketSize(preset, "local"), 1240);
   assert.equal(resolvePacketSize(preset, "relay"), 1024);
   assert.equal(resolvePacketSize(preset, "relay(2)"), 1024);
   assert.equal(resolvePacketSize(preset, " RELAY "), 1024);
   assert.equal(resolvePacketSize({ ...preset, packetSize: 1100 }, "p2p"), 1100);
-  assert.equal(resolvePacketSize({ ...preset, packetSize: 100 }, "p2p"), 512);
+  assert.equal(resolvePacketSize({ ...preset, packetSize: 100 }, "p2p"), 1024);
   assert.equal(resolvePacketSize({ ...preset, packetSize: 9999 }, "p2p"), 1320);
+  assert.equal(resolvePacketSize({ ...preset, packetSize: 9999 }, "lan_direct"), 1392);
 });
 
 test("computeEffectivePreset: never downgrades resolution; trims >60fps and shields WAN relay bitrate cleanly", () => {
@@ -146,7 +150,7 @@ test("resolveStreamAppTarget: prefers Virtual Display, falls back to Desktop", (
   assert.equal(resolveStreamAppTarget("Desktop", ["Virtual Display"]), "Desktop");
 });
 
-test("buildMoonlightStreamArgs: low-latency sub-25ms P2P skips vsync+pacing while WAN >=25ms enables paired --vsync + --frame-pacing", () => {
+test("buildMoonlightStreamArgs: low-latency clean P2P skips vsync+pacing while WAN >=45ms or degraded enables paired --vsync + --frame-pacing", () => {
   const preset = normalizeStreamPreset();
   const lanArgs = buildMoonlightStreamArgs("10.144.0.11", preset, "p2p", "Virtual Display", {
     tunnel: "udp",
@@ -156,7 +160,7 @@ test("buildMoonlightStreamArgs: low-latency sub-25ms P2P skips vsync+pacing whil
 
   const lanVal = (flag) => lanArgs[lanArgs.indexOf(flag) + 1];
   assert.equal(lanVal("--display-mode"), "windowed");
-  assert.equal(lanVal("--packet-size"), "1200");
+  assert.equal(lanVal("--packet-size"), "1240");
   assert.equal(lanVal("--resolution"), "2560x1440");
   assert.equal(lanVal("--fps"), "120");
   assert.equal(lanVal("--bitrate"), "20000");
@@ -185,27 +189,28 @@ test("buildMoonlightStreamArgs: low-latency sub-25ms P2P skips vsync+pacing whil
   assert.deepEqual(lanArgs.slice(-3), ["stream", "10.144.0.11", "Virtual Display"]);
   assert.equal(lanArgs.lastIndexOf("stream"), lanArgs.length - 3);
 
-  // Near-LAN 15ms P2P still keeps zero-queue --no-vsync --no-frame-pacing
-  const nearP2pArgs = buildMoonlightStreamArgs("10.144.0.11", preset, "p2p", "Virtual Display", {
+  // Clean 30ms cross-city P2P fiber keeps zero-queue --no-vsync --no-frame-pacing and 1240B packets
+  const cleanWanArgs = buildMoonlightStreamArgs("10.144.0.11", preset, "p2p", "Virtual Display", {
     tunnel: "udp",
-    latencyMs: 15,
+    latencyMs: 30,
     lossPercent: 0,
   });
-  assert.ok(nearP2pArgs.includes("--no-vsync"));
-  assert.ok(nearP2pArgs.includes("--no-frame-pacing"));
+  assert.ok(cleanWanArgs.includes("--no-vsync"));
+  assert.ok(cleanWanArgs.includes("--no-frame-pacing"));
+  assert.equal(cleanWanArgs[cleanWanArgs.indexOf("--packet-size") + 1], "1240");
 
-  // WAN >=25ms P2P enables BOTH --vsync and --frame-pacing so Moonlight actually runs pacing
-  const wanArgs = buildMoonlightStreamArgs("10.144.0.11", preset, "p2p", "Virtual Display", {
+  // WAN >=45ms or degraded P2P enables BOTH --vsync and --frame-pacing
+  const highLatWanArgs = buildMoonlightStreamArgs("10.144.0.11", preset, "p2p", "Virtual Display", {
     tunnel: "udp",
-    latencyMs: 28,
+    latencyMs: 65,
     lossPercent: 0,
   });
-  assert.ok(wanArgs.includes("--vsync"));
-  assert.ok(wanArgs.includes("--frame-pacing"));
-  assert.ok(!wanArgs.includes("--no-vsync"));
-  assert.ok(!wanArgs.includes("--no-frame-pacing"));
-  assert.equal(wanArgs[wanArgs.indexOf("--packet-size") + 1], "1024");
-  assert.equal(wanArgs[wanArgs.indexOf("--video-decoder") + 1], "auto");
+  assert.ok(highLatWanArgs.includes("--vsync"));
+  assert.ok(highLatWanArgs.includes("--frame-pacing"));
+  assert.ok(!highLatWanArgs.includes("--no-vsync"));
+  assert.ok(!highLatWanArgs.includes("--no-frame-pacing"));
+  assert.equal(highLatWanArgs[highLatWanArgs.indexOf("--packet-size") + 1], "1024");
+  assert.equal(highLatWanArgs[highLatWanArgs.indexOf("--video-decoder") + 1], "auto");
 });
 
 test("buildMoonlightStreamArgs: relay preserves native 2K resolution with 12Mbps WAN stability ceiling, 1024-byte packets and paired vsync+frame-pacing", () => {
@@ -246,7 +251,7 @@ test("buildMoonlightStreamArgs: buffered mode, host audio and perf overlay", () 
   }
   assert.ok(!args.includes("--no-vsync"));
   assert.ok(!args.includes("--no-frame-pacing"));
-  assert.ok(!args.includes("--no-game-optimization"));
+  assert.ok(args.includes("--no-game-optimization"));
   assert.ok(!args.includes("--no-audio-on-host"));
   assert.ok(!args.includes("--no-performance-overlay"));
   assert.ok(!args.includes("--absolute-mouse"));
@@ -364,9 +369,11 @@ test("pickOptimalFpsForDisplay & shouldUseVSyncPacing & host refreshHz reuse gua
   assert.equal(pickOptimalFpsForDisplay(null), 120);
 
   const ll = normalizeStreamPreset({ lowLatency: true });
+  assert.equal(shouldUseVSyncPacing(ll, "lan_direct", { tunnel: "lan", latencyMs: 1, lossPercent: 0 }), false);
   assert.equal(shouldUseVSyncPacing(ll, "local", { tunnel: "udp", latencyMs: 1, lossPercent: 0 }), false);
-  assert.equal(shouldUseVSyncPacing(ll, "p2p", { tunnel: "udp", latencyMs: 19, lossPercent: 0 }), false);
-  assert.equal(shouldUseVSyncPacing(ll, "p2p", { tunnel: "udp", latencyMs: 30, lossPercent: 0 }), true);
+  assert.equal(shouldUseVSyncPacing(ll, "p2p", { tunnel: "udp", latencyMs: 30, lossPercent: 0 }), false);
+  assert.equal(shouldUseVSyncPacing(ll, "p2p", { tunnel: "udp", latencyMs: 48, lossPercent: 0 }), true);
+  assert.equal(shouldUseVSyncPacing(ll, "p2p", { tunnel: "udp", latencyMs: 12, lossPercent: 0.8 }), true);
   assert.equal(shouldUseVSyncPacing(ll, "relay", { tunnel: "udp", latencyMs: 15, lossPercent: 0 }), true);
   assert.equal(shouldUseVSyncPacing(ll, "p2p", { tunnel: "tcp", latencyMs: 5, lossPercent: 0 }), true);
   assert.equal(shouldUseVSyncPacing({ ...ll, lowLatency: false }, "local"), true);
@@ -443,7 +450,7 @@ test("parseLossPercent & isTcpOnlyTunnel & isLocalLanLink & isDegradedLink class
   assert.equal(isLowLatencyRelay("p2p", { tunnel: "udp", latencyMs: 2, lossPercent: 0 }), false);
 });
 
-test("low-latency LAN relay keeps zero-queue vsync off, full FPS/bitrate, YUV444 and 1200B packets", () => {
+test("low-latency LAN relay keeps zero-queue vsync off, full FPS/bitrate, YUV444 and 1240B packets", () => {
   const preset = normalizeStreamPreset({
     resolution: "2560x1440",
     fps: 120,
@@ -454,7 +461,7 @@ test("low-latency LAN relay keeps zero-queue vsync off, full FPS/bitrate, YUV444
   });
   const lanRelay = { tunnel: "", latencyMs: 2, lossPercent: 0 };
   assert.equal(shouldUseVSyncPacing(preset, "relay(2)", lanRelay), false);
-  assert.equal(resolvePacketSize(preset, "relay(2)", lanRelay), 1200);
+  assert.equal(resolvePacketSize(preset, "relay(2)", lanRelay), 1240);
   const eff = computeEffectivePreset(preset, "relay(2)", lanRelay);
   assert.equal(eff.fps, 120);
   assert.equal(eff.bitrateMbps, 35);
@@ -464,7 +471,7 @@ test("low-latency LAN relay keeps zero-queue vsync off, full FPS/bitrate, YUV444
   assert.ok(args.includes("--no-vsync"));
   assert.ok(args.includes("--no-frame-pacing"));
   assert.ok(args.includes("--yuv444"));
-  assert.equal(args[args.indexOf("--packet-size") + 1], "1200");
+  assert.equal(args[args.indexOf("--packet-size") + 1], "1240");
   assert.equal(args[args.indexOf("--bitrate") + 1], "35000");
 });
 
@@ -558,4 +565,34 @@ test("yuv444 mode: emits --yuv444 on healthy P2P and auto-disables on relay/TCP/
   );
   assert.equal(recoveryEvenManual.resolution, "2560x1440");
   assert.equal(recoveryEvenManual.yuv444, false);
+});
+
+test("LAN direct bypass helpers: isPrivateLanIpv4, pickSameSubnetLanCandidates, and 1392B direct LAN args", () => {
+  assert.equal(isPrivateLanIpv4("192.168.1.50"), true);
+  assert.equal(isPrivateLanIpv4("10.0.0.8"), true);
+  assert.equal(isPrivateLanIpv4("172.16.5.9"), true);
+  assert.equal(isPrivateLanIpv4("10.144.0.12"), false, "mesh CIDR must be excluded");
+  assert.equal(isPrivateLanIpv4("127.0.0.1"), false);
+  assert.equal(isPrivateLanIpv4("169.254.1.2"), false);
+  assert.equal(isPrivateLanIpv4("8.8.8.8"), false);
+
+  const localNics = [{ address: "192.168.1.118", netmask: "255.255.255.0" }];
+  assert.deepEqual(
+    pickSameSubnetLanCandidates(localNics, ["10.144.0.10", "192.168.1.118", "192.168.1.50", "192.168.2.20"]),
+    ["192.168.1.50"],
+  );
+  assert.deepEqual(pickSameSubnetLanCandidates(localNics, ["10.0.0.5"]), []);
+
+  const preset = normalizeStreamPreset({ fps: 120, bitrateMbps: 35, lowLatency: true });
+  const args = buildMoonlightStreamArgs("192.168.1.50", preset, "lan_direct", "Desktop", {
+    tunnel: "lan",
+    latencyMs: 1,
+    lossPercent: 0,
+    clientRefreshHz: 75,
+  });
+  assert.equal(args[args.indexOf("--packet-size") + 1], "1392");
+  assert.equal(args[args.indexOf("--fps") + 1], "60", "75Hz client monitor must cap 120fps to cadence-safe 60fps");
+  assert.ok(args.includes("--no-vsync"));
+  assert.ok(args.includes("--no-frame-pacing"));
+  assert.deepEqual(args.slice(-3), ["stream", "192.168.1.50", "Desktop"]);
 });

@@ -41,6 +41,10 @@ test("optimizeMoonlightIni: inserts fast-connect defaults into [General] without
   assert.ok(first.content.includes("[hosts]\r\n1\\hostname=Think"), "[hosts] must remain intact");
   assert.ok(first.content.includes("[gcmapping]\r\nsize=0"), "[gcmapping] must remain intact");
   assert.ok(first.content.indexOf("confwarnings=false") < first.content.indexOf("[hosts]"));
+  assert.ok(first.content.includes("connwarnings=false"));
+  assert.ok(first.content.includes("gameopts=false"));
+  assert.ok(first.content.includes("autoadjustbitrate=false"));
+  assert.ok(first.content.includes("gamepadmouse=false"));
   assert.ok(first.content.includes("mouseacceleration=false"));
 
   const second = optimizeMoonlightIni(first.content);

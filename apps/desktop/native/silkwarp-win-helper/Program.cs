@@ -204,6 +204,9 @@ namespace SilkWarpWinHelper
         public static extern int DwmSetWindowAttribute(IntPtr hwnd, int dwAttribute, ref uint pvAttribute, int cbAttribute);
 
         [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -920,19 +923,17 @@ namespace SilkWarpWinHelper
                 int w = wParam.ToInt32();
                 if (w == WmKeyDown || w == WmSysKeyDown)
                 {
-                    Win32Native.KBDLLHOOKSTRUCT kb = (Win32Native.KBDLLHOOKSTRUCT)Marshal.PtrToStructure(
-                        lParam,
-                        typeof(Win32Native.KBDLLHOOKSTRUCT)
-                    );
-                    if ((kb.flags & 0x10u) == 0u)
+                    // Zero-allocation read of KBDLLHOOKSTRUCT (vkCode at offset 0, flags at offset 8).
+                    int vk = Marshal.ReadInt32(lParam, 0);
+                    uint flags = (uint)Marshal.ReadInt32(lParam, 8);
+                    if ((flags & 0x10u) == 0u)
                     {
-                        int vk = (int)kb.vkCode;
                         if (vk == 0x46 || vk == 0x0D || vk == 0x7A || vk == 0x42)
                         {
                             if (IsTargetOrOverlayForeground())
                             {
                                 bool ctrl = (Win32Native.GetAsyncKeyState(0x11) & 0x8000) != 0;
-                                bool alt = ((Win32Native.GetAsyncKeyState(0x12) & 0x8000) != 0) || ((kb.flags & 0x20u) != 0u);
+                                bool alt = ((Win32Native.GetAsyncKeyState(0x12) & 0x8000) != 0) || ((flags & 0x20u) != 0u);
                                 bool shift = (Win32Native.GetAsyncKeyState(0x10) & 0x8000) != 0;
                                 bool win = ((Win32Native.GetAsyncKeyState(0x5B) & 0x8000) != 0)
                                     || ((Win32Native.GetAsyncKeyState(0x5C) & 0x8000) != 0);
@@ -1371,10 +1372,22 @@ namespace SilkWarpWinHelper
                 }
             }
 
+            try
+            {
+                Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.AboveNormal;
+            }
+            catch
+            {
+            }
+
             StartStdinReader();
             KeyboardHookManager.Start(targetPid, overlayHwndRaw, fullscreenHotkey, InputSignal);
 
-            string lastSig = "";
+            bool hasLastRect = false;
+            int lastX = 0, lastY = 0, lastW = 0, lastH = 0;
+            int lastClientX = 0, lastClientY = 0, lastClientW = 0, lastClientH = 0;
+            bool lastVisible = false, lastMinimized = false, lastForeground = false, lastFullscreen = false;
+            IntPtr cachedHwnd = IntPtr.Zero;
             bool exited = false;
             DateTime eofSince = DateTime.MinValue;
             IntPtr lastTitleHwnd = IntPtr.Zero;
@@ -1404,16 +1417,22 @@ namespace SilkWarpWinHelper
             {
                 while (!exited)
                 {
-                    IntPtr hwnd = IntPtr.Zero;
+                    IntPtr hwnd = cachedHwnd;
                     try
                     {
-                        targetProc.Refresh();
-                        if (targetProc.HasExited)
+                        // WaitForExit(0) checks the kernel process handle directly without
+                        // calling Process.Refresh() / EnumWindows across the whole desktop.
+                        if (targetProc.WaitForExit(0))
                         {
                             EmitJson("{\"type\":\"exit\"}");
                             break;
                         }
-                        hwnd = targetProc.MainWindowHandle;
+                        if (hwnd == IntPtr.Zero || !Win32Native.IsWindow(hwnd) || (!hasLastRect && !Win32Native.IsWindowVisible(hwnd)))
+                        {
+                            targetProc.Refresh();
+                            hwnd = targetProc.MainWindowHandle;
+                            cachedHwnd = hwnd;
+                        }
                     }
                     catch
                     {
@@ -1567,24 +1586,37 @@ namespace SilkWarpWinHelper
                                 wasFullscreen = fullscreen;
                                 firstRect = false;
 
-                                string sig = string.Concat(
-                                    wr.Left.ToString(), ",",
-                                    wr.Top.ToString(), ",",
-                                    width.ToString(), ",",
-                                    height.ToString(), ",",
-                                    clientOrigin.X.ToString(), ",",
-                                    clientOrigin.Y.ToString(), ",",
-                                    cr.Right.ToString(), ",",
-                                    cr.Bottom.ToString(), ",",
-                                    visible ? "1" : "0", ",",
-                                    minimized ? "1" : "0", ",",
-                                    foreground ? "1" : "0", ",",
-                                    fullscreen ? "1" : "0"
-                                );
-                                if (!string.Equals(sig, lastSig, StringComparison.Ordinal))
+                                bool rectChanged =
+                                    !hasLastRect ||
+                                    wr.Left != lastX ||
+                                    wr.Top != lastY ||
+                                    width != lastW ||
+                                    height != lastH ||
+                                    clientOrigin.X != lastClientX ||
+                                    clientOrigin.Y != lastClientY ||
+                                    cr.Right != lastClientW ||
+                                    cr.Bottom != lastClientH ||
+                                    visible != lastVisible ||
+                                    minimized != lastMinimized ||
+                                    foreground != lastForeground ||
+                                    fullscreen != lastFullscreen;
+
+                                if (rectChanged)
                                 {
-                                    lastSig = sig;
-                                    StringBuilder json = new StringBuilder();
+                                    hasLastRect = true;
+                                    lastX = wr.Left;
+                                    lastY = wr.Top;
+                                    lastW = width;
+                                    lastH = height;
+                                    lastClientX = clientOrigin.X;
+                                    lastClientY = clientOrigin.Y;
+                                    lastClientW = cr.Right;
+                                    lastClientH = cr.Bottom;
+                                    lastVisible = visible;
+                                    lastMinimized = minimized;
+                                    lastForeground = foreground;
+                                    lastFullscreen = fullscreen;
+                                    StringBuilder json = new StringBuilder(192);
                                     json.Append("{\"type\":\"rect\",");
                                     json.Append("\"x\":").Append(wr.Left).Append(",");
                                     json.Append("\"y\":").Append(wr.Top).Append(",");
@@ -1632,8 +1664,8 @@ namespace SilkWarpWinHelper
 
     internal static class ProcessPriorityHelper
     {
-        // Only SilkWarp's own data-plane process may be adjusted.
-        private static readonly string[] AllowedNames = new string[] { "easytier-core" };
+        // Only SilkWarp's own streaming data-plane processes may be adjusted.
+        private static readonly string[] AllowedNames = new string[] { "easytier-core", "apollo", "sunshine" };
 
         private static int Rank(ProcessPriorityClass value)
         {

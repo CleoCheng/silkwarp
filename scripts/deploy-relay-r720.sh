@@ -104,6 +104,8 @@ net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
 net.core.rmem_default = 262144
 net.core.wmem_default = 262144
+net.core.netdev_max_backlog = 16384
+net.core.optmem_max = 1048576
 EOF
 sysctl --system >/dev/null
 
@@ -164,6 +166,7 @@ enable_encryption = true
 compression = "none"
 disable_tcp_hole_punching = true
 disable_sym_hole_punching = false
+mtu = 1360
 EOF
 chmod 600 "${ET_DIR}/config.toml"
 
@@ -175,6 +178,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Nice=-5
 ExecStart=${ET_DIR}/easytier-core -c ${ET_DIR}/config.toml --rpc-portal 127.0.0.1:15888 --rpc-portal-whitelist 127.0.0.1,127.0.0.0/8,::1/128
 Restart=always
 RestartSec=3

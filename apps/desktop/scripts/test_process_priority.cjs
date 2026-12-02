@@ -103,7 +103,7 @@ test("buildRaisePriorityScript: targets the named process, only raises, and prin
 });
 
 test("raiseProcessPriorityByName: refuses names outside the allow-list", async () => {
-  assert.deepEqual([...PRIORITY_BOOST_ALLOWED_NAMES], ["easytier-core"]);
+  assert.deepEqual([...PRIORITY_BOOST_ALLOWED_NAMES], ["easytier-core", "apollo", "sunshine"]);
   assert.equal(await raiseProcessPriorityByName("explorer"), null);
   assert.equal(await raiseProcessPriorityByName("easytier-core-evil.exe"), null);
   assert.equal(await raiseProcessPriorityByName(""), null);
