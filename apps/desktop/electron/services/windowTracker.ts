@@ -29,6 +29,7 @@ const HOTKEY_VK: Record<SessionHotkeyAction, number> = {
   perf: 0x53, // S
   mouse: 0x5a, // Z
   mouse_mode: 0x4d, // M
+  show_cursor: 0x43, // C
 };
 
 export interface WindowTrackerOptions {

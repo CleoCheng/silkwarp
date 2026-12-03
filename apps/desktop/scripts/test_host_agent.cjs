@@ -821,3 +821,58 @@ test("HostAgentServer: GET /api/agent/thumbnail enforces auth, privacy_active 40
     await server.stop();
   }
 });
+
+test("HostAgentServer: POST /api/agent/pair enforces auth, PIN format, auto-pair guard, and delivers 1-RTT direct pairing", async () => {
+  const received = [];
+  let autoPairEnabled = true;
+  const { server, port } = await startServer({
+    handlers: {
+      submitPairPin: async (pin, clientName) => {
+        if (!autoPairEnabled) {
+          return { ok: false, error: "auto_pair_disabled" };
+        }
+        received.push({ pin, clientName });
+        return { ok: true };
+      },
+    },
+  });
+  const client = new HostAgentClient();
+  try {
+    await assert.rejects(
+      () => client.submitPairPin("127.0.0.1", port, "bad-token", "1234", "Laptop"),
+      (err) => err instanceof AgentClientError && err.statusCode === 401,
+    );
+
+    const auth = await client.authenticate("127.0.0.1", port, { clientUserId: "owner-user" });
+
+    await assert.rejects(
+      () => client.submitPairPin("127.0.0.1", port, auth.token, "12ab", "Laptop"),
+      (err) => err instanceof AgentClientError && err.statusCode === 400 && err.code === "invalid_pin",
+    );
+
+    const okRes = await client.submitPairPin("127.0.0.1", port, auth.token, "4821", "Laptop-A");
+    assert.deepEqual(okRes, { ok: true });
+    assert.deepEqual(received, [{ pin: "4821", clientName: "Laptop-A" }]);
+
+    autoPairEnabled = false;
+    await assert.rejects(
+      () => client.submitPairPin("127.0.0.1", port, auth.token, "9012", "Laptop-A"),
+      (err) => err instanceof AgentClientError && err.statusCode === 403 && err.code === "auto_pair_disabled",
+    );
+  } finally {
+    await server.stop();
+  }
+
+  const { server: noPairServer, port: noPairPort } = await startServer({
+    handlers: { submitPairPin: undefined },
+  });
+  try {
+    const auth = await client.authenticate("127.0.0.1", noPairPort, { clientUserId: "owner-user" });
+    await assert.rejects(
+      () => client.submitPairPin("127.0.0.1", noPairPort, auth.token, "1234", "Laptop"),
+      (err) => err instanceof AgentClientError && err.statusCode === 404 && err.code === "pair_unsupported",
+    );
+  } finally {
+    await noPairServer.stop();
+  }
+});

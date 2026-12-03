@@ -59,9 +59,16 @@ import { PrivacyScreenManager } from "./services/privacyScreenManager";
 import { ensureSelfPriorityAtLeastNormal } from "./services/processPriority";
 import { StateStore } from "./services/store";
 import { StreamSessionManager } from "./services/streamSessionManager";
-import { normalizeStreamPreset, parseLossPercent, type StreamLinkQuality } from "./services/streamOptions";
+import {
+  normalizeStreamPreset,
+  parseLossPercent,
+  pickDirectIpv6Candidates,
+  pickSameSubnetLanCandidates,
+  type StreamLinkQuality,
+} from "./services/streamOptions";
 import {
   type ApolloAppEntry,
+  ensureOptimizedMoonlightIni,
   fetchAvailableApolloAppEntries,
   isMoonlightHostPaired,
   launchMoonlightGui,
@@ -376,6 +383,40 @@ const hostAgentServer = new HostAgentServer({
       }
       return captureHostThumbnail(320);
     },
+    submitPairPin: async (pin, clientName) => {
+      let s = store.get();
+      if (!s.isHost || !s.autoApprovePair) {
+        return { ok: false, error: "auto_pair_disabled", message: "被控端未开启自动安全配对" };
+      }
+      if (!apolloAuthReady || !s.apolloUser || !s.apolloPass) {
+        const cred = await ensureApolloCredentials(s.apolloUser, s.apolloPass, hostInfoCache.isElevated);
+        if (cred.ok) {
+          store.update({ apolloUser: cred.user, apolloPass: cred.pass });
+          apolloAuthReady = true;
+          s = store.get();
+        }
+      }
+      let res = await submitApolloPin(pin, s.apolloUser, s.apolloPass, clientName);
+      if (!res.ok && res.message.includes("status=false")) {
+        await new Promise((r) => setTimeout(r, 350));
+        res = await submitApolloPin(pin, s.apolloUser, s.apolloPass, clientName);
+      }
+      if (!res.ok && (res.message.includes("307") || res.message.includes("401")) && hostInfoCache.isElevated) {
+        const healed = await ensureApolloCredentials("", "", true);
+        if (healed.ok) {
+          store.update({ apolloUser: healed.user, apolloPass: healed.pass });
+          apolloAuthReady = true;
+          res = await submitApolloPin(pin, healed.user, healed.pass, clientName);
+        }
+      }
+      pushPairLog(`直连极速握手 [${clientName}] PIN=${pin}: ${res.message}`);
+      lastPairActivityAt = Date.now();
+      if (res.ok) {
+        scheduleGrantApolloPermissions();
+      }
+      emitState();
+      return { ok: res.ok, message: res.message };
+    },
     getHostInfo: async () => {
       const s = store.get();
       const muted = await getHostMasterMute().catch(() => false);
@@ -408,6 +449,7 @@ const hostAgentServer = new HostAgentServer({
           "files",
           "clipboard",
           "thumbnail",
+          "direct_pair",
         ],
       };
     },
@@ -551,6 +593,45 @@ async function prewarmSingleDevice(device: DeviceInfo): Promise<void> {
       }
     } catch {
       // ignore passive pre-warm agent auth misses
+    }
+  }
+
+  // Pre-probe direct LAN & IPv6 bypass routes in background so clicking Connect
+  // spends 0ms waiting on route discovery.
+  if (permInfo?.paired && permInfo.hasInput && !prewarmCache.getFreshDirectTarget(device.id, device.mesh_ip, apolloPort)) {
+    const lanIps = prewarmCache.getCachedLanIps(device.id, device.mesh_ip, agentPort);
+    const ipv6Ips = prewarmCache.getCachedIpv6Ips(device.id, device.mesh_ip, agentPort);
+    const meshCidr = getDefaultMeshCidr();
+    const lanCandidates = lanIps.length > 0
+      ? pickSameSubnetLanCandidates(collectLocalPhysicalLanInterfaces(meshCidr), lanIps, meshCidr).slice(0, 2)
+      : [];
+    const ipv6Candidates = !s.antiUdpQos && ipv6Ips.length > 0
+      ? pickDirectIpv6Candidates(collectLocalGlobalIpv6Addresses(), ipv6Ips).slice(0, 2)
+      : [];
+
+    if (lanCandidates.length > 0 || ipv6Candidates.length > 0) {
+      const probeCandidate = async (ip: string, routeType: "lan_direct" | "ipv6_direct") => {
+        const started = Date.now();
+        const res = await probeRemoteApolloPermission(ip, apolloPort, 220).catch(() => null);
+        if (res && res.paired && res.hasInput) {
+          return { ip, routeType, latencyMs: Math.max(1, Date.now() - started) };
+        }
+        return null;
+      };
+      const results = await Promise.all([
+        ...lanCandidates.map((ip) => probeCandidate(ip, "lan_direct")),
+        ...ipv6Candidates.map((ip) => probeCandidate(ip, "ipv6_direct")),
+      ]);
+      const valid = results.filter(
+        (r): r is { ip: string; routeType: "lan_direct" | "ipv6_direct"; latencyMs: number } => r !== null,
+      );
+      if (valid.length > 0) {
+        valid.sort((a, b) => {
+          if (a.routeType !== b.routeType) return a.routeType === "lan_direct" ? -1 : 1;
+          return a.latencyMs - b.latencyMs;
+        });
+        prewarmCache.setDirectTarget(device.id, device.mesh_ip, apolloPort, valid[0]);
+      }
     }
   }
 }
@@ -1267,6 +1348,10 @@ app.whenReady().then(async () => {
     ensureMainWindow(true);
   });
 
+  // Restore backed-up Moonlight pairing certificates (survives upgrades / dir moves)
+  // and ensure `connwarnings=false` is written before any stream starts.
+  ensureOptimizedMoonlightIni();
+
   createWindow();
   setupTray();
   await syncAll({ force: true, forceFirewallCheck: true });
@@ -1432,6 +1517,9 @@ ipcMain.handle("session:fitWindow", async () => sessionManager.fitToWindow());
 ipcMain.handle("session:toggleFullscreen", async () => sessionManager.toggleFullscreen());
 ipcMain.handle("session:toggleMouseMode", async (_evt, absolute?: boolean) =>
   sessionManager.toggleMouseMode(typeof absolute === "boolean" ? absolute : undefined),
+);
+ipcMain.handle("session:toggleLocalCursor", async (_evt, enabled?: boolean) =>
+  sessionManager.toggleLocalCursor(typeof enabled === "boolean" ? enabled : undefined),
 );
 ipcMain.handle("session:sendHotkey", async (_evt, action: SessionHotkeyAction) => {
   sessionManager.sendHotkey(action);
@@ -2349,6 +2437,7 @@ ipcMain.handle(
             linkQuality: liveLink.linkQuality,
             meshCidr: getDefaultMeshCidr(),
             antiUdpQos: store.get().antiUdpQos,
+            prefetchedDirectTarget: prewarmCache.getFreshDirectTarget(device.id, device.mesh_ip, primaryPort),
           },
         );
         wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2410,6 +2499,7 @@ ipcMain.handle(
             linkQuality: liveLink.linkQuality,
             meshCidr: getDefaultMeshCidr(),
             antiUdpQos: store.get().antiUdpQos,
+            prefetchedDirectTarget: prewarmCache.getFreshDirectTarget(device.id, device.mesh_ip, primaryPort),
           },
         );
         wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2435,31 +2525,66 @@ ipcMain.handle(
         const pin = String(1000 + Math.floor(Math.random() * 9000));
         const pairProc = spawnSilentMoonlightPair(device.mesh_ip, pin);
         try {
-          await new Promise((r) => setTimeout(r, 600));
-          const created = await client.createPairRequest(device.id, pin, s.deviceId, os.hostname());
-          const reqId = created.pair_request.id;
-
+          await new Promise((r) => setTimeout(r, 250));
           let remoteFailure = "";
-          const pollPromise = (async () => {
-            for (let i = 0; i < 28; i++) {
-              await new Promise((r) => setTimeout(r, 500));
-              const poll = await client.getPairRequest(reqId).catch(() => null);
-              if (poll && (poll.pair_request.status === "failed" || poll.pair_request.status === "rejected")) {
-                remoteFailure = poll.pair_request.message || "被控端自动确认配对失败";
-                pairProc.cancel();
-                return;
+          let handledDirect = false;
+
+          // Fast-path: submit PIN directly over the 1ms Mesh/LAN agent (~0.6s total
+          // instead of waiting 15-30s for a tray host to poll the cloud control plane).
+          if (agentContext.agentConnected && agentContext.agentToken) {
+            try {
+              const directRes = await agentClient.submitPairPin(
+                device.mesh_ip,
+                agentContext.agentPort,
+                agentContext.agentToken,
+                pin,
+                os.hostname(),
+                3500,
+              );
+              if (directRes.ok) {
+                handledDirect = true;
+              } else if (directRes.message) {
+                remoteFailure = directRes.message;
               }
-              if (poll && poll.pair_request.status === "approved") {
-                return;
+            } catch (err) {
+              // Fall back cleanly to cloud control-plane pairing for older hosts (404)
+              // or transient agent failures.
+              if (err instanceof AgentClientError && err.statusCode === 403) {
+                remoteFailure = "被控端未开启自动安全配对";
               }
             }
-          })();
+          }
 
-          const [pairOutcome] = await Promise.all([pairProc.promise, pollPromise]);
+          let pairOutcome: { ok: boolean; output: string };
+          if (handledDirect) {
+            pairOutcome = await pairProc.promise;
+          } else {
+            const created = await client.createPairRequest(device.id, pin, s.deviceId, os.hostname());
+            const reqId = created.pair_request.id;
+
+            const pollPromise = (async () => {
+              for (let i = 0; i < 36; i++) {
+                await new Promise((r) => setTimeout(r, 350));
+                const poll = await client.getPairRequest(reqId).catch(() => null);
+                if (poll && (poll.pair_request.status === "failed" || poll.pair_request.status === "rejected")) {
+                  remoteFailure = poll.pair_request.message || "被控端自动确认配对失败";
+                  pairProc.cancel();
+                  return;
+                }
+                if (poll && poll.pair_request.status === "approved") {
+                  return;
+                }
+              }
+            })();
+
+            [pairOutcome] = await Promise.all([pairProc.promise, pollPromise]);
+          }
+
           if (pairOutcome.ok || (await isMoonlightHostPaired(device.mesh_ip))) {
+            ensureOptimizedMoonlightIni();
             const cur = store.get();
             store.update({ pairedHosts: { ...cur.pairedHosts, [device.id]: device.mesh_ip } });
-            await new Promise((r) => setTimeout(r, 250));
+            await new Promise((r) => setTimeout(r, 150));
             await assertRemoteInputPermission(device);
             emitConnectProgress({
               deviceId: device.id,
@@ -2588,6 +2713,7 @@ ipcMain.handle(
           linkQuality: liveLink.linkQuality,
           meshCidr: getDefaultMeshCidr(),
           antiUdpQos: store.get().antiUdpQos,
+          prefetchedDirectTarget: prewarmCache.getFreshDirectTarget(device.id, device.mesh_ip, primaryPort),
         },
       );
       wireDeferredAgentAttachment(session, settledAgent, agentPromise);

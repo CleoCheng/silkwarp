@@ -272,7 +272,7 @@ export default function App() {
           )}
 
           <div className="flex items-center justify-between px-1 text-[11px] text-slate-400">
-            <span className="font-mono">v{state.appVersion || "3.9.0"}</span>
+            <span className="font-mono">v{state.appVersion || "3.10.0"}</span>
             <button
               type="button"
               disabled={checkingUpdate}

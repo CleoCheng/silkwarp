@@ -27,6 +27,7 @@ extraResources:
   - from: build/icon.ico
     to: icon.ico
 asar: true
+afterPack: scripts/after_pack.cjs
 win:
   icon: build/icon.ico
   signAndEditExecutable: false

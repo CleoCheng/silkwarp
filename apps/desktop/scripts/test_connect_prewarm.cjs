@@ -8,6 +8,7 @@ const {
   APPLIST_TTL_MS,
   ConnectPrewarmCache,
   DEFAULT_PREWARM_COOLDOWN_MS,
+  DIRECT_TARGET_TTL_MS,
   PERM_TTL_MS,
   selectPrewarmCandidates,
 } = require("../dist-electron/services/connectPrewarm.js");
@@ -97,4 +98,39 @@ test("selectPrewarmCandidates: prioritizes paired reachable hosts and respects m
     selected.map((d) => d.id),
     ["paired-lat", "peer-fast"],
   );
+});
+
+test("ConnectPrewarmCache: caches direct LAN/IPv6 target with TTL, meshIp scoping, and device invalidation", () => {
+  let now = 2_000_000;
+  const cache = new ConnectPrewarmCache(() => now);
+
+  cache.setDirectTarget("dev-1", "10.144.0.11", 47984, {
+    ip: "192.168.1.50",
+    routeType: "lan_direct",
+    latencyMs: 1.2,
+  });
+  assert.deepEqual(cache.getFreshDirectTarget("dev-1", "10.144.0.11", 47984), {
+    ip: "192.168.1.50",
+    routeType: "lan_direct",
+    latencyMs: 1.2,
+  });
+  assert.equal(cache.getFreshDirectTarget("dev-1", "10.144.0.99", 47984), null, "meshIp change must miss");
+  assert.equal(cache.getFreshDirectTarget("dev-1", "10.144.0.11", 47999), null, "port change must miss");
+
+  cache.setDirectTarget("dev-2", "10.144.0.12", 47984, {
+    ip: "2409:8a00::20",
+    routeType: "ipv6_direct",
+    latencyMs: 9.5,
+  });
+  assert.deepEqual(cache.getFreshDirectTarget("dev-2", "10.144.0.12", 47984), {
+    ip: "2409:8a00::20",
+    routeType: "ipv6_direct",
+    latencyMs: 9.5,
+  });
+
+  cache.invalidateDevice("dev-1");
+  assert.equal(cache.getFreshDirectTarget("dev-1", "10.144.0.11", 47984), null);
+
+  now += DIRECT_TARGET_TTL_MS + 1;
+  assert.equal(cache.getFreshDirectTarget("dev-2", "10.144.0.12", 47984), null, "direct target must expire after TTL");
 });

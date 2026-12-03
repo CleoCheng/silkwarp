@@ -268,6 +268,21 @@ export class HostAgentClient {
     return this.requestJson(host, port, "GET", "/api/agent/thumbnail", { token, timeoutMs });
   }
 
+  submitPairPin(
+    host: string,
+    port: number,
+    token: string,
+    pin: string,
+    clientName: string,
+    timeoutMs = 4500,
+  ): Promise<{ ok: boolean; message: string; error?: string }> {
+    return this.requestJson(host, port, "POST", "/api/agent/pair", {
+      token,
+      body: { pin, clientName },
+      timeoutMs,
+    });
+  }
+
   async listDisplays(host: string, port: number, token: string): Promise<DisplayMonitorInfo[]> {
     const result = await this.requestJson<{ ok: boolean; displays: DisplayMonitorInfo[] }>(
       host,

@@ -14,7 +14,7 @@ import {
   parseMoonlightIniCredentials,
 } from "./apolloPermissions";
 import { configureRustDeskClient, findRustDeskExe } from "./hostManager";
-import { optimizeMoonlightIni } from "./moonlightIni";
+import { optimizeMoonlightIni, syncMoonlightCertFiles } from "./moonlightIni";
 import { PRIORITY_ABOVE_NORMAL, raiseProcessPriority } from "./processPriority";
 import { buildMoonlightSpawnEnv, buildMoonlightStreamArgs, type StreamLinkQuality } from "./streamOptions";
 
@@ -64,13 +64,39 @@ function getMoonlightIniPath(): string | null {
   return path.join(dir, "Moonlight.ini");
 }
 
+function getMoonlightBackupIniPath(): string | null {
+  const appData = (process.env.APPDATA || "").trim();
+  if (!appData) return null;
+  return path.join(appData, "silkwarp-desktop", "moonlight-certs-backup.ini");
+}
+
+/**
+ * Preserves Moonlight client pairing certificates across upgrades and install
+ * directory switches (e.g. `Program Files\SilkWarp` <-> per-user AppData).
+ *
+ * - If active `Moonlight.ini` has valid client credentials, mirrors it to
+ *   `%APPDATA%\silkwarp-desktop\moonlight-certs-backup.ini` (0600).
+ * - If active `Moonlight.ini` is fresh/missing credentials, restores from the
+ *   AppData backup or legacy `Program Files\SilkWarp` location so previously
+ *   paired hosts connect immediately without re-pairing.
+ */
+export function syncMoonlightCertBackup(activeIniPath?: string | null): boolean {
+  const iniPath = activeIniPath || getMoonlightIniPath();
+  if (!iniPath) return false;
+  return syncMoonlightCertFiles(iniPath, getMoonlightBackupIniPath(), [
+    "C:\\Program Files\\SilkWarp\\resources\\moonlight\\Moonlight Game Streaming Project\\Moonlight.ini",
+  ]);
+}
+
 /**
  * Ensures portable `Moonlight.ini` disables slow launch warning delays, STUN
- * timeouts, and background mDNS scanning without touching certs or hosts.
+ * timeouts, ugly bottom red banners (`connwarnings=false`), and background mDNS
+ * scanning while preserving & backing up pairing certificates.
  */
 export function ensureOptimizedMoonlightIni(): boolean {
   const iniPath = getMoonlightIniPath();
   if (!iniPath) return false;
+  syncMoonlightCertBackup(iniPath);
   try {
     if (!fs.existsSync(iniPath)) {
       fs.mkdirSync(path.dirname(iniPath), { recursive: true });
@@ -80,9 +106,12 @@ export function ensureOptimizedMoonlightIni(): boolean {
     }
     const raw = fs.readFileSync(iniPath, "utf-8");
     const next = optimizeMoonlightIni(raw);
-    if (!next.changed) return false;
-    fs.writeFileSync(iniPath, next.content, "utf-8");
-    return true;
+    if (next.changed) {
+      fs.writeFileSync(iniPath, next.content, "utf-8");
+      syncMoonlightCertBackup(iniPath);
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }

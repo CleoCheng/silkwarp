@@ -2,10 +2,14 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const {
   MOONLIGHT_FAST_CONNECT_DEFAULTS,
   optimizeMoonlightIni,
+  syncMoonlightCertFiles,
 } = require("../dist-electron/services/moonlightIni.js");
 
 test("optimizeMoonlightIni: inserts fast-connect defaults into [General] without touching certs or [hosts]", () => {
@@ -91,4 +95,44 @@ test("optimizeMoonlightIni: creates [General] cleanly when input is empty", () =
   }
   const second = optimizeMoonlightIni(res.content);
   assert.equal(second.changed, false);
+});
+
+test("syncMoonlightCertFiles: backs up valid certs and restores them into fresh installs with connwarnings=false", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "silkwarp-cert-sync-"));
+  try {
+    const activeIni = path.join(tmp, "install-a", "Moonlight.ini");
+    const freshIni = path.join(tmp, "install-b", "Moonlight.ini");
+    const backupIni = path.join(tmp, "appdata", "moonlight-certs-backup.ini");
+
+    const sampleValidIni = [
+      "[General]",
+      'certificate="@ByteArray(-----BEGIN CERTIFICATE-----\\nMIIBtest\\n-----END CERTIFICATE-----\\n)"',
+      'key="@ByteArray(-----BEGIN PRIVATE KEY-----\\nMIIBkey\\n-----END PRIVATE KEY-----\\n)"',
+      "uniqueid=abc1234567890def",
+      "connwarnings=true",
+      "",
+      "[hosts]",
+      "1\\hostname=Think",
+      "size=1",
+      "",
+    ].join("\r\n");
+
+    fs.mkdirSync(path.dirname(activeIni), { recursive: true });
+    fs.writeFileSync(activeIni, sampleValidIni, "utf-8");
+
+    // Step 1: backup from activeIni
+    assert.equal(syncMoonlightCertFiles(activeIni, backupIni, []), true);
+    assert.ok(fs.existsSync(backupIni), "backup file must be created");
+    assert.ok(fs.readFileSync(backupIni, "utf-8").includes("uniqueid=abc1234567890def"));
+
+    // Step 2: restore into freshIni (simulating upgrade/install dir switch)
+    assert.equal(syncMoonlightCertFiles(freshIni, backupIni, []), true);
+    assert.ok(fs.existsSync(freshIni), "fresh ini must be restored");
+    const restored = fs.readFileSync(freshIni, "utf-8");
+    assert.ok(restored.includes("uniqueid=abc1234567890def"), "uniqueid must be restored");
+    assert.ok(restored.includes("1\\hostname=Think"), "[hosts] must be restored");
+    assert.ok(restored.includes("connwarnings=false"), "restored ini must apply connwarnings=false");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

@@ -14,6 +14,7 @@ import type {
   RemoteFileListing,
   ResolutionMode,
   SessionHotkeyAction,
+  SessionNetworkStatus,
   StreamPreset,
   SystemActionType,
   TransferTaskItem,
@@ -436,7 +437,7 @@ export class StreamSessionManager {
 
     const checks = candidates.slice(0, 3).map(async (ip) => {
       const started = Date.now();
-      const perm = await probeRemoteApolloPermission(ip, apolloPort, 280).catch(() => null);
+      const perm = await probeRemoteApolloPermission(ip, apolloPort, 200).catch(() => null);
       if (perm && perm.paired && perm.hasInput) {
         return { ip, latencyMs: Math.max(1, Date.now() - started) };
       }
@@ -460,7 +461,7 @@ export class StreamSessionManager {
 
     const checks = candidates.slice(0, 2).map(async (ip) => {
       const started = Date.now();
-      const perm = await probeRemoteApolloPermission(ip, apolloPort, 320).catch(() => null);
+      const perm = await probeRemoteApolloPermission(ip, apolloPort, 220).catch(() => null);
       if (perm && perm.paired && perm.hasInput) {
         return { ip, latencyMs: Math.max(1, Date.now() - started) };
       }
@@ -471,6 +472,30 @@ export class StreamSessionManager {
     if (valid.length === 0) return null;
     valid.sort((a, b) => a.latencyMs - b.latencyMs);
     return valid[0];
+  }
+
+  private computeNetworkStatus(active: ActiveSessionState): SessionNetworkStatus | undefined {
+    const loss = typeof active.lossPercent === "number" && Number.isFinite(active.lossPercent) ? active.lossPercent : 0;
+    const lat = typeof active.latencyMs === "number" && Number.isFinite(active.latencyMs) ? active.latencyMs : 0;
+    const lastWarn = active.liveMetrics?.lastWarningAt ?? 0;
+    const recentWarn = lastWarn > 0 && Date.now() - lastWarn < 12_000;
+    const warnCount = active.liveMetrics?.networkWarnings ?? 0;
+
+    if (loss >= 3 || lat >= 130 || (recentWarn && warnCount >= 3)) {
+      return {
+        level: "poor",
+        label: "网络波动较大",
+        detail: "本地光标仍可正常移动，点击响应可能稍慢",
+      };
+    }
+    if (loss >= 1 || lat >= 75 || recentWarn) {
+      return {
+        level: "mild",
+        label: "网络略有波动",
+        detail: "已开启平滑缓冲，本地光标不受影响",
+      };
+    }
+    return undefined;
   }
 
   private spawnFor(active: ActiveSessionState, onFirstWindow?: () => void): void {
@@ -531,6 +556,41 @@ export class StreamSessionManager {
     let sawFirstVideoPacket = false;
     let fatalVideoError = false;
     let stabilityTimer: NodeJS.Timeout | null = null;
+    let localCursorTimer: NodeJS.Timeout | null = null;
+    let localCursorAttempts = 0;
+
+    const scheduleLocalCursorEnable = (delayMs = 300) => {
+      if (
+        this.active !== active ||
+        this.moonlight !== child ||
+        !active.preset.absoluteMouse ||
+        active.preset.localCursor === false ||
+        liveDiag.snapshot().localCursorShown ||
+        localCursorAttempts >= 2
+      ) {
+        return;
+      }
+      if (localCursorTimer) return;
+      localCursorTimer = setTimeout(() => {
+        localCursorTimer = null;
+        if (
+          this.active !== active ||
+          this.moonlight !== child ||
+          !active.preset.absoluteMouse ||
+          active.preset.localCursor === false ||
+          liveDiag.snapshot().localCursorShown ||
+          localCursorAttempts >= 2
+        ) {
+          return;
+        }
+        if (!active.windowRect || !active.windowRect.visible || active.windowRect.minimized) {
+          return;
+        }
+        localCursorAttempts += 1;
+        this.tracker?.sendHotkey("show_cursor");
+      }, delayMs);
+      localCursorTimer.unref?.();
+    };
 
     const fireFirstReady = () => {
       if (firstReadyFired || this.active !== active) return;
@@ -564,6 +624,9 @@ export class StreamSessionManager {
         if (/Received first video packet|Decoded frame with POC 0\/0/i.test(line)) {
           sawFirstVideoPacket = true;
           fireFirstReady();
+          if (sawWindow) {
+            scheduleLocalCursorEnable(320);
+          }
         }
         if (/No video received from host|fatal video encoding error|Connection terminated|The connection was terminated/i.test(line)) {
           fatalVideoError = true;
@@ -576,10 +639,12 @@ export class StreamSessionManager {
           packetSize: spawnedPacketSize,
           vsyncPacing: spawnedVsyncPacing,
         };
+        active.localCursorActive = Boolean(active.preset.absoluteMouse && snap.localCursorShown);
+        active.networkStatus = this.computeNetworkStatus(active);
         if (snap.softwareDecoder) {
           active.linkHint = "检测到软件解码（CPU 负载偏高），建议切回 H.264/HEVC 或检查显卡驱动";
         } else if (snap.networkWarnings >= 3 && !active.canUpgradeRoute) {
-          active.linkHint = "网络波动频繁（若跨网遭 UDP 限速，可在下方开启「抗 UDP 限速」或调低码率）";
+          active.linkHint = "网络波动频繁（本地光标正常，可点下方「稳流」降码率或开启抗 UDP 限速）";
         }
         this.broadcast();
       }
@@ -597,9 +662,11 @@ export class StreamSessionManager {
         {
           onRect: (rect) => {
             if (this.active !== active) return;
+            const firstTimeWindow = !sawWindow;
             sawWindow = true;
             this.windowedChildren.add(child);
             fireFirstReady();
+            const wasFg = Boolean(active.windowRect?.foreground);
             active.windowRect = rect;
             const isFs = Boolean(rect.fullscreen);
             active.isFullscreen = isFs;
@@ -621,6 +688,12 @@ export class StreamSessionManager {
               }
             }
             this.floatingBar?.updateAnchor(rect);
+            if (firstTimeWindow && rect.visible && !rect.minimized) {
+              this.floatingBar?.ensureVisibleOnTop();
+            }
+            if (sawFirstVideoPacket && (firstTimeWindow || (!wasFg && rect.foreground))) {
+              scheduleLocalCursorEnable(firstTimeWindow ? 320 : 180);
+            }
             this.broadcast();
           },
           onExit: () => {
@@ -653,6 +726,10 @@ export class StreamSessionManager {
       if (stabilityTimer) {
         clearTimeout(stabilityTimer);
         stabilityTimer = null;
+      }
+      if (localCursorTimer) {
+        clearTimeout(localCursorTimer);
+        localCursorTimer = null;
       }
       // A killed old process may report exit after its replacement spawned;
       // identity check keeps it from tearing down the live session.
@@ -852,6 +929,7 @@ export class StreamSessionManager {
       linkQuality?: StreamLinkQuality;
       meshCidr?: string;
       antiUdpQos?: boolean;
+      prefetchedDirectTarget?: { ip: string; routeType: "lan_direct" | "ipv6_direct"; latencyMs: number } | null;
     },
   ): Promise<ActiveSessionState> {
     return this.runLifecycle(() =>
@@ -878,6 +956,7 @@ export class StreamSessionManager {
       linkQuality?: StreamLinkQuality;
       meshCidr?: string;
       antiUdpQos?: boolean;
+      prefetchedDirectTarget?: { ip: string; routeType: "lan_direct" | "ipv6_direct"; latencyMs: number } | null;
     },
   ): Promise<ActiveSessionState> {
     const generation = ++this.generation;
@@ -946,21 +1025,7 @@ export class StreamSessionManager {
         : this.hostLanIpsCache.get(device.id) ?? [];
     if (candidateLanIps.length > 0) {
       this.hostLanIpsCache.set(device.id, [...candidateLanIps]);
-      const directLan = await this.probeDirectLanIp(
-        candidateLanIps,
-        device.apollo_port || 47984,
-        options?.meshCidr || "10.144.0.0/24",
-      );
-      if (generation !== this.generation) {
-        throw new Error("连接请求已被更新的会话取代。");
-      }
-      if (directLan) {
-        this.streamHostIp = directLan.ip;
-        effectiveRouteType = "lan_direct";
-        effectiveLatencyMs = directLan.latencyMs;
-      }
     }
-
     const candidateIpv6Ips =
       Array.isArray(agentContext?.ipv6Ips) && agentContext.ipv6Ips.length > 0
         ? agentContext.ipv6Ips
@@ -968,12 +1033,37 @@ export class StreamSessionManager {
     if (candidateIpv6Ips.length > 0) {
       this.hostIpv6IpsCache.set(device.id, [...candidateIpv6Ips]);
     }
-    if (effectiveRouteType !== "lan_direct" && !options?.antiUdpQos && candidateIpv6Ips.length > 0) {
-      const directV6 = await this.probeDirectIpv6(candidateIpv6Ips, device.apollo_port || 47984);
+
+    const prefetchedDirect = options?.prefetchedDirectTarget;
+    if (
+      prefetchedDirect &&
+      prefetchedDirect.ip &&
+      !(prefetchedDirect.routeType === "ipv6_direct" && options?.antiUdpQos)
+    ) {
+      this.streamHostIp = prefetchedDirect.ip;
+      effectiveRouteType = prefetchedDirect.routeType;
+      effectiveLatencyMs = prefetchedDirect.latencyMs;
+    } else if (candidateLanIps.length > 0 || (!options?.antiUdpQos && candidateIpv6Ips.length > 0)) {
+      const [directLan, directV6] = await Promise.all([
+        candidateLanIps.length > 0
+          ? this.probeDirectLanIp(
+              candidateLanIps,
+              device.apollo_port || 47984,
+              options?.meshCidr || "10.144.0.0/24",
+            )
+          : Promise.resolve(null),
+        !options?.antiUdpQos && candidateIpv6Ips.length > 0
+          ? this.probeDirectIpv6(candidateIpv6Ips, device.apollo_port || 47984)
+          : Promise.resolve(null),
+      ]);
       if (generation !== this.generation) {
         throw new Error("连接请求已被更新的会话取代。");
       }
-      if (directV6) {
+      if (directLan) {
+        this.streamHostIp = directLan.ip;
+        effectiveRouteType = "lan_direct";
+        effectiveLatencyMs = directLan.latencyMs;
+      } else if (directV6) {
         this.streamHostIp = directV6.ip;
         effectiveRouteType = "ipv6_direct";
         effectiveLatencyMs = directV6.latencyMs;
@@ -1924,12 +2014,46 @@ export class StreamSessionManager {
       this.store.update({ preset });
       active.preset = preset;
       active.effectivePreset = computeEffectivePreset(preset, active.routeType, this.buildLinkQuality(active));
+      if (!targetAbsolute) {
+        active.localCursorActive = false;
+      }
       this.broadcast();
       this.tracker.sendHotkey("mouse_mode");
+      if (targetAbsolute && preset.localCursor !== false && !active.localCursorActive) {
+        const t = setTimeout(() => {
+          if (this.active === active && active.preset.absoluteMouse && !active.localCursorActive) {
+            this.tracker?.sendHotkey("show_cursor");
+          }
+        }, 180);
+        t.unref?.();
+      }
       return active;
     }
 
     return this.updateOptions({ absoluteMouse: targetAbsolute });
+  }
+
+  async toggleLocalCursor(enabled?: boolean): Promise<ActiveSessionState | null> {
+    const current = this.store.get().preset;
+    const active = this.active;
+    const curVal = active ? active.preset.localCursor !== false : current.localCursor !== false;
+    const nextVal = typeof enabled === "boolean" ? enabled : !curVal;
+
+    const preset = normalizeStreamPreset({ ...(active ? active.preset : current), localCursor: nextVal });
+    this.store.update({ preset });
+    if (!active) return null;
+
+    active.preset = preset;
+    active.effectivePreset = computeEffectivePreset(preset, active.routeType, this.buildLinkQuality(active));
+    if (active.preset.absoluteMouse && this.tracker && active.windowRect) {
+      const currentlyShown = Boolean(active.localCursorActive);
+      if (currentlyShown !== nextVal) {
+        this.tracker.sendHotkey("show_cursor");
+        active.localCursorActive = nextVal;
+      }
+    }
+    this.broadcast();
+    return active;
   }
 
   sendHotkey(action: SessionHotkeyAction): void {
@@ -1990,6 +2114,7 @@ export class StreamSessionManager {
     const nextRoundedLoss = nextLoss != null ? Math.round(nextLoss) : null;
     const prevCanUpgrade = Boolean(active.canUpgradeRoute);
     const prevHint = active.linkHint || "";
+    const prevNetLevel = active.networkStatus?.level || "good";
 
     active.routeType = nextRoute;
     active.latencyMs = nextLatency;
@@ -1998,6 +2123,7 @@ export class StreamSessionManager {
     const nextLink = this.buildLinkQuality(active);
     const nextEffective = computeEffectivePreset(active.preset, nextRoute, nextLink);
     active.effectivePreset = nextEffective;
+    active.networkStatus = this.computeNetworkStatus(active);
 
     const spawnedWasThrottled =
       this.spawnedRouteType.toLowerCase().startsWith("relay") ||
@@ -2026,7 +2152,8 @@ export class StreamSessionManager {
       nextTunnel !== prevTunnel ||
       nextRoundedLoss !== prevRoundedLoss ||
       prevCanUpgrade !== Boolean(active.canUpgradeRoute) ||
-      prevHint !== (active.linkHint || "");
+      prevHint !== (active.linkHint || "") ||
+      prevNetLevel !== (active.networkStatus?.level || "good");
 
     if (telemetryChanged) {
       this.broadcast();

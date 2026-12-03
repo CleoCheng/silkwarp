@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownToLine,
+  ChevronDown,
   ChevronLeft,
+  ChevronUp,
   Cpu,
   Edit3,
   EyeOff,
   File as FileIcon,
   Folder,
   FolderOpen,
+  Info,
   KeyRound,
   Loader2,
   Lock,
@@ -16,6 +19,7 @@ import {
   MousePointer2,
   Power,
   RefreshCw,
+  SlidersHorizontal,
   Trash2,
   Upload,
   Wifi,
@@ -148,6 +152,8 @@ export function DevicesView({
   notify,
 }: DevicesViewProps) {
   const [connectingId, setConnectingId] = useState<string>("");
+  const [showPresetDrawer, setShowPresetDrawer] = useState(false);
+  const [detailTarget, setDetailTarget] = useState<DeviceInfo | null>(null);
   const [editTarget, setEditTarget] = useState<DeviceInfo | null>(null);
   const [editName, setEditName] = useState("");
   const [editMac, setEditMac] = useState("");
@@ -608,212 +614,274 @@ export function DevicesView({
     void uploadPathsToDevice(paths);
   }
 
+  const onlineCount = useMemo(() => devices.filter((d) => d.online).length, [devices]);
+  const presetSummaryLabel = useMemo(() => {
+    const resLabel =
+      preset.resolutionMode === "follow_client"
+        ? "跟随主控"
+        : preset.resolutionMode === "follow_host"
+          ? "跟随被控"
+          : preset.resolution === "3840x2160"
+            ? "4K"
+            : preset.resolution === "2560x1440"
+              ? "2K"
+              : preset.resolution === "1920x1080"
+                ? "1080P"
+                : preset.resolution.replace("x", "×");
+    const modeLabel =
+      preset.displayMode === "windowed"
+        ? "窗口"
+        : preset.displayMode === "borderless"
+          ? "无边框全屏"
+          : "独占全屏";
+    return `${resLabel} · ${preset.fps}FPS · ${modeLabel}`;
+  }, [preset.resolutionMode, preset.resolution, preset.fps, preset.displayMode]);
+
+  function shortRouteTag(d: DeviceInfo): { text: string; tone: string } {
+    if (!d.online) return { text: "离线", tone: "bg-slate-900/80 text-slate-400 border-white/10" };
+    const r = (d.route_type || "").toLowerCase();
+    const lat = d.latency_ms != null ? ` ${Math.round(d.latency_ms)}ms` : "";
+    if (r === "lan_direct") return { text: `局域网${lat}`, tone: "bg-emerald-500/20 text-emerald-200 border-emerald-400/40" };
+    if (r === "ipv6_direct") return { text: `IPv6${lat}`, tone: "bg-sky-500/20 text-sky-200 border-sky-400/40" };
+    if (r === "p2p") return { text: `直连${lat}`, tone: "bg-emerald-500/20 text-emerald-200 border-emerald-400/40" };
+    if (r.startsWith("relay")) return { text: `中继${lat}`, tone: "bg-amber-500/20 text-amber-200 border-amber-400/40" };
+    return { text: d.apollo_ready ? `在线${lat}` : "准备中", tone: "bg-sky-500/15 text-sky-200 border-sky-400/35" };
+  }
+
   return (
-    <div className="space-y-5">
-      {/* Stream Preset Bar */}
-      <div className="rounded-2xl border border-edge bg-panel p-4 space-y-3">
+    <div className="space-y-4">
+      {/* Minimal UU-style Header + Collapsible Preferences */}
+      <div className="rounded-2xl border border-edge bg-panel px-4 py-3 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            {QUICK_PRESETS.map((q) => {
-              const active =
-                preset.resolutionMode === "fixed" &&
-                preset.resolution === q.preset.resolution &&
-                preset.fps === q.preset.fps &&
-                preset.bitrateMbps === q.preset.bitrateMbps;
-              return (
-                <button
-                  key={q.label}
-                  type="button"
-                  onClick={() => updatePresetSafe({ ...preset, ...q.preset, resolutionMode: "fixed" })}
-                  className={`rounded-xl px-3 py-1.5 text-xs font-semibold border transition-colors ${
-                    active
-                      ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
-                      : "border-edge bg-panelHover text-slate-300 hover:text-white"
-                  }`}
-                >
-                  {q.label}
-                </button>
-              );
-            })}
-
-            <select
-              aria-label="编码器"
-              value={preset.codec}
-              onChange={(e) => updatePresetSafe({ ...preset, codec: e.target.value as StreamPreset["codec"] })}
-              className="rounded-xl border border-edge bg-panelHover px-2.5 py-1.5 text-xs text-slate-200"
-            >
-              <option value="hevc">H.265 (推荐)</option>
-              <option value="av1">AV1 (新显卡)</option>
-              <option value="h264">H.264 (兼容)</option>
-            </select>
-
-            <label className="inline-flex items-center gap-1.5 ml-1 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={preset.muteHostAudio}
-                onChange={(e) => updatePresetSafe({ ...preset, muteHostAudio: e.target.checked })}
-                className="rounded border-edge bg-panelHover text-sky-400"
-              />
-              被控端静音
-            </label>
-
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
-              <input
-                type="checkbox"
-                checked={preset.lowLatency}
-                onChange={(e) => updatePresetSafe({ ...preset, lowLatency: e.target.checked })}
-                className="rounded border-edge bg-panelHover text-sky-400"
-              />
-              极速低延迟
-            </label>
+          <div className="flex items-center gap-2.5">
+            <h2 className="text-base font-bold text-slate-50">我的设备</h2>
+            <span className="rounded-full border border-edge bg-obsidian/70 px-2.5 py-0.5 text-[11px] font-medium text-slate-300">
+              {onlineCount} / {devices.length} 台在线
+            </span>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void onRefresh().catch((err) => notify(err instanceof Error ? err.message : String(err)))}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-edge bg-panelHover px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 transition-colors shrink-0 whitespace-nowrap"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            刷新设备
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              aria-expanded={showPresetDrawer}
+              onClick={() => setShowPresetDrawer((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
+                showPresetDrawer
+                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
+                  : "border-edge bg-panelHover text-slate-200 hover:border-sky-500/40"
+              }`}
+              title="展开/收起画质、分辨率、显示模式与光标偏好"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+              <span>{presetSummaryLabel}</span>
+              {showPresetDrawer ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => void onRefresh().catch((err) => notify(err instanceof Error ? err.message : String(err)))}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-edge bg-panelHover px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 transition-colors shrink-0 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              刷新
+            </button>
+          </div>
         </div>
 
-        {/* Stage 1 + UU-style quick switches */}
-        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 pt-3 border-t border-edge/60 text-[11px]">
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">分辨率策略</span>
-            <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
-              {([
-                {
-                  value: "follow_client" as ResolutionMode,
-                  label: localDisplayRes ? `跟随主控端 (${localDisplayRes.replace("x", "×")})` : "跟随主控端",
-                },
-                { value: "follow_host" as ResolutionMode, label: "跟随被控端" },
-                { value: "fixed" as ResolutionMode, label: "固定分辨率" },
-              ]).map((m) => {
-                const selected =
-                  m.value === "fixed"
-                    ? preset.resolutionMode === "fixed" || preset.resolutionMode === "fit_window"
-                    : preset.resolutionMode === m.value;
+        {showPresetDrawer && (
+          <div className="space-y-3 pt-3 border-t border-edge/60">
+            <div className="flex flex-wrap items-center gap-2">
+              {QUICK_PRESETS.map((q) => {
+                const active =
+                  preset.resolutionMode === "fixed" &&
+                  preset.resolution === q.preset.resolution &&
+                  preset.fps === q.preset.fps &&
+                  preset.bitrateMbps === q.preset.bitrateMbps;
                 return (
                   <button
-                    key={m.value}
+                    key={q.label}
                     type="button"
-                    onClick={() => {
-                      if (m.value === "follow_client") {
-                        updatePresetSafe({
-                          ...preset,
-                          resolutionMode: "follow_client",
-                          resolution: localDisplayRes || preset.resolution,
-                        });
-                      } else if (m.value === "follow_host") {
-                        updatePresetSafe({
-                          ...preset,
-                          resolutionMode: "follow_host",
-                          streamApp: "Desktop",
-                        });
-                      } else {
-                        updatePresetSafe({ ...preset, resolutionMode: "fixed" });
-                      }
-                    }}
-                    className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
-                      selected
-                        ? "bg-sky-500/20 text-sky-300"
-                        : "text-slate-400 hover:text-slate-100"
+                    onClick={() => updatePresetSafe({ ...preset, ...q.preset, resolutionMode: "fixed" })}
+                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold border transition-colors ${
+                      active
+                        ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
+                        : "border-edge bg-panelHover text-slate-300 hover:text-white"
                     }`}
                   >
-                    {m.label}
+                    {q.label}
                   </button>
                 );
               })}
-            </div>
-          </div>
 
-          <div
-            className="flex items-center gap-1.5"
-            title={`连接后按 ${
-              preset.fullscreenHotkey === "alt_enter"
-                ? "Alt+Enter"
-                : preset.fullscreenHotkey === "ctrl_shift_f11"
-                  ? "Ctrl+Shift+F11"
-                  : "Ctrl+Alt+F / Ctrl+Alt+Enter"
-            } 快速切换全屏/窗口（可在悬浮气泡中自定义）`}
-          >
-            <span className="text-slate-500">显示模式</span>
-            <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
-              {([
-                { value: "windowed", label: "窗口" },
-                { value: "borderless", label: "无边框全屏" },
-                { value: "fullscreen", label: "独占全屏" },
-              ] as const).map((m) => (
-                <button
-                  key={m.value}
-                  type="button"
-                  onClick={() => updatePresetSafe({ ...preset, displayMode: m.value })}
-                  className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
-                    preset.displayMode === m.value
-                      ? "bg-sky-500/20 text-sky-300"
-                      : "text-slate-400 hover:text-slate-100"
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-          </div>
+              <select
+                aria-label="编码器"
+                value={preset.codec}
+                onChange={(e) => updatePresetSafe({ ...preset, codec: e.target.value as StreamPreset["codec"] })}
+                className="rounded-xl border border-edge bg-panelHover px-2.5 py-1.5 text-xs text-slate-200"
+              >
+                <option value="hevc">H.265 (推荐)</option>
+                <option value="av1">AV1 (新显卡)</option>
+                <option value="h264">H.264 (兼容)</option>
+              </select>
 
-          <div className="flex items-center gap-1.5">
-            <span className="text-slate-500">屏幕模式</span>
-            <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
-              {([
-                { value: "Virtual Display", label: "隐私扩展屏" },
-                { value: "Desktop", label: "同步物理屏" },
-              ] as const).map((m) => (
-                <button
-                  key={m.value}
-                  type="button"
-                  onClick={() => updatePresetSafe({ ...preset, streamApp: m.value })}
-                  className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
-                    preset.streamApp === m.value
-                      ? "bg-sky-500/20 text-sky-300"
-                      : "text-slate-400 hover:text-slate-100"
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-          </div>
+              <label className="inline-flex items-center gap-1.5 ml-1 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={preset.muteHostAudio}
+                  onChange={(e) => updatePresetSafe({ ...preset, muteHostAudio: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                被控端静音
+              </label>
 
-          <div
-            className="flex items-center gap-1.5"
-            title="桌面绝对适合自由跨窗办公（已禁用加速与 DPI 纠偏）；1000Hz+ 电竞鼠标若拖动微卡，切换「极速原生」可批量传输原始输入（支持会话内零断流秒切，按 Ctrl+Alt+Shift+Z 释放指针）"
-          >
-            <span className="text-slate-500">鼠标模式</span>
-            <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
-              {([
-                { value: true, label: "桌面绝对" },
-                { value: false, label: "极速原生" },
-              ] as const).map((m) => (
-                <button
-                  key={String(m.value)}
-                  type="button"
-                  onClick={() => updatePresetSafe({ ...preset, absoluteMouse: m.value })}
-                  className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
-                    preset.absoluteMouse === m.value
-                      ? "bg-sky-500/20 text-sky-300"
-                      : "text-slate-400 hover:text-slate-100"
-                  }`}
-                >
-                  {m.label}
-                </button>
-              ))}
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={preset.lowLatency}
+                  onChange={(e) => updatePresetSafe({ ...preset, lowLatency: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                极速低延迟
+              </label>
+
+              <label
+                className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer whitespace-nowrap"
+                title="开启后远程时显示本地硬件光标，网络波动丢包时鼠标依然顺滑移动不卡死"
+              >
+                <input
+                  type="checkbox"
+                  checked={preset.localCursor !== false}
+                  onChange={(e) => updatePresetSafe({ ...preset, localCursor: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                本地光标防卡顿
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px]">
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">分辨率策略</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                  {([
+                    {
+                      value: "follow_client" as ResolutionMode,
+                      label: localDisplayRes ? `跟随主控端 (${localDisplayRes.replace("x", "×")})` : "跟随主控端",
+                    },
+                    { value: "follow_host" as ResolutionMode, label: "跟随被控端" },
+                    { value: "fixed" as ResolutionMode, label: "固定分辨率" },
+                  ]).map((m) => {
+                    const selected =
+                      m.value === "fixed"
+                        ? preset.resolutionMode === "fixed" || preset.resolutionMode === "fit_window"
+                        : preset.resolutionMode === m.value;
+                    return (
+                      <button
+                        key={m.value}
+                        type="button"
+                        onClick={() => {
+                          if (m.value === "follow_client") {
+                            updatePresetSafe({
+                              ...preset,
+                              resolutionMode: "follow_client",
+                              resolution: localDisplayRes || preset.resolution,
+                            });
+                          } else if (m.value === "follow_host") {
+                            updatePresetSafe({
+                              ...preset,
+                              resolutionMode: "follow_host",
+                              streamApp: "Desktop",
+                            });
+                          } else {
+                            updatePresetSafe({ ...preset, resolutionMode: "fixed" });
+                          }
+                        }}
+                        className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
+                          selected
+                            ? "bg-sky-500/20 text-sky-300"
+                            : "text-slate-400 hover:text-slate-100"
+                        }`}
+                      >
+                        {m.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">显示模式</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                  {([
+                    { value: "windowed", label: "窗口" },
+                    { value: "borderless", label: "无边框全屏" },
+                    { value: "fullscreen", label: "独占全屏" },
+                  ] as const).map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      onClick={() => updatePresetSafe({ ...preset, displayMode: m.value })}
+                      className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
+                        preset.displayMode === m.value
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-slate-400 hover:text-slate-100"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">屏幕模式</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                  {([
+                    { value: "Virtual Display", label: "隐私扩展屏" },
+                    { value: "Desktop", label: "同步物理屏" },
+                  ] as const).map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      onClick={() => updatePresetSafe({ ...preset, streamApp: m.value })}
+                      className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
+                        preset.streamApp === m.value
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-slate-400 hover:text-slate-100"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">鼠标模式</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                  {([
+                    { value: true, label: "桌面绝对" },
+                    { value: false, label: "极速原生" },
+                  ] as const).map((m) => (
+                    <button
+                      key={String(m.value)}
+                      type="button"
+                      onClick={() => updatePresetSafe({ ...preset, absoluteMouse: m.value })}
+                      className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
+                        preset.absoluteMouse === m.value
+                          ? "bg-sky-500/20 text-sky-300"
+                          : "text-slate-400 hover:text-slate-100"
+                      }`}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* Device Grid */}
+      {/* Minimalist UU-style Device Grid */}
       {devices.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-edge bg-panel/60 p-12 text-center text-sm text-slate-400">
           暂无可见设备。在另一台电脑安装 SilkWarp 并登录同一个账号，即可自动出现在此处。
@@ -823,275 +891,192 @@ export function DevicesView({
           {devices.map((d) => {
             const isSelf = d.id === selfDeviceId;
             const isBusy = connectingId === d.id;
-            const lastQuality = streamQuality?.[d.id];
-            const qualityBadge = lastQuality ? QUALITY_BADGES[lastQuality.level] : undefined;
-            const statusLabel = !d.online
-              ? "离线"
-              : d.apollo_ready
-                ? "可一键远程"
-                : d.is_host
-                  ? "正在自动准备..."
-                  : "在线";
-            const statusStyle = !d.online
-              ? "bg-slate-800/80 text-slate-400 border-edge"
-              : d.apollo_ready
-                ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/35"
-                : "bg-amber-500/15 text-amber-300 border-amber-500/35";
+            const routeTag = shortRouteTag(d);
+            const thumb = thumbnails[d.id];
 
             return (
               <article
                 key={d.id}
-                className="min-w-0 rounded-2xl border border-edge bg-panel p-5 flex flex-col justify-between gap-4 hover:border-slate-600 transition-colors"
+                className="min-w-0 rounded-2xl border border-edge bg-panel overflow-hidden flex flex-col justify-between hover:border-slate-600 transition-colors"
               >
-                <div className="space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <h3 className="font-bold text-base text-slate-50 truncate">{d.name}</h3>
-                        {isSelf && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-edge shrink-0 whitespace-nowrap">
-                            本机
-                          </span>
-                        )}
-                        {d.has_access_password && (
-                          <span
-                            title="该主机已启用访问密码保护，连接时需输入密码或临时码"
-                            className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-500/35 shrink-0 whitespace-nowrap"
-                          >
-                            <Lock className="w-2.5 h-2.5 shrink-0" />
-                            需密码
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-xs text-slate-400 mt-0.5">
-                        {d.owner_username} · {d.mesh_ip}
-                      </div>
-                    </div>
-
-                    <span
-                      className={`inline-flex items-center gap-1 text-[11px] px-2.5 py-0.5 rounded-full font-medium border shrink-0 ${statusStyle}`}
-                    >
-                      {d.online ? <Wifi className="w-3 h-3" /> : <WifiOff className="w-3 h-3" />}
-                      {statusLabel}
+                {/* Clean Desktop Preview Canvas */}
+                {isSelf ? (
+                  <div className="relative h-32 w-full bg-gradient-to-br from-slate-900 via-obsidian to-slate-900/80 border-b border-edge/60 flex flex-col items-center justify-center gap-1 px-3">
+                    <Monitor className="w-6 h-6 text-sky-400/75" />
+                    <span className="text-xs font-semibold text-slate-300">当前本机</span>
+                    <span className="text-[10px] text-slate-500">
+                      {d.apollo_ready ? "受控高清通道已就绪" : "可在「本机受控」查看状态"}
                     </span>
                   </div>
-
-                  {/* On-demand desktop preview canvas */}
-                  {(() => {
-                    const thumb = thumbnails[d.id];
-                    if (isSelf) {
-                      return (
-                        <div className="relative h-28 w-full overflow-hidden rounded-xl border border-edge/70 bg-gradient-to-br from-slate-900/90 via-obsidian to-slate-900/70 flex flex-col items-center justify-center gap-1 text-center px-3">
-                          <Monitor className="w-5 h-5 text-sky-400/80" />
-                          <span className="text-[11px] font-semibold text-slate-300">当前本机设备</span>
-                          <span className="text-[10px] text-slate-500">
-                            {d.apollo_ready ? "受控高清通道已就绪" : "可在「本机受控」查看就绪状态"}
-                          </span>
-                        </div>
-                      );
-                    }
-                    if (!d.online) {
-                      return (
-                        <div className="relative h-28 w-full overflow-hidden rounded-xl border border-edge/60 bg-obsidian/70 flex flex-col items-center justify-center gap-1 text-center px-3">
-                          <WifiOff className="w-5 h-5 text-slate-600" />
-                          <span className="text-[11px] font-medium text-slate-400">主机当前离线</span>
-                          <span className="text-[10px] text-slate-500">
-                            {d.mac_address ? "支持点击下方「远程开机」唤醒" : "等待设备上线后可预览桌面"}
-                          </span>
-                        </div>
-                      );
-                    }
-                    return (
-                      <div
-                        className="group relative h-28 w-full overflow-hidden rounded-xl border border-edge/80 bg-obsidian/80 cursor-pointer"
-                        onDoubleClick={() => void handleConnect(d)}
-                        title="双击预览图可一键发起远程连接"
-                      >
-                        {thumb?.status === "ready" && thumb.dataUrl ? (
-                          <>
-                            <img
-                              src={thumb.dataUrl}
-                              alt={`${d.name} 桌面预览`}
-                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02] motion-reduce:transition-none"
-                            />
-                            <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2.5 py-1.5 text-[10px] text-slate-200">
-                              <span className="inline-flex items-center gap-1">
-                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-                                桌面实时快照
-                              </span>
-                              <span className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 text-sky-200 font-medium">
-                                双击连接
-                              </span>
-                            </div>
-                          </>
-                        ) : thumb?.status === "loading" ? (
-                          <div className="flex h-full w-full items-center justify-center gap-1.5 text-[11px] text-slate-400">
-                            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
-                            <span>正在获取桌面预览…</span>
-                          </div>
-                        ) : thumb?.error === "privacy_active" ? (
-                          <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
-                            <EyeOff className="w-4 h-4 text-amber-300" />
-                            <span className="text-[11px] font-medium text-amber-200">防窥隐私屏已开启</span>
-                            <span className="text-[10px] text-slate-500">已自动屏蔽卡片桌面预览</span>
-                          </div>
-                        ) : thumb?.error === "password_required" ? (
-                          <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
-                            <Lock className="w-4 h-4 text-amber-300/90" />
-                            <span className="text-[11px] font-medium text-slate-300">已启用访问密码保护</span>
-                            <span className="text-[10px] text-slate-500">连接验证密码后可查看桌面</span>
-                          </div>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void refreshThumbnail(d, true);
-                            }}
-                            className="flex h-full w-full flex-col items-center justify-center gap-1 text-slate-400 hover:text-sky-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
-                          >
-                            <MonitorPlay className="w-4 h-4 text-sky-400/80" />
-                            <span className="text-[11px] font-medium">点击加载桌面预览</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          aria-label={`刷新 ${d.name} 桌面预览`}
-                          title="刷新桌面快照（被控端 15 秒缓存防抖）"
-                          disabled={thumb?.status === "loading"}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void refreshThumbnail(d, true);
-                          }}
-                          className="absolute top-1.5 right-1.5 rounded-lg border border-white/15 bg-black/55 p-1 text-slate-200 hover:bg-black/75 hover:text-white transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                        >
-                          <RefreshCw className={`w-3 h-3 ${thumb?.status === "loading" ? "animate-spin" : ""}`} />
-                        </button>
+                ) : !d.online ? (
+                  <div className="relative h-32 w-full bg-obsidian/75 border-b border-edge/50 flex flex-col items-center justify-center gap-1 px-3">
+                    <WifiOff className="w-5 h-5 text-slate-600" />
+                    <span className="text-xs font-medium text-slate-400">主机离线</span>
+                    <span className="text-[10px] text-slate-500">
+                      {d.mac_address ? "支持远程开机唤醒" : "等待设备上线"}
+                    </span>
+                  </div>
+                ) : (
+                  <div
+                    className="group relative h-32 w-full bg-obsidian/90 border-b border-edge/60 cursor-pointer overflow-hidden"
+                    onDoubleClick={() => void handleConnect(d)}
+                    title="双击预览图立即远程连接"
+                  >
+                    {thumb?.status === "ready" && thumb.dataUrl ? (
+                      <>
+                        <img
+                          src={thumb.dataUrl}
+                          alt={`${d.name} 桌面预览`}
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02] motion-reduce:transition-none"
+                        />
+                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/75 to-transparent" />
+                      </>
+                    ) : thumb?.status === "loading" ? (
+                      <div className="flex h-full w-full items-center justify-center gap-1.5 text-[11px] text-slate-400">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                        <span>加载桌面快照…</span>
                       </div>
-                    );
-                  })()}
-
-                  <div className="rounded-xl bg-obsidian/70 border border-edge/70 p-3 space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between gap-2 text-slate-300">
-                      <span className="text-slate-400 flex items-center gap-1.5 shrink-0 whitespace-nowrap">
-                        <Cpu className="w-3.5 h-3.5 text-sky-400" /> 显卡
-                      </span>
-                      <span className="truncate min-w-0 text-right font-medium">{d.gpu || "检测中"}</span>
-                    </div>
-                    <div className="flex items-center justify-between text-slate-300">
-                      <span className="text-slate-400">网络链路</span>
-                      <span className="font-medium">
-                        {d.route_type === "lan_direct" ? (
-                          <span className="text-emerald-300">局域网直连</span>
-                        ) : d.route_type === "ipv6_direct" ? (
-                          <span className="text-sky-300">IPv6 直连</span>
-                        ) : d.route_type === "p2p" ? (
-                          <span className="text-emerald-300">极速直连</span>
-                        ) : d.route_type?.startsWith("relay") ? (
-                          <span className="text-amber-300">私有中继</span>
-                        ) : (
-                          d.route_type
-                        )}
-                        {d.latency_ms != null ? ` · ${d.latency_ms.toFixed(1)} ms` : ""}
-                      </span>
-                    </div>
-                    {lastQuality && qualityBadge && (
-                      <div
-                        className="flex items-center justify-between gap-2 text-slate-300"
-                        title={
-                          Array.isArray(lastQuality.reasons) && lastQuality.reasons.length > 0
-                            ? lastQuality.reasons.join("；")
-                            : undefined
-                        }
-                      >
-                        <span className="text-slate-400 shrink-0 whitespace-nowrap">上次远控</span>
-                        <span className="min-w-0 truncate text-right">
-                          <span className={`font-medium ${qualityBadge.className}`}>{qualityBadge.label}</span>
-                          <span className="text-slate-400"> · {formatQualityDetail(lastQuality)}</span>
-                        </span>
+                    ) : thumb?.error === "privacy_active" ? (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
+                        <EyeOff className="w-4 h-4 text-amber-300" />
+                        <span className="text-[11px] font-medium text-amber-200">防窥隐私屏已开启</span>
                       </div>
+                    ) : thumb?.error === "password_required" ? (
+                      <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
+                        <Lock className="w-4 h-4 text-amber-300/90" />
+                        <span className="text-[11px] font-medium text-slate-300">已启用访问密码</span>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void refreshThumbnail(d, true);
+                        }}
+                        className="flex h-full w-full flex-col items-center justify-center gap-1 text-slate-400 hover:text-sky-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                      >
+                        <MonitorPlay className="w-5 h-5 text-sky-400/75" />
+                        <span className="text-[11px]">双击连接 · 点击预览</span>
+                      </button>
                     )}
-                    {lastQuality && qualityBadge && lastQuality.level !== "good" && lastQuality.hint && (
-                      <p className="text-[11px] leading-relaxed text-amber-200/90">{lastQuality.hint}</p>
+
+                    <span
+                      className={`pointer-events-none absolute bottom-2 left-2.5 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${routeTag.tone}`}
+                    >
+                      <Wifi className="w-2.5 h-2.5" />
+                      {routeTag.text}
+                    </span>
+
+                    <button
+                      type="button"
+                      aria-label={`刷新 ${d.name} 桌面预览`}
+                      title="刷新桌面快照"
+                      disabled={thumb?.status === "loading"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void refreshThumbnail(d, true);
+                      }}
+                      className="absolute top-2 right-2 rounded-lg border border-white/15 bg-black/55 p-1 text-slate-200 hover:bg-black/80 hover:text-white transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${thumb?.status === "loading" ? "animate-spin" : ""}`} />
+                    </button>
+                  </div>
+                )}
+
+                {/* Minimal Card Footer: Name + Primary Action + Transfer/Detail */}
+                <div className="p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          !d.online ? "bg-slate-600" : d.apollo_ready ? "bg-emerald-400" : "bg-amber-400"
+                        }`}
+                      />
+                      <h3 className="font-bold text-sm text-slate-50 truncate">{d.name}</h3>
+                      {isSelf && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-edge shrink-0">
+                          本机
+                        </span>
+                      )}
+                      {d.has_access_password && (
+                        <span title="需要访问密码" className="text-amber-300/90 shrink-0">
+                          <Lock className="w-3 h-3" />
+                        </span>
+                      )}
+                    </div>
+
+                    {(!d.online || isSelf) && (
+                      <span className={`text-[10px] px-2 py-0.5 rounded-full border shrink-0 ${routeTag.tone}`}>
+                        {routeTag.text}
+                      </span>
                     )}
                   </div>
-                </div>
 
-                <div className="space-y-2.5">
-                  <button
-                    type="button"
-                    disabled={!d.online || isSelf || isBusy}
-                    onClick={() => void handleConnect(d)}
-                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-4 py-2.5 text-sm font-bold text-slate-950 hover:opacity-95 transition-opacity disabled:opacity-40"
-                  >
-                    {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <MonitorPlay className="w-4 h-4" />}
-                    {isSelf ? "当前本机" : isBusy ? "正在极速连接..." : "立即远程"}
-                  </button>
-
-                  <div className="flex flex-wrap items-center justify-between gap-1.5">
-                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                      {d.mac_address && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void onWake(d)
-                              .then(() => notify(`已向 ${d.name} 发送远程开机指令`))
-                              .catch((e) => notify(e.message))
-                          }
-                          className="inline-flex items-center gap-1 rounded-lg border border-edge bg-panelHover px-2.5 py-1 text-[11px] text-slate-200 hover:border-emerald-500/40 whitespace-nowrap shrink-0"
-                        >
-                          <Power className="w-3 h-3 text-emerald-400 shrink-0" />
-                          远程开机
-                        </button>
-                      )}
-                      {d.rustdesk_id && !isSelf && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void runConnectAction("rustdesk", d)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40 whitespace-nowrap shrink-0"
-                          title="使用轻量办公模式操控桌面（0ms 本地光标，支持锁屏与系统弹窗）"
-                        >
-                          <MousePointer2 className="w-3 h-3 shrink-0" />
-                          轻办公模式
-                        </button>
-                      )}
-                      {d.online && !isSelf && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void openTransferModal(d)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-200 hover:bg-sky-500/20 disabled:opacity-40 whitespace-nowrap shrink-0"
-                          title="无需打开远程桌面，直接浏览、上传、下载对方电脑文件"
-                        >
-                          <Upload className="w-3 h-3 shrink-0" />
-                          传文件
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1 ml-auto shrink-0">
+                  <div className="flex items-center gap-2">
+                    {isSelf ? (
                       <button
                         type="button"
-                        aria-label="编辑设备"
-                        onClick={() => openEdit(d)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-panelHover"
+                        disabled
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-edge bg-panelHover/60 px-3 py-2 text-xs font-semibold text-slate-400"
                       >
-                        <Edit3 className="w-3.5 h-3.5" />
+                        当前本机
                       </button>
+                    ) : d.online ? (
                       <button
                         type="button"
-                        aria-label="删除设备"
-                        onClick={() => handleDeleteDeviceClick(d)}
-                        className={`rounded-lg whitespace-nowrap shrink-0 transition-colors ${
-                          confirmDeleteDeviceId === d.id
-                            ? "border border-red-400/60 bg-red-500/25 px-2 py-1 text-[10px] font-semibold text-red-100"
-                            : "p-1.5 text-slate-400 hover:text-red-300 hover:bg-red-500/10"
-                        }`}
+                        disabled={isBusy}
+                        onClick={() => void handleConnect(d)}
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-3 py-2 text-xs font-bold text-slate-950 hover:opacity-95 transition-opacity disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
                       >
-                        {confirmDeleteDeviceId === d.id ? "确认删除?" : <Trash2 className="w-3.5 h-3.5" />}
+                        {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MonitorPlay className="w-3.5 h-3.5" />}
+                        {isBusy ? "连接中..." : "立即远程"}
                       </button>
-                    </div>
+                    ) : d.mac_address ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void onWake(d)
+                            .then(() => notify(`已向 ${d.name} 发送远程开机指令`))
+                            .catch((e) => notify(e.message))
+                        }
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-bold text-emerald-200 hover:bg-emerald-500/25 transition-colors"
+                      >
+                        <Power className="w-3.5 h-3.5" />
+                        远程开机
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl border border-edge bg-panelHover/50 px-3 py-2 text-xs font-semibold text-slate-500"
+                      >
+                        设备离线
+                      </button>
+                    )}
+
+                    {d.online && !isSelf && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void openTransferModal(d)}
+                        title="极速文件传输"
+                        className="inline-flex items-center gap-1 rounded-xl border border-edge bg-panelHover px-2.5 py-2 text-xs font-medium text-slate-200 hover:border-sky-500/45 hover:text-white transition-colors disabled:opacity-40"
+                      >
+                        <Upload className="w-3.5 h-3.5 text-sky-400" />
+                        <span>传文件</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      aria-label={`查看 ${d.name} 详情`}
+                      title="设备详情、硬件参数与更多操作"
+                      onClick={() => setDetailTarget(d)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-edge bg-panelHover px-2.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-500 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                    >
+                      <Info className="w-3.5 h-3.5" />
+                      <span>详情</span>
+                    </button>
                   </div>
                 </div>
               </article>
@@ -1448,6 +1433,169 @@ export function DevicesView({
           </div>
         </div>
       )}
+
+      {/* Device Detail Modal */}
+      {detailTarget && (() => {
+        const d = devices.find((item) => item.id === detailTarget.id) || detailTarget;
+        const isSelf = d.id === selfDeviceId;
+        const isBusy = connectingId === d.id;
+        const lastQuality = streamQuality?.[d.id];
+        const qualityBadge = lastQuality ? QUALITY_BADGES[lastQuality.level] : undefined;
+        return (
+          <div
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+            onClick={() => setDetailTarget(null)}
+          >
+            <div
+              className="w-full max-w-lg rounded-2xl border border-edge bg-panel p-5 space-y-4 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2">
+                    <h3 className="font-bold text-base text-slate-50 truncate">{d.name}</h3>
+                    {isSelf && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-edge">
+                        本机
+                      </span>
+                    )}
+                    {d.has_access_password && (
+                      <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-500/35">
+                        <Lock className="w-2.5 h-2.5" /> 需密码
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs text-slate-400 mt-0.5">
+                    {d.owner_username} · {d.mesh_ip}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  aria-label="关闭设备详情"
+                  onClick={() => setDetailTarget(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-panelHover hover:text-slate-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="rounded-xl border border-edge/80 bg-obsidian/70 p-3.5 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400 shrink-0">网络链路</span>
+                  <span className="font-medium text-right">
+                    {d.route_type === "lan_direct" ? (
+                      <span className="text-emerald-300">局域网直连</span>
+                    ) : d.route_type === "ipv6_direct" ? (
+                      <span className="text-sky-300">IPv6 直连</span>
+                    ) : d.route_type === "p2p" ? (
+                      <span className="text-emerald-300">极速直连</span>
+                    ) : d.route_type?.startsWith("relay") ? (
+                      <span className="text-amber-300">私有中继</span>
+                    ) : (
+                      d.route_type || "-"
+                    )}
+                    {d.latency_ms != null ? ` · ${d.latency_ms.toFixed(1)} ms` : ""}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400 flex items-center gap-1 shrink-0">
+                    <Cpu className="w-3.5 h-3.5 text-sky-400" /> 显卡
+                  </span>
+                  <span className="text-slate-200 truncate text-right font-medium">{d.gpu || "检测中"}</span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400 shrink-0">处理器</span>
+                  <span className="text-slate-200 truncate text-right">{d.cpu || "-"}</span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400 shrink-0">唤醒网卡 MAC</span>
+                  <span className="font-mono text-slate-200">{d.mac_address || "未登记"}</span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400 shrink-0">可见范围</span>
+                  <span className="text-slate-200">{d.visibility === "private" ? "仅自己可见" : "团队可见"}</span>
+                </div>
+                {lastQuality && qualityBadge && (
+                  <div className="pt-2 border-t border-edge/60 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-slate-400 shrink-0">上次远控</span>
+                      <span className="text-right">
+                        <span className={`font-semibold ${qualityBadge.className}`}>{qualityBadge.label}</span>
+                        <span className="text-slate-400"> · {formatQualityDetail(lastQuality)}</span>
+                      </span>
+                    </div>
+                    {lastQuality.level !== "good" && lastQuality.hint && (
+                      <p className="text-[11px] leading-relaxed text-amber-200/90">{lastQuality.hint}</p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  {d.mac_address && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void onWake(d)
+                          .then(() => notify(`已向 ${d.name} 发送远程开机指令`))
+                          .catch((e) => notify(e.message))
+                      }
+                      className="inline-flex items-center gap-1 rounded-xl border border-edge bg-panelHover px-3 py-1.5 text-xs text-slate-200 hover:border-emerald-500/40"
+                    >
+                      <Power className="w-3.5 h-3.5 text-emerald-400" />
+                      远程开机
+                    </button>
+                  )}
+                  {d.rustdesk_id && !isSelf && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => {
+                        setDetailTarget(null);
+                        void runConnectAction("rustdesk", d);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/20 disabled:opacity-40"
+                    >
+                      <MousePointer2 className="w-3.5 h-3.5" />
+                      轻办公模式
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDetailTarget(null);
+                      openEdit(d);
+                    }}
+                    className="inline-flex items-center gap-1 rounded-xl border border-edge bg-panelHover px-3 py-1.5 text-xs text-slate-200 hover:text-white"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    编辑
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (confirmDeleteDeviceId === d.id) {
+                      setDetailTarget(null);
+                    }
+                    handleDeleteDeviceClick(d);
+                  }}
+                  className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
+                    confirmDeleteDeviceId === d.id
+                      ? "border-red-400/70 bg-red-500/25 text-red-100"
+                      : "border-red-500/30 bg-red-500/10 text-red-200 hover:bg-red-500/20"
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  {confirmDeleteDeviceId === d.id ? "确认删除?" : "移除设备"}
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Edit Device Modal */}
       {editTarget && (

@@ -120,6 +120,8 @@ const api = {
     ipcRenderer.invoke("session:toggleFullscreen"),
   toggleSessionMouseMode: (absolute?: boolean): Promise<ActiveSessionState | null> =>
     ipcRenderer.invoke("session:toggleMouseMode", absolute),
+  toggleSessionLocalCursor: (enabled?: boolean): Promise<ActiveSessionState | null> =>
+    ipcRenderer.invoke("session:toggleLocalCursor", enabled),
   sendSessionHotkey: (action: SessionHotkeyAction): Promise<void> =>
     ipcRenderer.invoke("session:sendHotkey", action),
   focusSessionRemote: (): Promise<void> => ipcRenderer.invoke("session:focusRemote"),

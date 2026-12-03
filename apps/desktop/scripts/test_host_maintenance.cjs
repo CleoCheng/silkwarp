@@ -14,6 +14,7 @@ const {
   buildEasyTierBootTaskXml,
   computePairPollDelayMs,
   enrichDevicesWithEasyTierPeers,
+  filterPhysicalGpuNames,
   parseFirewallRulesFromRegQuery,
   parseUuRemoteFromTasklist,
   serializeStateIfChanged,
@@ -220,4 +221,24 @@ test("easytier-node.toml.example & easytier-relay-r720.toml.example: enforce pur
   assert.match(relayText, /multi_thread_count\s*=\s*4/);
   assert.match(relayText, /disable_tcp_hole_punching\s*=\s*true/);
   assert.ok(relayText.indexOf('"udp://0.0.0.0:11011"') < relayText.indexOf('"tcp://0.0.0.0:11011"'));
+});
+
+test("filterPhysicalGpuNames: strips virtual display drivers while keeping real GPUs and safe fallback", () => {
+  assert.equal(
+    filterPhysicalGpuNames(
+      "OrayIddDriver Device / GameViewer Virtual Display Adapter / SudoMaker Virtual Display / NVIDIA GeForce RTX 4070 Ti SUPER",
+    ),
+    "NVIDIA GeForce RTX 4070 Ti SUPER",
+  );
+  assert.equal(
+    filterPhysicalGpuNames(
+      "Intel(R) UHD Graphics / Parsec Virtual Display Adapter / NVIDIA GeForce RTX 4060 / Intel(R) UHD Graphics",
+    ),
+    "Intel(R) UHD Graphics / NVIDIA GeForce RTX 4060",
+  );
+  assert.equal(
+    filterPhysicalGpuNames("GameViewer Virtual Display Adapter / SudoMaker Virtual Display"),
+    "GameViewer Virtual Display Adapter / SudoMaker Virtual Display",
+  );
+  assert.equal(filterPhysicalGpuNames(""), "");
 });

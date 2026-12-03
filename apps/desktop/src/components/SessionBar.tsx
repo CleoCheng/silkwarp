@@ -826,6 +826,7 @@ export function SessionBar() {
   const cappedByRelay =
     state.effectivePreset.bitrateMbps < preset.bitrateMbps ||
     state.effectivePreset.fps < preset.fps;
+  const netWarn = state.networkStatus && state.networkStatus.level !== "good" ? state.networkStatus : null;
 
   const statusDot = state.reconnecting ? (
     <span className={`h-2 w-2 rounded-full ${pulse ? "bg-amber-300" : "bg-amber-500/40"} transition-colors`} />
@@ -846,7 +847,7 @@ export function SessionBar() {
           className={`relative flex h-[48px] w-[48px] flex-col items-center justify-center rounded-full border transition-all duration-200 ${
             dragActive
               ? "scale-110 border-sky-400 bg-sky-500/35 ring-2 ring-sky-400/70"
-              : state.reconnecting
+              : state.reconnecting || netWarn
                 ? "border-amber-400/75 bg-gradient-to-b from-[#20263a]/96 to-[#101522]/96 shadow-[0_8px_22px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.16)]"
                 : "border-sky-400/55 bg-gradient-to-b from-[#162238]/96 to-[#0b111e]/96 shadow-[0_8px_22px_rgba(0,0,0,0.62),inset_0_1px_0_rgba(255,255,255,0.18)] hover:border-sky-300/90 hover:shadow-[0_10px_26px_rgba(14,165,233,0.28)]"
           } ${bubbleDragging ? "scale-105 cursor-grabbing" : "cursor-pointer hover:scale-105"} ${
@@ -911,6 +912,18 @@ export function SessionBar() {
               {lossTag}
             </span>
           </span>
+
+          {netWarn && !state.canUpgradeRoute && (
+            <button
+              type="button"
+              onClick={toggleExpanded}
+              title={`${netWarn.label}：${netWarn.detail || "本地光标正常移动"}（点击可调整码率或抗限速）`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/45 bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-100 hover:bg-amber-500/25 transition-colors"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-300" />
+              <span>{netWarn.label}</span>
+            </button>
+          )}
 
           {state.canUpgradeRoute ? (
             <button
@@ -1135,6 +1148,29 @@ export function SessionBar() {
               }`}
             >
               {actionBanner.text}
+            </div>
+          </div>
+        )}
+
+        {netWarn && !state.canUpgradeRoute && (
+          <div className="px-3 pt-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-100">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <Wifi className="h-3 w-3 shrink-0 text-amber-300" />
+                <span className="truncate" title={netWarn.detail}>
+                  <strong className="font-semibold">{netWarn.label}</strong>
+                  {netWarn.detail ? ` · ${netWarn.detail}` : ""}
+                </span>
+              </span>
+              {preset.bitrateMbps > 12 && (
+                <button
+                  type="button"
+                  onClick={() => patchOptions({ bitrateMbps: 12 })}
+                  className="shrink-0 rounded-md border border-amber-400/45 bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30"
+                >
+                  一键稳流 12M
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1476,6 +1512,20 @@ export function SessionBar() {
               onChange={(yuv444) => patchOptions({ yuv444 })}
               label="原彩文本 4:4:4"
               hint="代码/文字锐利原彩（需双方硬件支持，中继/丢包自动切回 4:2:0）"
+            />
+
+            <Toggle
+              checked={preset.localCursor !== false}
+              disabled={!preset.absoluteMouse}
+              onChange={(localCursor) =>
+                void bridge.toggleSessionLocalCursor(localCursor).then(applySession).catch(reportSessionError)
+              }
+              label="流畅本地光标（丢包不卡）"
+              hint={
+                preset.absoluteMouse
+                  ? "网络延迟丢包时本地光标照常顺滑移动，不卡死（零断流切换）"
+                  : "仅在「桌面绝对」鼠标模式下生效"
+              }
             />
 
             <div>

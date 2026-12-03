@@ -134,6 +134,13 @@ function buildPreviewSession(device: DeviceInfo): ActiveSessionState {
       packetSize: 1392,
       vsyncPacing: true,
       networkWarnings: 0,
+      localCursorShown: true,
+    },
+    localCursorActive: true,
+    networkStatus: {
+      level: "mild",
+      label: "网络略有波动",
+      detail: "已开启平滑缓冲，本地光标不受影响",
     },
     canUpgradeRoute: true,
     linkHint: "已打通 P2P 直连，点击可升档至 120FPS · 35Mbps",
@@ -254,7 +261,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.9.0",
+  appVersion: "3.10.0",
   authenticated: false,
   user: null,
   bootstrap: null,
@@ -279,6 +286,7 @@ let previewState: AppRuntimeState = {
       lowLatency: true,
       adaptiveRelayCap: true,
       absoluteMouse: true,
+      localCursor: true,
       showPerfOverlay: false,
       captureSystemKeys: "fullscreen",
       packetSize: "auto",
@@ -661,6 +669,23 @@ const previewFallback: SilkWarpBridge = {
       ...previewSessionState,
       preset: { ...previewSessionState.preset, absoluteMouse: nextAbsolute },
       effectivePreset: { ...previewSessionState.effectivePreset, absoluteMouse: nextAbsolute },
+      localCursorActive: nextAbsolute ? previewSessionState.preset.localCursor !== false : false,
+    };
+    previewState = {
+      ...previewState,
+      settings: { ...previewState.settings, preset: previewSessionState.preset },
+    };
+    return previewSessionState;
+  },
+  toggleSessionLocalCursor: async (enabled?: boolean) => {
+    if (!previewSessionState) return null;
+    const cur = previewSessionState.preset.localCursor !== false;
+    const nextVal = typeof enabled === "boolean" ? enabled : !cur;
+    previewSessionState = {
+      ...previewSessionState,
+      preset: { ...previewSessionState.preset, localCursor: nextVal },
+      effectivePreset: { ...previewSessionState.effectivePreset, localCursor: nextVal },
+      localCursorActive: previewSessionState.preset.absoluteMouse ? nextVal : false,
     };
     previewState = {
       ...previewState,

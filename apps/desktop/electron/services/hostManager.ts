@@ -25,6 +25,7 @@ import {
   bootTaskNeedsPriorityUpgrade,
   buildAutoStartTaskXml,
   buildEasyTierBootTaskXml,
+  filterPhysicalGpuNames,
   parseFirewallRulesFromRegQuery,
   parseScheduledTaskSettings,
   parseTaskPriorityFromXml,
@@ -286,6 +287,8 @@ async function checkFirewallConfigured(forceRefresh = false): Promise<boolean> {
   }
 }
 
+export { filterPhysicalGpuNames };
+
 async function fetchStaticHardware(
   forceRefresh = false,
 ): Promise<{ cpu: string; gpu: string; uuGpuDetected: boolean }> {
@@ -319,9 +322,10 @@ $cpuName = (Get-CimInstance Win32_Processor | Select-Object -First 1 -ExpandProp
         { timeout: 15000, windowsHide: true },
       );
       const parsed = JSON.parse(stdout.trim()) as { cpu?: string; gpu?: string; uuGpu?: boolean };
+      const rawGpu = parsed.gpu?.trim() || "";
       const result = {
         cpu: parsed.cpu?.trim() || fallbackCpu,
-        gpu: parsed.gpu?.trim() || "",
+        gpu: filterPhysicalGpuNames(rawGpu),
         uuGpuDetected: Boolean(parsed.uuGpu),
       };
       staticHwCache = { ...result, resolved: Boolean(result.gpu || parsed.cpu), updatedAt: Date.now() };

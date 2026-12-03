@@ -341,18 +341,23 @@ export interface LiveDiagnosticsSnapshot {
   softwareDecoder: boolean;
   activeCodec: string;
   networkWarnings: number;
+  lastWarningAt?: number;
+  localCursorShown: boolean;
 }
 
 /**
  * Lightweight real-time stderr observer for a running Moonlight session.
- * Surfaces active hardware/software decoder choice and live network warnings
- * without polling or adding IPC noise unless a displayed field changes.
+ * Surfaces active hardware/software decoder choice, local-cursor toggle state,
+ * and live network warnings without polling or adding IPC noise unless a
+ * displayed field changes.
  */
 export class LiveStreamDiagnosticsParser {
   private decoderName = "硬解自动";
   private softwareDecoder = false;
   private activeCodec: string;
   private networkWarnings = 0;
+  private lastWarningAt = 0;
+  private localCursorShown = false;
 
   constructor(initialCodec = "HEVC") {
     this.activeCodec = initialCodec;
@@ -414,6 +419,12 @@ export class LiveStreamDiagnosticsParser {
 
     if (/Slow connection to PC|Poor connection to PC|Reduce your bitrate/i.test(text)) {
       this.networkWarnings += 1;
+      this.lastWarningAt = Date.now();
+      changed = true;
+    }
+
+    if (/Detected show mouse combo/i.test(text)) {
+      this.localCursorShown = !this.localCursorShown;
       changed = true;
     }
 
@@ -426,6 +437,8 @@ export class LiveStreamDiagnosticsParser {
       softwareDecoder: this.softwareDecoder,
       activeCodec: this.activeCodec,
       networkWarnings: this.networkWarnings,
+      ...(this.lastWarningAt > 0 ? { lastWarningAt: this.lastWarningAt } : {}),
+      localCursorShown: this.localCursorShown,
     };
   }
 }

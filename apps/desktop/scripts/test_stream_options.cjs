@@ -37,6 +37,7 @@ test("normalizeStreamPreset: undefined returns the full default preset", () => {
   assert.equal(DEFAULT_STREAM_PRESET.bitrateMbps, 20);
   assert.equal(DEFAULT_STREAM_PRESET.muteHostAudio, true);
   assert.equal(DEFAULT_STREAM_PRESET.lowLatency, true);
+  assert.equal(DEFAULT_STREAM_PRESET.localCursor, true);
   assert.equal(DEFAULT_STREAM_PRESET.streamApp, "Virtual Display");
   assert.equal(DEFAULT_STREAM_PRESET.yuv444, false);
   assert.equal(DEFAULT_STREAM_PRESET.packetSize, "auto");
@@ -78,6 +79,8 @@ test("normalizeStreamPreset: clamps and falls back on invalid values", () => {
   assert.equal(normalizeStreamPreset({ packetSize: 1100 }).packetSize, 1100);
   assert.equal(normalizeStreamPreset({ muteHostAudio: "yes" }).muteHostAudio, true);
   assert.equal(normalizeStreamPreset({ lowLatency: 0 }).lowLatency, true);
+  assert.equal(normalizeStreamPreset({ localCursor: false }).localCursor, false);
+  assert.equal(normalizeStreamPreset({ localCursor: "no" }).localCursor, true);
   assert.equal(normalizeStreamPreset({ showPerfOverlay: true }).showPerfOverlay, true);
   assert.equal(normalizeStreamPreset({ fullscreenHotkey: "alt_enter" }).fullscreenHotkey, "alt_enter");
   assert.equal(normalizeStreamPreset({ fullscreenHotkey: "ctrl_shift_f11" }).fullscreenHotkey, "ctrl_shift_f11");

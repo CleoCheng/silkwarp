@@ -1,9 +1,13 @@
 /**
- * Pure Moonlight portable INI optimization helpers.
+ * Pure Moonlight portable INI optimization & certificate persistence helpers.
  *
  * IMPORTANT: this module must not import `electron` so that Node unit tests
  * can import the compiled CommonJS module directly.
  */
+
+import fs from "node:fs";
+import path from "node:path";
+import { parseMoonlightIniCredentials } from "./apolloPermissions";
 
 export const MOONLIGHT_FAST_CONNECT_DEFAULTS = {
   confwarnings: "false",
@@ -118,4 +122,54 @@ export function optimizeMoonlightIni(
 
   const nextContent = outLines.join(eol) + (hadTrailingNewline || raw.length === 0 ? eol : "");
   return { content: nextContent, changed: true };
+}
+
+/**
+ * Mirrors valid Moonlight pairing credentials to `backupPath` (0600) or
+ * restores them into a fresh/empty `activeIniPath` from `backupPath` /
+ * `extraRestoreSources` with fast-connect defaults applied.
+ */
+export function syncMoonlightCertFiles(
+  activeIniPath: string,
+  backupPath: string | null,
+  extraRestoreSources: string[] = [],
+): boolean {
+  if (!activeIniPath) return false;
+  try {
+    const activeRaw = fs.existsSync(activeIniPath) ? fs.readFileSync(activeIniPath, "utf-8") : "";
+    const activeCreds = activeRaw ? parseMoonlightIniCredentials(activeRaw) : null;
+
+    if (activeCreds && backupPath) {
+      const existingBackup = fs.existsSync(backupPath) ? fs.readFileSync(backupPath, "utf-8") : "";
+      if (existingBackup !== activeRaw) {
+        fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+        fs.writeFileSync(backupPath, activeRaw, { encoding: "utf-8", mode: 0o600 });
+      }
+      return true;
+    }
+
+    if (!activeCreds) {
+      const activeResolved = path.resolve(activeIniPath).toLowerCase();
+      const restoreSources = [backupPath || "", ...extraRestoreSources].filter(
+        (p) => p && path.resolve(p).toLowerCase() !== activeResolved,
+      );
+
+      for (const src of restoreSources) {
+        if (!fs.existsSync(src)) continue;
+        const srcRaw = fs.readFileSync(src, "utf-8");
+        if (!parseMoonlightIniCredentials(srcRaw)) continue;
+        const optimized = optimizeMoonlightIni(srcRaw);
+        fs.mkdirSync(path.dirname(activeIniPath), { recursive: true });
+        fs.writeFileSync(activeIniPath, optimized.content, "utf-8");
+        if (backupPath && path.resolve(src).toLowerCase() !== path.resolve(backupPath).toLowerCase()) {
+          fs.mkdirSync(path.dirname(backupPath), { recursive: true });
+          fs.writeFileSync(backupPath, optimized.content, { encoding: "utf-8", mode: 0o600 });
+        }
+        return true;
+      }
+    }
+  } catch {
+    // Best-effort backup/restore; never block streaming.
+  }
+  return false;
 }

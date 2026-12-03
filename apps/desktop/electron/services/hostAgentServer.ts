@@ -75,6 +75,7 @@ export interface HostAgentHandlers {
   getLanIps?: () => string[];
   getIpv6Ips?: () => string[];
   getThumbnail?: () => Promise<{ ok: boolean; jpegBase64?: string; width?: number; height?: number; capturedAt?: number; error?: string }>;
+  submitPairPin?: (pin: string, clientName: string) => Promise<{ ok: boolean; message: string; error?: string }>;
   listDisplays: () => Promise<DisplayMonitorInfo[]>;
   selectDisplay: (displayId: string) => Promise<{
     ok: boolean;
@@ -330,6 +331,27 @@ export class HostAgentServer {
 
   private async handleAuthenticatedRoute(ctx: HostAgentExtraRouteContext): Promise<boolean> {
     const { method, pathname, sendJson } = ctx;
+
+    if (method === "POST" && pathname === "/api/agent/pair") {
+      if (!this.handlers.submitPairPin) {
+        sendJson(404, { ok: false, error: "pair_unsupported" });
+        return true;
+      }
+      const body = await ctx.readJsonBody();
+      const pin = typeof body.pin === "string" ? body.pin.trim() : "";
+      const clientName = typeof body.clientName === "string" ? body.clientName.trim() : "";
+      if (!/^\d{4}$/.test(pin)) {
+        sendJson(400, { ok: false, error: "invalid_pin" });
+        return true;
+      }
+      const result = await this.handlers.submitPairPin(pin, clientName || "SilkWarp");
+      if (!result.ok && result.error === "auto_pair_disabled") {
+        sendJson(403, result);
+        return true;
+      }
+      sendJson(result.ok ? 200 : 500, result);
+      return true;
+    }
 
     if (method === "GET" && pathname === "/api/agent/thumbnail") {
       if (!this.handlers.getThumbnail) {

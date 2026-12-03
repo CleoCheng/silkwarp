@@ -318,6 +318,17 @@ namespace SilkWarpWinHelper
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassNameW(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
     }
 
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), ClassInterface(ClassInterfaceType.None)]
@@ -1311,7 +1322,100 @@ namespace SilkWarpWinHelper
             if (action == "PERF") return 0x53; // S
             if (action == "MOUSE") return 0x5A; // Z
             if (action == "MOUSE_MODE") return 0x4D; // M
+            if (action == "SHOW_CURSOR") return 0x43; // C
             return 0;
+        }
+
+        private const uint GwOwner = 4u;
+
+        private static bool IsSdlWindowClass(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            try
+            {
+                StringBuilder sb = new StringBuilder(64);
+                int len = Win32Native.GetClassNameW(hwnd, sb, sb.Capacity);
+                if (len <= 0) return false;
+                string cls = sb.ToString();
+                return string.Equals(cls, "SDL_app", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Finds the actual Moonlight SDL2 stream window (`SDL_app`) for `targetPid`,
+        /// preventing `Process.MainWindowHandle` from latching onto Qt's hidden/transient
+        /// launcher window (which previously broke both floating-bar anchoring and branding).
+        /// </summary>
+        private static IntPtr FindBestStreamWindow(int targetPid, out bool isSdl)
+        {
+            IntPtr bestHwnd = IntPtr.Zero;
+            long bestScore = -1L;
+            bool bestIsSdl = false;
+            uint wantPid = (uint)targetPid;
+
+            Win32Native.EnumWindowsProc cb = delegate(IntPtr h, IntPtr lParam)
+            {
+                uint pid;
+                Win32Native.GetWindowThreadProcessId(h, out pid);
+                if (pid != wantPid) return true;
+                if (Win32Native.GetWindow(h, GwOwner) != IntPtr.Zero) return true;
+
+                bool visible = Win32Native.IsWindowVisible(h);
+                bool iconic = Win32Native.IsIconic(h);
+                if (!visible && !iconic) return true;
+
+                bool sdl = IsSdlWindowClass(h);
+                Win32Native.RECT r;
+                long area = 0L;
+                if (Win32Native.GetWindowRect(h, out r))
+                {
+                    long w = Math.Max(0, r.Right - r.Left);
+                    long ht = Math.Max(0, r.Bottom - r.Top);
+                    if (!iconic && !sdl && (w < 200 || ht < 150)) return true;
+                    area = w * ht;
+                }
+
+                long score;
+                if (sdl && visible && !iconic)
+                {
+                    score = 2000000000L + area;
+                }
+                else if (sdl && iconic)
+                {
+                    score = 1000000000L;
+                }
+                else if (visible && !iconic)
+                {
+                    score = 100000000L + area;
+                }
+                else
+                {
+                    score = 10000000L;
+                }
+
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestHwnd = h;
+                    bestIsSdl = sdl;
+                }
+                return true;
+            };
+
+            try
+            {
+                Win32Native.EnumWindows(cb, IntPtr.Zero);
+            }
+            catch
+            {
+            }
+
+            isSdl = bestIsSdl;
+            return bestHwnd;
         }
 
         public static int RunTrack(string[] args)
@@ -1367,18 +1471,15 @@ namespace SilkWarpWinHelper
                 }
             }
 
+            // Native app icons are embedded directly into SilkWarp.exe & Moonlight.exe
+            // resources at pack time (`after_pack.cjs` / rcedit). Avoid sending a
+            // cross-process LoadImageW HICON via WM_SETICON, which Windows 11 Taskbar
+            // cannot dereference across processes and renders as a blank white icon.
             IntPtr hSmallIcon = IntPtr.Zero;
             IntPtr hBigIcon = IntPtr.Zero;
-            if (!string.IsNullOrEmpty(iconPath) && File.Exists(iconPath))
+            if (!string.IsNullOrEmpty(iconPath))
             {
-                try
-                {
-                    hSmallIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, 16, 16, LrLoadFromFile);
-                    hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, 32, 32, LrLoadFromFile);
-                }
-                catch
-                {
-                }
+                // Accepted for CLI backward compatibility; icon comes natively from PE resource.
             }
 
             try
@@ -1397,6 +1498,8 @@ namespace SilkWarpWinHelper
             int lastClientX = 0, lastClientY = 0, lastClientW = 0, lastClientH = 0;
             bool lastVisible = false, lastMinimized = false, lastForeground = false, lastFullscreen = false;
             IntPtr cachedHwnd = IntPtr.Zero;
+            bool cachedIsSdl = false;
+            long lastScanMs = 0L;
             bool exited = false;
             DateTime eofSince = DateTime.MinValue;
             IntPtr lastTitleHwnd = IntPtr.Zero;
@@ -1426,6 +1529,7 @@ namespace SilkWarpWinHelper
             {
                 while (!exited)
                 {
+                    long loopNowMs = (Stopwatch.GetTimestamp() * 1000L) / Stopwatch.Frequency;
                     IntPtr hwnd = cachedHwnd;
                     try
                     {
@@ -1436,11 +1540,39 @@ namespace SilkWarpWinHelper
                             EmitJson("{\"type\":\"exit\"}");
                             break;
                         }
-                        if (hwnd == IntPtr.Zero || !Win32Native.IsWindow(hwnd) || (!hasLastRect && !Win32Native.IsWindowVisible(hwnd)))
+                        bool cachedValid = hwnd != IntPtr.Zero && Win32Native.IsWindow(hwnd);
+                        bool cachedHiddenNotIconic = cachedValid && !Win32Native.IsWindowVisible(hwnd) && !Win32Native.IsIconic(hwnd);
+                        bool needSdlUpgrade = !cachedIsSdl && (loopNowMs - lastScanMs >= 300L);
+                        if (!cachedValid || cachedHiddenNotIconic || needSdlUpgrade)
                         {
-                            targetProc.Refresh();
-                            hwnd = targetProc.MainWindowHandle;
-                            cachedHwnd = hwnd;
+                            lastScanMs = loopNowMs;
+                            bool foundIsSdl;
+                            IntPtr found = FindBestStreamWindow(targetPid, out foundIsSdl);
+                            if (found == IntPtr.Zero && !cachedValid)
+                            {
+                                targetProc.Refresh();
+                                found = targetProc.MainWindowHandle;
+                                foundIsSdl = IsSdlWindowClass(found);
+                            }
+                            if (found != IntPtr.Zero)
+                            {
+                                if (found != cachedHwnd)
+                                {
+                                    cachedHwnd = found;
+                                    cachedIsSdl = foundIsSdl;
+                                    hasLastRect = false;
+                                }
+                                else
+                                {
+                                    cachedIsSdl = foundIsSdl;
+                                }
+                            }
+                            else if (!cachedValid)
+                            {
+                                cachedHwnd = IntPtr.Zero;
+                                cachedIsSdl = false;
+                            }
+                            hwnd = cachedHwnd;
                         }
                     }
                     catch

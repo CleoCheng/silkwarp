@@ -333,3 +333,22 @@ export function buildEasyTierBootTaskXml(
     `</Task>`,
   ].join("\r\n");
 }
+
+const VIRTUAL_GPU_NAME_PATTERN =
+  /orayidd|gameviewer|sudomaker|apollo|iddsample|parsec|virtual\s*display|indirect\s*display|microsoft\s+(?:basic|remote)\s+display|luminoncore|spacedesk|todesk|sunlogin|citrix/i;
+
+/**
+ * Filters out virtual/indirect display adapter names (e.g. OrayIddDriver,
+ * GameViewer Virtual Display, SudoMaker) so device hardware summaries surface
+ * the real physical GPU first.
+ */
+export function filterPhysicalGpuNames(rawGpuList: string): string {
+  const parts = String(rawGpuList || "")
+    .split(/\s*\/\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return "";
+  const physical = parts.filter((name) => !VIRTUAL_GPU_NAME_PATTERN.test(name));
+  const chosen = physical.length > 0 ? physical : parts;
+  return Array.from(new Set(chosen)).join(" / ");
+}

@@ -42,6 +42,8 @@ export class FloatingBarWindow {
   private lastState: ActiveSessionState | null = null;
   private ready = false;
   private loaded = false;
+  private readyFallbackTimer: NodeJS.Timeout | null = null;
+  private topmostBoostTimer: NodeJS.Timeout | null = null;
   private readonly onPrefsChange: ((prefs: { mode: FloatingBarMode; anchor: FloatingBubbleAnchor }) => void) | null;
   private readonly onReadyHwnd: ((hwndDecimal: string) => void) | null;
 
@@ -90,31 +92,96 @@ export class FloatingBarWindow {
       });
     }
 
-    win.once("ready-to-show", () => {
+    const markReady = () => {
+      if (this.ready || win.isDestroyed()) return;
       this.ready = true;
+      if (this.readyFallbackTimer) {
+        clearTimeout(this.readyFallbackTimer);
+        this.readyFallbackTimer = null;
+      }
       const hwnd = this.getNativeHwndDecimal();
       if (hwnd) this.onReadyHwnd?.(hwnd);
       if (this.mode !== "hidden" || this.expanded) {
-        this.positionFor(this.lastRect);
-        win.showInactive();
-        win.setAlwaysOnTop(true, "screen-saver", 1);
-        win.moveTop();
+        const hiddenTarget = this.lastRect !== null && (this.lastRect.minimized || !this.lastRect.visible);
+        if (!hiddenTarget) {
+          this.positionFor(this.lastRect);
+          win.showInactive();
+          this.reassertTopmost(true);
+        }
       }
       this.flushState();
-    });
+    };
+
+    win.once("ready-to-show", markReady);
 
     win.webContents.on("did-finish-load", () => {
       this.loaded = true;
+      markReady();
       this.flushState();
     });
 
+    // Transparent frameless Electron windows on Windows occasionally skip or
+    // delay `ready-to-show`; guarantee visibility once content is ready.
+    this.readyFallbackTimer = setTimeout(() => {
+      this.readyFallbackTimer = null;
+      markReady();
+    }, 500);
+    this.readyFallbackTimer.unref?.();
+
     win.on("closed", () => {
+      if (this.readyFallbackTimer) {
+        clearTimeout(this.readyFallbackTimer);
+        this.readyFallbackTimer = null;
+      }
+      if (this.topmostBoostTimer) {
+        clearTimeout(this.topmostBoostTimer);
+        this.topmostBoostTimer = null;
+      }
       this.win = null;
       this.ready = false;
       this.loaded = false;
       this.dragging = false;
       this.lastAppliedBounds = null;
     });
+  }
+
+  private reassertTopmost(scheduleFollowUp = false): void {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    try {
+      win.setAlwaysOnTop(true, "screen-saver", 1);
+      win.moveTop();
+    } catch {
+      // ignore if window is closing
+    }
+    if (scheduleFollowUp) {
+      if (this.topmostBoostTimer) clearTimeout(this.topmostBoostTimer);
+      this.topmostBoostTimer = setTimeout(() => {
+        this.topmostBoostTimer = null;
+        const cur = this.win;
+        if (!cur || cur.isDestroyed() || !cur.isVisible()) return;
+        try {
+          cur.setAlwaysOnTop(true, "screen-saver", 1);
+          cur.moveTop();
+        } catch {
+          // ignore
+        }
+      }, 380);
+      this.topmostBoostTimer.unref?.();
+    }
+  }
+
+  ensureVisibleOnTop(): void {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    if (this.mode === "hidden" && !this.expanded) return;
+    const hiddenTarget = this.lastRect !== null && (this.lastRect.minimized || !this.lastRect.visible);
+    if (hiddenTarget) return;
+    this.positionFor(this.lastRect);
+    if (!win.isVisible()) {
+      win.showInactive();
+    }
+    this.reassertTopmost(true);
   }
 
   getNativeHwndDecimal(): string {
@@ -218,14 +285,14 @@ export class FloatingBarWindow {
     this.positionFor(winRect);
     if (this.ready && !win.isVisible()) {
       win.showInactive();
-      win.setAlwaysOnTop(true, "screen-saver", 1);
-      win.moveTop();
+      this.reassertTopmost(true);
     } else if (
       this.ready &&
-      (Boolean(winRect?.fullscreen) !== prevFullscreen || (Boolean(winRect?.foreground) && !prevForeground))
+      (Boolean(winRect?.fullscreen) !== prevFullscreen ||
+        (Boolean(winRect?.foreground) && !prevForeground) ||
+        (winRect !== null && prevFullscreen === false && !this.lastAppliedBounds))
     ) {
-      win.setAlwaysOnTop(true, "screen-saver", 1);
-      win.moveTop();
+      this.reassertTopmost(Boolean(winRect?.fullscreen) !== prevFullscreen);
     }
   }
 
@@ -332,6 +399,14 @@ export class FloatingBarWindow {
   }
 
   destroy(): void {
+    if (this.readyFallbackTimer) {
+      clearTimeout(this.readyFallbackTimer);
+      this.readyFallbackTimer = null;
+    }
+    if (this.topmostBoostTimer) {
+      clearTimeout(this.topmostBoostTimer);
+      this.topmostBoostTimer = null;
+    }
     const win = this.win;
     this.win = null;
     this.ready = false;

@@ -113,7 +113,7 @@ export type DisplayMode = "windowed" | "borderless" | "fullscreen";
 export type ResolutionMode = "follow_client" | "follow_host" | "fit_window" | "fixed";
 export type StreamAppTarget = "Virtual Display" | "Desktop";
 export type SystemKeyCaptureMode = "always" | "fullscreen" | "never";
-export type SessionHotkeyAction = "fullscreen" | "perf" | "mouse" | "mouse_mode";
+export type SessionHotkeyAction = "fullscreen" | "perf" | "mouse" | "mouse_mode" | "show_cursor";
 export type FullscreenHotkeyPreset = "ctrl_alt_f" | "alt_enter" | "ctrl_shift_f11";
 export type FloatingBarMode = "bubble" | "bar" | "hidden";
 export type BubbleDockEdge = "left" | "right" | "top";
@@ -136,6 +136,8 @@ export interface StreamPreset {
   adaptiveRelayCap: boolean;
   yuv444?: boolean;
   absoluteMouse: boolean;
+  /** Show native local OS hardware cursor in absolute mouse mode so cursor never freezes on packet loss. */
+  localCursor?: boolean;
   showPerfOverlay: boolean;
   captureSystemKeys: SystemKeyCaptureMode;
   packetSize: "auto" | number;
@@ -176,6 +178,14 @@ export interface LiveStreamMetrics {
   packetSize: number;
   vsyncPacing: boolean;
   networkWarnings: number;
+  lastWarningAt?: number;
+  localCursorShown?: boolean;
+}
+
+export interface SessionNetworkStatus {
+  level: "good" | "mild" | "poor";
+  label: string;
+  detail?: string;
 }
 
 export interface ActiveSessionState {
@@ -216,6 +226,8 @@ export interface ActiveSessionState {
   liveMetrics?: LiveStreamMetrics;
   linkHint?: string;
   canUpgradeRoute?: boolean;
+  localCursorActive?: boolean;
+  networkStatus?: SessionNetworkStatus;
 }
 
 /** One upload/download shown in the session bar and the device transfer modal. */

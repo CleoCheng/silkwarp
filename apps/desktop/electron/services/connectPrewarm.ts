@@ -9,10 +9,23 @@ import type { DeviceInfo, PeerStatus } from "../types";
 import type { ApolloAppEntry } from "./apolloPermissions";
 
 export const APPLIST_TTL_MS = 5 * 60_000;
-export const PERM_TTL_MS = 45_000;
+export const PERM_TTL_MS = 60_000;
+export const DIRECT_TARGET_TTL_MS = 60_000;
 export const AGENT_TOKEN_SAFETY_MARGIN_MS = 60_000;
 export const AGENT_TOKEN_MAX_AGE_MS = 10 * 60_000;
-export const DEFAULT_PREWARM_COOLDOWN_MS = 45_000;
+export const DEFAULT_PREWARM_COOLDOWN_MS = 30_000;
+
+export interface DirectTargetSnapshot {
+  ip: string;
+  routeType: "lan_direct" | "ipv6_direct";
+  latencyMs: number;
+}
+
+interface CachedDirectTarget extends DirectTargetSnapshot {
+  meshIp: string;
+  port: number;
+  expiresAt: number;
+}
 
 export interface ApolloPermissionSnapshot {
   paired: boolean;
@@ -50,6 +63,7 @@ export class ConnectPrewarmCache {
   private appLists = new Map<string, CachedAppList>();
   private permissions = new Map<string, CachedPermission>();
   private agentTokens = new Map<string, CachedAgentToken>();
+  private directTargets = new Map<string, CachedDirectTarget>();
   private lastAttempts = new Map<string, number>();
 
   constructor(nowFn: () => number = () => Date.now()) {
@@ -159,6 +173,33 @@ export class ConnectPrewarmCache {
     });
   }
 
+  getFreshDirectTarget(deviceId: string, meshIp: string, port: number): DirectTargetSnapshot | null {
+    const cached = this.directTargets.get(deviceId);
+    if (!cached) return null;
+    if (cached.meshIp !== meshIp || cached.port !== port || this.nowFn() >= cached.expiresAt) {
+      return null;
+    }
+    return { ip: cached.ip, routeType: cached.routeType, latencyMs: cached.latencyMs };
+  }
+
+  setDirectTarget(
+    deviceId: string,
+    meshIp: string,
+    port: number,
+    target: DirectTargetSnapshot,
+    ttlMs = DIRECT_TARGET_TTL_MS,
+  ): void {
+    if (!deviceId || !meshIp || !target.ip) return;
+    this.directTargets.set(deviceId, {
+      meshIp,
+      port,
+      ip: target.ip,
+      routeType: target.routeType,
+      latencyMs: target.latencyMs,
+      expiresAt: this.nowFn() + Math.max(1000, ttlMs),
+    });
+  }
+
   shouldPrewarm(deviceId: string, cooldownMs = DEFAULT_PREWARM_COOLDOWN_MS): boolean {
     if (!deviceId) return false;
     const last = this.lastAttempts.get(deviceId);
@@ -191,6 +232,7 @@ export class ConnectPrewarmCache {
     this.appLists.delete(deviceId);
     this.permissions.delete(deviceId);
     this.agentTokens.delete(deviceId);
+    this.directTargets.delete(deviceId);
     this.lastAttempts.delete(deviceId);
   }
 
@@ -198,6 +240,7 @@ export class ConnectPrewarmCache {
     this.appLists.clear();
     this.permissions.clear();
     this.agentTokens.clear();
+    this.directTargets.clear();
     this.lastAttempts.clear();
   }
 }

@@ -269,6 +269,14 @@ test("LiveStreamDiagnosticsParser: detects hardware/software decoder, codec, and
   assert.equal(hwSnap.softwareDecoder, false);
   assert.equal(hwSnap.activeCodec, "HEVC");
   assert.equal(hwSnap.networkWarnings, 2);
+  assert.ok(typeof hwSnap.lastWarningAt === "number" && hwSnap.lastWarningAt > 0);
+  assert.equal(hwSnap.localCursorShown, false);
+
+  // Confirm closed-loop local hardware cursor toggle detection (Ctrl+Alt+Shift+C)
+  assert.equal(hw.push("00:00:07 - SDL Info (0): Detected show mouse combo"), true);
+  assert.equal(hw.snapshot().localCursorShown, true);
+  assert.equal(hw.push("00:00:09 - SDL Info (0): Detected show mouse combo"), true);
+  assert.equal(hw.snapshot().localCursorShown, false);
 
   const sw = new LiveStreamDiagnosticsParser();
   assert.equal(sw.push("00:00:01 - SDL Warn (0): Using software decoding"), true);
