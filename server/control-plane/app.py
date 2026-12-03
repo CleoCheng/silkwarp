@@ -11,6 +11,7 @@ import json
 import logging
 import mimetypes
 import os
+import re
 import secrets
 import signal
 import sqlite3
@@ -29,7 +30,75 @@ LOGGER = logging.getLogger("silkwarp-control-plane")
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "silkwarp.config.json"
+DEFAULT_RELEASES_DIR = Path("/opt/silkwarp/releases")
+CONTROL_PLANE_VERSION = "1.2.0"
 INVITE_INVALID_ERROR = "邀请码无效、已被使用或已过期，请联系管理员重新生成"
+GITHUB_RELEASE_TAG_URL = "https://github.com/CleoCheng/silkwarp/releases/tag/"
+
+_SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_INSTALLER_NAME_RE = re.compile(r"^SilkWarp-Setup-\d+\.\d+\.\d+\.exe$")
+_SHA256_RE = re.compile(r"^[A-Fa-f0-9]{64}$")
+
+
+def load_release_manifest(releases_dir: Path) -> dict[str, Any] | None:
+    """Read & validate ``<releases_dir>/latest.json`` written by ``publish-update-mirror.ps1``.
+
+    Returns the public update payload, or ``None`` when no valid release is published.
+    The installer must exist next to the manifest with the declared size, so a
+    half-uploaded release is never advertised to clients.
+    """
+    manifest_path = releases_dir / "latest.json"
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+
+    version = str(raw.get("version", "")).strip().lstrip("v")
+    file_name = str(raw.get("file", "")).strip()
+    sha256 = str(raw.get("sha256", "")).strip()
+    size = raw.get("size")
+    if not _SEMVER_RE.match(version) or not _INSTALLER_NAME_RE.match(file_name) or not _SHA256_RE.match(sha256):
+        return None
+    if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+        return None
+
+    installer = (releases_dir / file_name).resolve()
+    try:
+        if not installer.is_relative_to(releases_dir.resolve()) or not installer.is_file():
+            return None
+        if installer.stat().st_size != size:
+            return None
+    except OSError:
+        return None
+
+    payload: dict[str, Any] = {
+        "version": version,
+        "tag_name": f"v{version}",
+        "name": str(raw.get("name") or f"SilkWarp v{version}")[:120],
+        "published_at": str(raw.get("published_at", ""))[:40],
+        "notes": str(raw.get("notes", ""))[:2000],
+        "file": file_name,
+        "size": size,
+        "sha256": sha256.upper(),
+        "download_path": f"downloads/{file_name}",
+        "github_url": f"{GITHUB_RELEASE_TAG_URL}v{version}",
+    }
+    blockmap = f"{file_name}.blockmap"
+    if (releases_dir / blockmap).is_file():
+        payload["blockmap_path"] = f"downloads/{blockmap}"
+
+    mirrors = raw.get("mirrors")
+    if isinstance(mirrors, list):
+        safe_mirrors = [
+            m.strip()
+            for m in mirrors
+            if isinstance(m, str) and m.strip().startswith("https://") and len(m.strip()) <= 512
+        ]
+        if safe_mirrors:
+            payload["mirrors"] = safe_mirrors[:4]
+    return payload
 
 
 def _load_json_config() -> dict[str, Any]:
@@ -70,6 +139,7 @@ class ControlPlaneConfig:
     wol_port: int
     wol_token: str
     api_url: str
+    releases_dir: Path = DEFAULT_RELEASES_DIR
 
     @classmethod
     def from_env(cls) -> "ControlPlaneConfig":
@@ -114,6 +184,7 @@ class ControlPlaneConfig:
             wol_port=pick_int("SILKWARP_WOL_PORT", "wolPort", 9580),
             wol_token=os.environ.get("SILKWARP_WOL_TOKEN", "").strip(),
             api_url=pick_str("SILKWARP_API_URL", "apiUrl", "https://silkwarp.example.com/silkwarp"),
+            releases_dir=Path(os.environ.get("SILKWARP_RELEASES_DIR", "").strip() or str(DEFAULT_RELEASES_DIR)),
         )
 
 
@@ -252,7 +323,16 @@ class ControlPlaneHandler(BaseHTTPRequestHandler):
         path = parsed.path
 
         if path == "/api/health":
-            self._send_json(HTTPStatus.OK, {"status": "ok", "version": "1.1.0", **self.db.counts()})
+            self._send_json(HTTPStatus.OK, {"status": "ok", "version": CONTROL_PLANE_VERSION, **self.db.counts()})
+            return
+
+        if path == "/api/updates/latest":
+            # Public: desktop clients check for updates before (or without) logging in.
+            manifest = load_release_manifest(self.cfg.releases_dir)
+            if manifest is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "no_release"})
+            else:
+                self._send_json(HTTPStatus.OK, manifest)
             return
 
         if path == "/api/auth/me":

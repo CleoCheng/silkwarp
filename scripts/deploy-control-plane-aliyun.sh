@@ -29,9 +29,11 @@ CP_PATH="/${SILKWARP_CP_PATH#/}"
 CP_PATH="${CP_PATH%/}"
 SILKWARP_NGINX_SITE="${SILKWARP_NGINX_SITE:-}"
 SILKWARP_NGINX_ANCHOR="${SILKWARP_NGINX_ANCHOR:-}"
+SILKWARP_RELEASES_DIR="${SILKWARP_RELEASES_DIR:-/opt/silkwarp/releases}"
 
-mkdir -p "${CP_DIR}/data" "${CP_DIR}/static"
+mkdir -p "${CP_DIR}/data" "${CP_DIR}/static" "${SILKWARP_RELEASES_DIR}"
 chmod 700 "${CP_DIR}/data"
+chmod 755 "${SILKWARP_RELEASES_DIR}"
 chmod 600 "$ENV_FILE"
 
 cat >/etc/systemd/system/silkwarp-control-plane.service <<EOF
@@ -48,6 +50,7 @@ EnvironmentFile=${ENV_FILE}
 Environment=SILKWARP_CP_BIND=127.0.0.1
 Environment=SILKWARP_CP_PORT=${SILKWARP_CP_PORT}
 Environment=SILKWARP_CP_DB=${CP_DIR}/data/silkwarp.db
+Environment=SILKWARP_RELEASES_DIR=${SILKWARP_RELEASES_DIR}
 ExecStart=/usr/bin/python3 ${CP_DIR}/app.py
 Restart=always
 RestartSec=3
@@ -62,6 +65,18 @@ cat >"$NGINX_SNIPPET" <<EOF
 # SilkWarp Control Plane & Web Companion (127.0.0.1:${SILKWARP_CP_PORT})
 location = ${CP_PATH} {
     return 301 ${CP_PATH}/;
+}
+
+# Domestic desktop update mirror: versioned installers served straight from disk
+# (sendfile + HTTP Range resume); the manifest is served by /api/updates/latest.
+location ^~ ${CP_PATH}/downloads/ {
+    alias ${SILKWARP_RELEASES_DIR}/;
+    autoindex off;
+    default_type application/octet-stream;
+    add_header Cache-Control "public, max-age=86400";
+    add_header X-Content-Type-Options nosniff;
+    sendfile on;
+    tcp_nopush on;
 }
 
 location ${CP_PATH}/ {

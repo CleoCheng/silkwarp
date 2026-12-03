@@ -19,6 +19,10 @@ export interface UpdateReleaseInfo {
   assetName: string;
   sizeBytes: number;
   sha256: string | null;
+  /** Ordered download candidates (domestic mirror first, GitHub last). */
+  mirrorUrls?: string[];
+  /** Where the update metadata came from. */
+  source?: "mirror" | "github";
 }
 
 export interface UpdateCheckResult {
@@ -77,15 +81,149 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
-export function isAllowedUpdateDownloadUrl(rawUrl: string): boolean {
+export function isAllowedUpdateDownloadUrl(rawUrl: string, trustedHosts: readonly string[] = []): boolean {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return false;
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== "https:") return false;
-    return ALLOWED_UPDATE_HOSTS.has(parsed.hostname.toLowerCase());
+    const host = parsed.hostname.toLowerCase();
+    if (ALLOWED_UPDATE_HOSTS.has(host)) return true;
+    return trustedHosts.some((h) => typeof h === "string" && h.trim().toLowerCase() === host);
   } catch {
     return false;
   }
+}
+
+/**
+ * Returns the HTTPS control-plane base URL (no trailing slash) used as the
+ * domestic update mirror, or `null` when `apiUrl` is missing or not HTTPS.
+ */
+export function resolveUpdateMirrorBase(apiUrl: string | null | undefined): string | null {
+  if (typeof apiUrl !== "string" || !apiUrl.trim()) return null;
+  try {
+    const parsed = new URL(apiUrl.trim());
+    if (parsed.protocol !== "https:") return null;
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+export function githubInstallerUrl(version: string, assetName: string): string {
+  return `https://github.com/CleoCheng/silkwarp/releases/download/v${encodeURIComponent(version)}/${encodeURIComponent(assetName)}`;
+}
+
+/** Hosts trusted for a given release: GitHub + every HTTPS host in `mirrorUrls`. */
+export function collectTrustedUpdateHosts(release: Pick<UpdateReleaseInfo, "mirrorUrls" | "downloadUrl">): string[] {
+  const hosts = new Set<string>();
+  for (const raw of [release.downloadUrl, ...(release.mirrorUrls ?? [])]) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "https:") hosts.add(u.hostname.toLowerCase());
+    } catch {
+      // ignore malformed entries
+    }
+  }
+  return Array.from(hosts);
+}
+
+/**
+ * Parses the self-hosted `/api/updates/latest` manifest served by the SilkWarp
+ * control plane. The manifest is fetched over HTTPS from the user's own control
+ * plane and always carries a mandatory SHA-256, so every download candidate
+ * (mirror, extra mirrors, GitHub fallback) is integrity-verified after download.
+ */
+export function parseSelfHostedManifest(
+  currentVersion: string,
+  payload: unknown,
+  mirrorBase: string,
+): UpdateCheckResult {
+  const invalid = (message: string): UpdateCheckResult => ({
+    status: "error",
+    currentVersion,
+    hasUpdate: false,
+    message,
+  });
+  const base = resolveUpdateMirrorBase(mirrorBase);
+  if (!base) return invalid("国内更新镜像地址无效");
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return invalid("国内更新镜像返回了无效格式");
+  }
+  const obj = payload as Record<string, unknown>;
+  const parsedLatest = parseSemver(typeof obj.version === "string" ? obj.version : "");
+  if (!parsedLatest) return invalid("国内更新镜像版本号无效");
+  const latestVersion = parsedLatest.join(".");
+
+  if (compareSemver(latestVersion, currentVersion) <= 0) {
+    return {
+      status: "up_to_date",
+      currentVersion,
+      latestVersion,
+      hasUpdate: false,
+      message: `当前已是最新版本 v${currentVersion}`,
+    };
+  }
+
+  const assetName = typeof obj.file === "string" ? obj.file.trim() : "";
+  const sha256 = typeof obj.sha256 === "string" && /^[a-fA-F0-9]{64}$/.test(obj.sha256.trim())
+    ? obj.sha256.trim().toUpperCase()
+    : null;
+  const sizeBytes = typeof obj.size === "number" && Number.isFinite(obj.size) && obj.size > 0 ? obj.size : 0;
+  const downloadPath = typeof obj.download_path === "string" ? obj.download_path.trim() : "";
+  if (!/^SilkWarp-Setup-[\w.-]+\.exe$/i.test(assetName) || !sha256 || !downloadPath) {
+    return invalid(`发现新版本 v${latestVersion}，但国内镜像缺少有效的安装包或校验值`);
+  }
+
+  let primaryUrl = "";
+  try {
+    const resolved = new URL(downloadPath, `${base}/`);
+    if (resolved.protocol === "https:" && resolved.hostname === new URL(base).hostname) {
+      primaryUrl = resolved.toString();
+    }
+  } catch {
+    primaryUrl = "";
+  }
+  if (!primaryUrl) {
+    return invalid(`发现新版本 v${latestVersion}，但国内镜像下载地址未通过安全校验`);
+  }
+
+  const extraMirrors = Array.isArray(obj.mirrors)
+    ? (obj.mirrors as unknown[]).filter(
+        (m): m is string => typeof m === "string" && /^https:\/\//i.test(m.trim()),
+      ).map((m) => m.trim())
+    : [];
+  const githubUrl = githubInstallerUrl(latestVersion, assetName);
+  const mirrorUrls = Array.from(new Set([primaryUrl, ...extraMirrors, githubUrl]));
+  const tagName = `v${latestVersion}`;
+  const releaseUrl =
+    typeof obj.github_url === "string" && /^https:\/\/github\.com\//i.test(obj.github_url)
+      ? obj.github_url
+      : `https://github.com/CleoCheng/silkwarp/releases/tag/${tagName}`;
+  const notes = typeof obj.notes === "string" ? summarizeNotes(obj.notes) : "";
+
+  return {
+    status: "available",
+    currentVersion,
+    latestVersion,
+    hasUpdate: true,
+    release: {
+      version: latestVersion,
+      tagName,
+      name: typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : `SilkWarp ${tagName}`,
+      publishedAt: typeof obj.published_at === "string" ? obj.published_at : "",
+      notes,
+      releaseUrl,
+      downloadUrl: primaryUrl,
+      assetName,
+      sizeBytes,
+      sha256,
+      mirrorUrls,
+      source: "mirror",
+    },
+    message: `发现新版本 v${latestVersion}（国内高速镜像）`,
+  };
 }
 
 export function extractSha256FromRelease(
@@ -230,6 +368,8 @@ export function parseLatestReleasePayload(currentVersion: string, payload: unkno
       assetName,
       sizeBytes,
       sha256,
+      mirrorUrls: [downloadUrl],
+      source: "github",
     },
     message: `发现新版本 v${latestVersion}`,
   };

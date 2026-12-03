@@ -1996,7 +1996,7 @@ ipcMain.handle("network:diagnose", async () => {
   });
 });
 
-ipcMain.handle("updater:check", async () => checkForUpdates(app.getVersion()));
+ipcMain.handle("updater:check", async () => checkForUpdates(app.getVersion(), store.get().apiUrl));
 
 ipcMain.handle("updater:download", async (_evt, release: UpdateReleaseInfo) =>
   downloadUpdate(release, (progress) => {

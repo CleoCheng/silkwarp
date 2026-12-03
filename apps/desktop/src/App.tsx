@@ -54,11 +54,15 @@ export default function App() {
         .then((res) => {
           if (res.hasUpdate && res.release) {
             setUpdateCheck(res);
+            // Silent background pre-download (resumable, SHA-256 verified) so the
+            // user only has to click "立即安装" once it is ready.
+            void startUpdateDownload(res.release, true);
           }
         })
         .catch(() => {});
     }, 8000);
     return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [bridge, state?.authenticated]);
 
   async function handleManualCheckUpdate() {
@@ -78,29 +82,33 @@ export default function App() {
     }
   }
 
-  async function handleDownloadUpdate() {
-    if (!updateCheck?.release) return;
+  async function startUpdateDownload(release: NonNullable<UpdateCheckResult["release"]>, silent = false) {
     setDownloadedPath("");
     setDownloadProgress({
       phase: "downloading",
-      version: updateCheck.release.version,
+      version: release.version,
       downloadedBytes: 0,
-      totalBytes: updateCheck.release.sizeBytes,
+      totalBytes: release.sizeBytes,
       percent: 0,
     });
     try {
-      const res = await bridge.downloadUpdate(updateCheck.release);
+      const res = await bridge.downloadUpdate(release);
       if (res.ok && res.filePath) {
         setDownloadedPath(res.filePath);
-        notify(res.message);
+        if (!silent) notify(res.message);
       } else {
         setDownloadProgress(null);
-        notify(res.message);
+        if (!silent) notify(res.message);
       }
     } catch (err) {
       setDownloadProgress(null);
-      notify(err instanceof Error ? err.message : String(err));
+      if (!silent) notify(err instanceof Error ? err.message : String(err));
     }
+  }
+
+  async function handleDownloadUpdate() {
+    if (!updateCheck?.release) return;
+    await startUpdateDownload(updateCheck.release, false);
   }
 
   async function handleInstallUpdate() {
@@ -217,12 +225,22 @@ export default function App() {
           {updateCheck?.hasUpdate && updateCheck.release && (
             <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-2.5 text-[11px] space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="font-bold text-sky-200">发现新版本 v{updateCheck.release.version}</span>
+                <span className="inline-flex items-center gap-1.5 font-bold text-sky-200">
+                  发现新版本 v{updateCheck.release.version}
+                  {updateCheck.release.source === "mirror" && (
+                    <span
+                      className="rounded-full border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-px text-[9px] font-semibold text-emerald-200"
+                      title="从自建国内服务器下载，无需翻墙；失败时自动切换 GitHub"
+                    >
+                      国内镜像
+                    </span>
+                  )}
+                </span>
                 <button
                   type="button"
                   onClick={() => void bridge.openExternal(updateCheck.release!.releaseUrl)}
                   className="inline-flex items-center gap-0.5 text-slate-300 hover:text-white"
-                  title="查看更新说明"
+                  title={updateCheck.release.notes || "查看更新说明"}
                 >
                   详情 <ExternalLink className="w-3 h-3" />
                 </button>
@@ -236,11 +254,17 @@ export default function App() {
                         style={{ width: `${downloadProgress.percent}%` }}
                       />
                     </div>
-                    <div className="flex items-center justify-between text-[10px] text-slate-300">
-                      <span>
-                        {downloadProgress.phase === "verifying" ? "正在校验完整性..." : "正在下载安装包..."}
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-300">
+                      <span className="truncate">
+                        {downloadProgress.phase === "verifying"
+                          ? "正在校验完整性..."
+                          : downloadProgress.message || "正在下载安装包..."}
                       </span>
-                      <span className="font-mono">{downloadProgress.percent}%</span>
+                      <span className="font-mono shrink-0">
+                        {downloadProgress.totalBytes > 0
+                          ? `${(downloadProgress.downloadedBytes / 1048576).toFixed(0)}/${(downloadProgress.totalBytes / 1048576).toFixed(0)}MB`
+                          : `${downloadProgress.percent}%`}
+                      </span>
                     </div>
                   </div>
                 )}
@@ -272,7 +296,7 @@ export default function App() {
           )}
 
           <div className="flex items-center justify-between px-1 text-[11px] text-slate-400">
-            <span className="font-mono">v{state.appVersion || "3.10.1"}</span>
+            <span className="font-mono">v{state.appVersion || "3.11.0"}</span>
             <button
               type="button"
               disabled={checkingUpdate}

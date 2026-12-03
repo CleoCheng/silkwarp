@@ -438,6 +438,67 @@ class ControlPlaneTestCase(unittest.TestCase):
             self.assertIsNone(db.redeem_invite(issued["token"], "NewPass123"))
         self.assertIsNotNone(db.get_invite(issued["token"]))
 
+    def test_update_manifest_endpoint_validates_published_release(self) -> None:
+        import dataclasses  # noqa: PLC0415
+        import hashlib  # noqa: PLC0415
+
+        releases = Path(self._tmp.name) / "releases"
+        releases.mkdir()
+        self.server.cfg = dataclasses.replace(self.server.cfg, releases_dir=releases)
+
+        # No manifest published yet -> 404 so desktop clients fall back to GitHub.
+        code, body = self._req("/api/updates/latest")
+        self.assertEqual(code, 404)
+        self.assertEqual(body["error"], "no_release")
+
+        payload = b"fake-installer-bytes" * 64
+        installer = releases / "SilkWarp-Setup-3.11.0.exe"
+        installer.write_bytes(payload)
+        (releases / "SilkWarp-Setup-3.11.0.exe.blockmap").write_bytes(b"blockmap")
+        sha = hashlib.sha256(payload).hexdigest()
+        manifest = {
+            "version": "3.11.0",
+            "file": installer.name,
+            "size": len(payload),
+            "sha256": sha,
+            "notes": "国内镜像更新",
+            "published_at": "2026-12-03T14:00:00Z",
+            "mirrors": ["https://mirror.example.com/SilkWarp-Setup-3.11.0.exe", "http://insecure.example.com/x.exe"],
+        }
+        (releases / "latest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+        # Public endpoint: works without a session token.
+        code, body = self._req("/api/updates/latest")
+        self.assertEqual(code, 200)
+        self.assertEqual(body["version"], "3.11.0")
+        self.assertEqual(body["tag_name"], "v3.11.0")
+        self.assertEqual(body["sha256"], sha.upper())
+        self.assertEqual(body["size"], len(payload))
+        self.assertEqual(body["download_path"], "downloads/SilkWarp-Setup-3.11.0.exe")
+        self.assertEqual(body["blockmap_path"], "downloads/SilkWarp-Setup-3.11.0.exe.blockmap")
+        self.assertEqual(body["mirrors"], ["https://mirror.example.com/SilkWarp-Setup-3.11.0.exe"])
+        self.assertTrue(body["github_url"].endswith("/v3.11.0"))
+
+        # A half-uploaded installer (size mismatch) is never advertised.
+        installer.write_bytes(payload[:-10])
+        self.assertEqual(self._req("/api/updates/latest")[0], 404)
+        installer.write_bytes(payload)
+
+        # Path traversal / unexpected file names and bad hashes are rejected.
+        for bad in (
+            {**manifest, "file": "../secret.exe"},
+            {**manifest, "file": "evil.exe"},
+            {**manifest, "sha256": "not-a-hash"},
+            {**manifest, "version": "latest"},
+            {**manifest, "size": True},
+        ):
+            (releases / "latest.json").write_text(json.dumps(bad), encoding="utf-8")
+            self.assertEqual(self._req("/api/updates/latest")[0], 404, bad)
+
+        code, health = self._req("/api/health")
+        self.assertEqual(code, 200)
+        self.assertEqual(health["version"], "1.2.0")
+
 
 if __name__ == "__main__":
     unittest.main()

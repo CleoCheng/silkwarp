@@ -261,7 +261,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.10.1",
+  appVersion: "3.11.0",
   authenticated: false,
   user: null,
   bootstrap: null,
