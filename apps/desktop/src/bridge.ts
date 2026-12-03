@@ -134,13 +134,13 @@ function buildPreviewSession(device: DeviceInfo): ActiveSessionState {
       packetSize: 1392,
       vsyncPacing: true,
       networkWarnings: 0,
-      localCursorShown: true,
+      localCursorShown: false,
     },
-    localCursorActive: true,
+    localCursorActive: false,
     networkStatus: {
       level: "mild",
       label: "网络略有波动",
-      detail: "已开启平滑缓冲，本地光标不受影响",
+      detail: "已开启平滑缓冲，操作响应可能稍慢",
     },
     canUpgradeRoute: true,
     linkHint: "已打通 P2P 直连，点击可升档至 120FPS · 35Mbps",
@@ -261,7 +261,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.11.1",
+  appVersion: "3.12.0",
   authenticated: false,
   user: null,
   bootstrap: null,
@@ -286,7 +286,7 @@ let previewState: AppRuntimeState = {
       lowLatency: true,
       adaptiveRelayCap: true,
       absoluteMouse: true,
-      localCursor: true,
+      localCursor: false,
       showPerfOverlay: false,
       captureSystemKeys: "fullscreen",
       packetSize: "auto",
@@ -669,7 +669,7 @@ const previewFallback: SilkWarpBridge = {
       ...previewSessionState,
       preset: { ...previewSessionState.preset, absoluteMouse: nextAbsolute },
       effectivePreset: { ...previewSessionState.effectivePreset, absoluteMouse: nextAbsolute },
-      localCursorActive: nextAbsolute ? previewSessionState.preset.localCursor !== false : false,
+      localCursorActive: nextAbsolute ? previewSessionState.preset.localCursor === true : false,
     };
     previewState = {
       ...previewState,
@@ -679,7 +679,7 @@ const previewFallback: SilkWarpBridge = {
   },
   toggleSessionLocalCursor: async (enabled?: boolean) => {
     if (!previewSessionState) return null;
-    const cur = previewSessionState.preset.localCursor !== false;
+    const cur = previewSessionState.preset.localCursor === true;
     const nextVal = typeof enabled === "boolean" ? enabled : !cur;
     previewSessionState = {
       ...previewSessionState,
@@ -719,6 +719,9 @@ const previewFallback: SilkWarpBridge = {
     previewSessionState = { ...previewSessionState, floatingMode: mode };
     return previewSessionState;
   },
+  startSessionFloatingDrag: async () => {},
+  moveSessionFloatingDrag: async () => {},
+  endSessionFloatingDrag: async () => {},
   moveSessionBubble: async () => {},
   finishSessionBubbleDrag: async () => {},
   nudgeSessionBarOffset: async () => {},

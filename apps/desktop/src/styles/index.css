@@ -12,6 +12,11 @@ body {
   font-family: "Inter", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
 }
 
+.session-hud {
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+}
+
 button:focus-visible,
 input:focus-visible,
 select:focus-visible {

@@ -3,6 +3,10 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const { patchMoonlightEmbeddedSvg, SILKWARP_EMBEDDED_SVG } = require("./after_pack.cjs");
 
 const {
   buildWindowTrackerHelperArgs,
@@ -104,5 +108,59 @@ test("hostSystemControl: falls back cleanly to PowerShell when helper override i
   } finally {
     if (prev === undefined) delete process.env.SILKWARP_WIN_HELPER_PATH;
     else process.env.SILKWARP_WIN_HELPER_PATH = prev;
+  }
+});
+
+test("branding assets: multi-DPI icon.ico frames and in-place Moonlight QRC SVG patching", () => {
+  const icoPath = resolveWindowIconPath();
+  assert.ok(icoPath && fs.existsSync(icoPath), "expected build/icon.ico to exist");
+  const ico = fs.readFileSync(icoPath);
+  const count = ico.readUInt16LE(4);
+  assert.ok(count >= 7, `expected >=7 multi-DPI icon frames, got ${count}`);
+  const sizes = [];
+  for (let i = 0; i < count; i++) {
+    const w = ico.readUInt8(6 + i * 16) || 256;
+    const off = ico.readUInt32LE(6 + i * 16 + 12);
+    const sig = ico.subarray(off, off + 4);
+    sizes.push(w);
+    if (w < 256) {
+      assert.equal(sig.readUInt32LE(0), 40, `expected BMP DIB header for ${w}x${w} frame`);
+    } else {
+      assert.equal(sig.toString("latin1"), "\x89PNG", "expected PNG header for 256x256 frame");
+    }
+  }
+  for (const required of [16, 20, 24, 32, 48, 64, 256]) {
+    assert.ok(sizes.includes(required), `icon.ico missing ${required}x${required} frame`);
+  }
+
+  // Synthetic Moonlight binary with big-endian QRC length header + 820-byte moonlight.svg slot.
+  const origSvg =
+    '<?xml version="1.0" standalone="no"?><!-- Generator: Gravit.io --><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">' +
+    "x".repeat(680) +
+    "</svg>";
+  const origBuf = Buffer.from(origSvg, "utf8");
+  const lenHdr = Buffer.alloc(4);
+  lenHdr.writeUInt32BE(origBuf.length, 0);
+  const prefix = Buffer.from("FAKE_PE_HEADER_PREFIX");
+  const suffix = Buffer.from("FAKE_PE_TAIL_SUFFIX");
+  const fakeExe = path.join(os.tmpdir(), `silkwarp-svg-patch-${process.pid}-${Date.now()}.bin`);
+  try {
+    fs.writeFileSync(fakeExe, Buffer.concat([prefix, lenHdr, origBuf, suffix]));
+    const first = patchMoonlightEmbeddedSvg(fakeExe);
+    assert.equal(first.status, "patched");
+    assert.equal(first.slotBytes, origBuf.length);
+
+    const patched = fs.readFileSync(fakeExe);
+    assert.equal(patched.length, prefix.length + 4 + origBuf.length + suffix.length);
+    assert.equal(patched.readUInt32BE(prefix.length), origBuf.length);
+    const slotStr = patched.subarray(prefix.length + 4, prefix.length + 4 + origBuf.length).toString("utf8");
+    assert.ok(slotStr.startsWith(SILKWARP_EMBEDDED_SVG));
+    assert.equal(slotStr.trim(), SILKWARP_EMBEDDED_SVG);
+    assert.equal(patched.subarray(patched.length - suffix.length).toString("utf8"), "FAKE_PE_TAIL_SUFFIX");
+
+    const second = patchMoonlightEmbeddedSvg(fakeExe);
+    assert.equal(second.status, "already_patched");
+  } finally {
+    fs.rmSync(fakeExe, { force: true });
   }
 });

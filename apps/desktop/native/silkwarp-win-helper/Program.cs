@@ -319,6 +319,9 @@ namespace SilkWarpWinHelper
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
         [DllImport("user32.dll")]
@@ -1033,9 +1036,19 @@ namespace SilkWarpWinHelper
             Console.Out.Flush();
         }
 
+        private const uint WmGetIcon = 0x007Fu;
         private const uint WmSetIcon = 0x0080u;
         private const uint ImageIcon = 1u;
         private const uint LrLoadFromFile = 0x0010u;
+        private const int SmCxIcon = 11;
+        private const int SmCyIcon = 12;
+        private const int SmCxSmIcon = 49;
+        private const int SmCySmIcon = 50;
+        private const uint SwpFrameChanged = 0x0020u;
+        private const uint SwpNoMove = 0x0002u;
+        private const uint SwpNoSize = 0x0001u;
+        private const uint SwpNoZOrder = 0x0004u;
+        private const uint SwpNoActivate = 0x0010u;
         private const int DwmwaUseImmersiveDarkMode = 20;
         private const int DwmwaUseImmersiveDarkModeLegacy = 19;
         private const int DwmwaWindowCornerPreference = 33;
@@ -1102,14 +1115,39 @@ namespace SilkWarpWinHelper
             if (hwnd == IntPtr.Zero) return;
             try
             {
+                bool changed = false;
                 IntPtr res;
                 if (hSmallIcon != IntPtr.Zero)
                 {
-                    Win32Native.SendMessageTimeoutW(hwnd, WmSetIcon, (IntPtr)0, hSmallIcon, 0x0002u, 80u, out res);
+                    IntPtr curSmall = IntPtr.Zero;
+                    Win32Native.SendMessageTimeoutW(hwnd, WmGetIcon, (IntPtr)0, IntPtr.Zero, 0x0002u, 60u, out curSmall);
+                    if (curSmall == IntPtr.Zero)
+                    {
+                        Win32Native.SendMessageTimeoutW(hwnd, WmSetIcon, (IntPtr)0, hSmallIcon, 0x0002u, 80u, out res);
+                        changed = true;
+                    }
                 }
                 if (hBigIcon != IntPtr.Zero)
                 {
-                    Win32Native.SendMessageTimeoutW(hwnd, WmSetIcon, (IntPtr)1, hBigIcon, 0x0002u, 80u, out res);
+                    IntPtr curBig = IntPtr.Zero;
+                    Win32Native.SendMessageTimeoutW(hwnd, WmGetIcon, (IntPtr)1, IntPtr.Zero, 0x0002u, 60u, out curBig);
+                    if (curBig == IntPtr.Zero)
+                    {
+                        Win32Native.SendMessageTimeoutW(hwnd, WmSetIcon, (IntPtr)1, hBigIcon, 0x0002u, 80u, out res);
+                        changed = true;
+                    }
+                }
+                if (changed)
+                {
+                    Win32Native.SetWindowPos(
+                        hwnd,
+                        IntPtr.Zero,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpFrameChanged
+                    );
                 }
             }
             catch
@@ -1471,20 +1509,33 @@ namespace SilkWarpWinHelper
                 }
             }
 
-            // Load SilkWarp's multi-resolution icon so we also override any runtime
-            // `SDL_SetWindowIcon` call from Moonlight on the live `SDL_app` HWND.
-            // Handles remain owned & alive until this helper exits when the stream ends.
+            try
+            {
+                Win32Native.SetProcessDPIAware();
+            }
+            catch
+            {
+            }
+
+            // Load SilkWarp's multi-DPI icon as a fallback for any tracked window that
+            // did not set its own in-process WM_SETICON handle. Packaged Moonlight.exe
+            // already embeds SilkWarp's multi-DPI icon at #1 and patches :/res/moonlight.svg,
+            // so ApplyWindowIcons preserves Moonlight's native in-process HICON when present.
             IntPtr hSmallIcon = IntPtr.Zero;
             IntPtr hBigIcon = IntPtr.Zero;
             if (!string.IsNullOrEmpty(iconPath) && File.Exists(iconPath))
             {
                 try
                 {
-                    hSmallIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, 1u, 16, 16, 0x0010u);
-                    hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, 1u, 0, 0, 0x0010u | 0x0040u);
+                    int smW = Math.Max(16, Win32Native.GetSystemMetrics(SmCxSmIcon));
+                    int smH = Math.Max(16, Win32Native.GetSystemMetrics(SmCySmIcon));
+                    int bgW = Math.Max(32, Win32Native.GetSystemMetrics(SmCxIcon));
+                    int bgH = Math.Max(32, Win32Native.GetSystemMetrics(SmCyIcon));
+                    hSmallIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, smW, smH, LrLoadFromFile);
+                    hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, bgW, bgH, LrLoadFromFile);
                     if (hBigIcon == IntPtr.Zero)
                     {
-                        hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, 1u, 32, 32, 0x0010u);
+                        hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, ImageIcon, 32, 32, LrLoadFromFile);
                     }
                 }
                 catch
@@ -1704,6 +1755,10 @@ namespace SilkWarpWinHelper
                                 if (hwnd != lastChromeHwnd || fullscreen != lastChromeFullscreen)
                                 {
                                     ApplyDarkWindowChrome(hwnd, fullscreen);
+                                    if (!fullscreen && lastChromeFullscreen && (hSmallIcon != IntPtr.Zero || hBigIcon != IntPtr.Zero))
+                                    {
+                                        ApplyWindowIcons(hwnd, hSmallIcon, hBigIcon);
+                                    }
                                     lastChromeHwnd = hwnd;
                                     lastChromeFullscreen = fullscreen;
                                 }

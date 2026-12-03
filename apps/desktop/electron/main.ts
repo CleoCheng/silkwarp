@@ -1541,6 +1541,15 @@ ipcMain.handle("session:setBarExpanded", async (_evt, expanded: boolean) => {
 ipcMain.handle("session:setFloatingMode", async (_evt, mode: FloatingBarMode) =>
   sessionManager.setFloatingMode(mode),
 );
+ipcMain.handle("session:startDrag", async () => {
+  sessionManager.startFloatingDrag();
+});
+ipcMain.handle("session:dragMove", async () => {
+  sessionManager.moveFloatingDrag();
+});
+ipcMain.handle("session:endDrag", async () => {
+  sessionManager.endFloatingDrag();
+});
 ipcMain.handle("session:moveBubble", async (_evt, pos: { x?: number; y?: number } = {}) => {
   sessionManager.moveBubbleTo(Number(pos.x) || 0, Number(pos.y) || 0);
 });

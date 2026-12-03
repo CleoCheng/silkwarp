@@ -94,13 +94,89 @@ Write-Output $n
   return Number.parseInt(out.trim(), 10) || 0;
 }
 
+const SILKWARP_EMBEDDED_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">' +
+  "<defs>" +
+  '<linearGradient id="a" x1="0" y1="0" x2="1" y2="1">' +
+  '<stop offset="0" stop-color="#132444"/>' +
+  '<stop offset="1" stop-color="#080e1c"/>' +
+  "</linearGradient>" +
+  '<linearGradient id="b" x1="0" y1="0" x2="1" y2="0">' +
+  '<stop offset="0" stop-color="#29c5ff"/>' +
+  '<stop offset="1" stop-color="#6ee7ff"/>' +
+  "</linearGradient>" +
+  '<linearGradient id="c" x1="0" y1="0" x2="1" y2="0">' +
+  '<stop offset="0" stop-color="#3b82f6"/>' +
+  '<stop offset="1" stop-color="#5eead4"/>' +
+  "</linearGradient>" +
+  "</defs>" +
+  '<rect x="10" y="10" width="236" height="236" rx="56" fill="url(#a)" stroke="#2c4d84" stroke-width="6"/>' +
+  '<path d="M56 76C108 76 144 134 200 134V162C140 162 104 104 56 104Z" fill="url(#b)"/>' +
+  '<path d="M56 120C104 148 140 198 200 164V188C138 222 100 170 56 144Z" fill="url(#c)"/>' +
+  "</svg>";
+
+/**
+ * Replaces Moonlight's Qt QRC `:/res/moonlight.svg` white-circle icon in-place
+ * with SilkWarp's vector logo (padded to the exact big-endian uint32 QRC slot
+ * length). Because Moonlight calls `SDL_SetWindowIcon` and `QWindow::setIcon`
+ * using `:/res/moonlight.svg`, patching it guarantees every stream window title
+ * bar (`ICON_SMALL`), taskbar entry, and dialog uses SilkWarp's native
+ * in-process HICON at every Windows DPI scale.
+ */
+function patchMoonlightEmbeddedSvg(exePath) {
+  const buf = fs.readFileSync(exePath);
+  const replacement = Buffer.from(SILKWARP_EMBEDDED_SVG, "utf8");
+  if (buf.indexOf(replacement) >= 0) {
+    return { status: "already_patched", slotBytes: replacement.length };
+  }
+
+  const marker = Buffer.from(
+    '<!-- Generator: Gravit.io --><svg xmlns="http://www.w3.org/2000/svg"',
+    "utf8",
+  );
+  const markerPos = buf.indexOf(marker);
+  if (markerPos < 0) {
+    return { status: "marker_not_found", slotBytes: 0 };
+  }
+
+  const searchFrom = Math.max(4, markerPos - 80);
+  const xmlPos = buf.indexOf(Buffer.from("<?xml", "utf8"), searchFrom);
+  const start = xmlPos >= searchFrom && xmlPos < markerPos ? xmlPos : markerPos;
+  const endTag = Buffer.from("</svg>", "utf8");
+  const endPos = buf.indexOf(endTag, markerPos);
+  if (endPos < 0) {
+    throw new Error("Malformed moonlight.svg QRC entry: missing </svg>");
+  }
+  const end = endPos + endTag.length;
+  const slotLen = end - start;
+  const qrcDeclaredLen = buf.readUInt32BE(start - 4);
+  if (qrcDeclaredLen !== slotLen) {
+    throw new Error(
+      `QRC length header mismatch for moonlight.svg: header=${qrcDeclaredLen}, measured=${slotLen}`,
+    );
+  }
+  if (replacement.length > slotLen) {
+    throw new Error(
+      `SilkWarp SVG (${replacement.length} B) exceeds moonlight.svg QRC slot (${slotLen} B)`,
+    );
+  }
+
+  const padded = Buffer.alloc(slotLen, 0x20); // trailing XML whitespace
+  replacement.copy(padded, 0);
+  padded.copy(buf, start);
+  fs.writeFileSync(exePath, buf);
+  return { status: "patched", slotBytes: slotLen, svgBytes: replacement.length };
+}
+
 /**
  * electron-builder `afterPack` hook.
  *
  * Embeds `build/icon.ico` and SilkWarp metadata natively into BOTH:
  *   1. `SilkWarp.exe` (Electron shell, since `signAndEditExecutable: false` skips online winCodeSign download)
- *   2. `resources/moonlight/Moonlight.exe` (remote stream window — strips Qt's `IDI_ICON1` first
- *      so Windows Taskbar, Alt+Tab, and Explorer all use SilkWarp's crisp multi-res brand icon).
+ *   2. `resources/moonlight/Moonlight.exe` (remote stream window — strips Qt's `IDI_ICON1`,
+ *      embeds SilkWarp's multi-DPI `icon.ico` at `#1`, and patches Qt QRC `:/res/moonlight.svg`
+ *      so Windows Taskbar, Alt+Tab, and the stream window's top-left title bar icon all render
+ *      SilkWarp's crisp blue brand icon natively in-process).
  */
 exports.default = async function afterPack(context) {
   if (context.electronPlatformName !== "win32") return;
@@ -133,6 +209,7 @@ exports.default = async function afterPack(context) {
       fileDescription: "SilkWarp 零配置极速远控",
       setVersion: true,
       stripOldIcons: false,
+      patchMoonlightSvg: false,
     },
     {
       exe: path.join(context.appOutDir, "resources", "moonlight", "Moonlight.exe"),
@@ -140,6 +217,7 @@ exports.default = async function afterPack(context) {
       fileDescription: "SilkWarp 远程画面引擎",
       setVersion: false,
       stripOldIcons: true,
+      patchMoonlightSvg: true,
     },
   ];
 
@@ -168,5 +246,14 @@ exports.default = async function afterPack(context) {
     }
     execFileSync(rcedit, args, { stdio: "inherit", windowsHide: true });
     console.log(`[afterPack] Embedded SilkWarp icon into ${path.relative(context.appOutDir, target.exe)}`);
+    if (target.patchMoonlightSvg) {
+      const svgRes = patchMoonlightEmbeddedSvg(target.exe);
+      console.log(
+        `[afterPack] Patched embedded moonlight.svg in ${path.relative(context.appOutDir, target.exe)}: ${svgRes.status} (${svgRes.slotBytes} B slot)`,
+      );
+    }
   }
 };
+
+exports.patchMoonlightEmbeddedSvg = patchMoonlightEmbeddedSvg;
+exports.SILKWARP_EMBEDDED_SVG = SILKWARP_EMBEDDED_SVG;

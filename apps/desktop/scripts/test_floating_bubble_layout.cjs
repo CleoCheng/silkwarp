@@ -11,6 +11,7 @@ const {
   EDGE_MARGIN,
   PANEL_MAX_SIZE,
   clampBubbleFreeBounds,
+  clampFloatingWindowPosition,
   computeFloatingWindowBounds,
   normalizeBubbleAnchor,
   normalizeBubbleMode,
@@ -137,6 +138,30 @@ test("computeFloatingWindowBounds & clampBubbleFreeBounds: classic bar mode & fr
   const dragged = clampBubbleFreeBounds({ x: -100, y: 5000, boundsRect: DESKTOP_1440P_WORK });
   assert.equal(dragged.x, EDGE_MARGIN);
   assert.equal(dragged.y, DESKTOP_1440P_WORK.height - BUBBLE_SIZE.height - EDGE_MARGIN);
+
+  // 2D bar drag offsets (both X and Y) are preserved and clamped cleanly within boundsRect.
+  const barMoved2d = computeFloatingWindowBounds({
+    mode: "bar",
+    expanded: false,
+    anchor: DEFAULT_BUBBLE_ANCHOR,
+    containerRect: { x: 200, y: 100, width: 1200, height: 800 },
+    boundsRect: DESKTOP_1440P_WORK,
+    barOffsetX: -120,
+    barOffsetY: 240,
+  });
+  assert.equal(barMoved2d.clampedBarOffsetX, -120);
+  assert.equal(barMoved2d.clampedBarOffsetY, 240);
+  assert.equal(barMoved2d.y, 100 + EDGE_MARGIN + 240);
+
+  const clampedGeneric = clampFloatingWindowPosition({
+    x: 2400,
+    y: -50,
+    width: BAR_SIZE.width,
+    height: BAR_SIZE.height,
+    boundsRect: DESKTOP_1440P_WORK,
+  });
+  assert.equal(clampedGeneric.x, DESKTOP_1440P_WORK.width - BAR_SIZE.width - EDGE_MARGIN);
+  assert.equal(clampedGeneric.y, EDGE_MARGIN);
 });
 
 test("snapBubbleToEdge: chooses nearest edge with top-corner anti-hijack guard", () => {

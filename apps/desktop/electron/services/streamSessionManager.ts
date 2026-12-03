@@ -488,14 +488,14 @@ export class StreamSessionManager {
       return {
         level: "poor",
         label: "网络波动较大",
-        detail: "本地光标仍可正常移动，点击响应可能稍慢",
+        detail: "画面偶发卡顿，鼠标可随时自由移出窗口操作",
       };
     }
     if (loss >= 1 || lat >= 75 || recentWarn) {
       return {
         level: "mild",
         label: "网络略有波动",
-        detail: "已开启平滑缓冲，本地光标不受影响",
+        detail: "已开启平滑缓冲，操作响应可能稍慢",
       };
     }
     return undefined;
@@ -586,7 +586,7 @@ export class StreamSessionManager {
         this.active !== active ||
         this.moonlight !== child ||
         !active.preset.absoluteMouse ||
-        active.preset.localCursor === false ||
+        active.preset.localCursor !== true ||
         liveDiag.snapshot().localCursorShown ||
         localCursorAttempts >= 2
       ) {
@@ -599,7 +599,7 @@ export class StreamSessionManager {
           this.active !== active ||
           this.moonlight !== child ||
           !active.preset.absoluteMouse ||
-          active.preset.localCursor === false ||
+          active.preset.localCursor !== true ||
           liveDiag.snapshot().localCursorShown ||
           localCursorAttempts >= 2
         ) {
@@ -674,7 +674,7 @@ export class StreamSessionManager {
         if (snap.softwareDecoder) {
           active.linkHint = "检测到软件解码（CPU 负载偏高），建议切回 H.264/HEVC 或检查显卡驱动";
         } else if (snap.networkWarnings >= 3 && active.networkStatus && !active.canUpgradeRoute) {
-          active.linkHint = "网络波动频繁（本地光标正常，可点下方「稳流」降码率或开启抗 UDP 限速）";
+          active.linkHint = "网络波动频繁（可点「稳流」降码率或开启抗 UDP 限速）";
         }
         this.broadcast();
       }
@@ -2058,9 +2058,9 @@ export class StreamSessionManager {
       }
       this.broadcast();
       this.tracker.sendHotkey("mouse_mode");
-      if (targetAbsolute && preset.localCursor !== false && !active.localCursorActive) {
+      if (targetAbsolute && preset.localCursor === true && !active.localCursorActive) {
         const t = setTimeout(() => {
-          if (this.active === active && active.preset.absoluteMouse && !active.localCursorActive) {
+          if (this.active === active && active.preset.absoluteMouse && active.preset.localCursor === true && !active.localCursorActive) {
             this.tracker?.sendHotkey("show_cursor");
           }
         }, 180);
@@ -2075,7 +2075,7 @@ export class StreamSessionManager {
   async toggleLocalCursor(enabled?: boolean): Promise<ActiveSessionState | null> {
     const current = this.store.get().preset;
     const active = this.active;
-    const curVal = active ? active.preset.localCursor !== false : current.localCursor !== false;
+    const curVal = active ? active.preset.localCursor === true : current.localCursor === true;
     const nextVal = typeof enabled === "boolean" ? enabled : !curVal;
 
     const preset = normalizeStreamPreset({ ...(active ? active.preset : current), localCursor: nextVal });
@@ -2248,6 +2248,18 @@ export class StreamSessionManager {
       this.broadcast();
     }
     return this.active;
+  }
+
+  startFloatingDrag(): void {
+    this.floatingBar?.beginDrag();
+  }
+
+  moveFloatingDrag(): void {
+    this.floatingBar?.updateDrag();
+  }
+
+  endFloatingDrag(): void {
+    this.floatingBar?.endDrag();
   }
 
   moveBubbleTo(screenX: number, screenY: number): void {

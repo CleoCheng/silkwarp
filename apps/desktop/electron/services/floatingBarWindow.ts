@@ -5,8 +5,10 @@ import {
   BAR_SIZE,
   BUBBLE_SIZE,
   DEFAULT_BUBBLE_ANCHOR,
+  EDGE_MARGIN,
   type Rect,
   clampBubbleFreeBounds,
+  clampFloatingWindowPosition,
   computeFloatingWindowBounds,
   normalizeBubbleAnchor,
   normalizeBubbleMode,
@@ -36,7 +38,9 @@ export class FloatingBarWindow {
   private anchor: FloatingBubbleAnchor;
   private expanded = false;
   private dragging = false;
+  private dragGrab: { offsetX: number; offsetY: number; width: number; height: number } | null = null;
   private offsetX = 0;
+  private offsetY = 0;
   private lastRect: WindowRect | null = null;
   private lastAppliedBounds: Rect | null = null;
   private lastState: ActiveSessionState | null = null;
@@ -141,6 +145,7 @@ export class FloatingBarWindow {
       this.ready = false;
       this.loaded = false;
       this.dragging = false;
+      this.dragGrab = null;
       this.lastAppliedBounds = null;
     });
   }
@@ -238,8 +243,10 @@ export class FloatingBarWindow {
       containerRect,
       boundsRect,
       barOffsetX: this.offsetX,
+      barOffsetY: this.offsetY,
     });
     this.offsetX = computed.clampedBarOffsetX;
+    this.offsetY = computed.clampedBarOffsetY;
 
     const prev = this.lastAppliedBounds;
     if (
@@ -252,13 +259,19 @@ export class FloatingBarWindow {
       return;
     }
 
+    const sizeChanged = !prev || prev.width !== computed.width || prev.height !== computed.height;
     this.lastAppliedBounds = {
       x: computed.x,
       y: computed.y,
       width: computed.width,
       height: computed.height,
     };
-    win.setBounds(this.lastAppliedBounds, false);
+    if (sizeChanged) {
+      win.setBounds(this.lastAppliedBounds, false);
+    } else {
+      // Avoid Windows DPI resizable:false size drift during pure position updates.
+      win.setPosition(computed.x, computed.y, false);
+    }
   }
 
   updateAnchor(winRect: WindowRect | null): void {
@@ -301,6 +314,7 @@ export class FloatingBarWindow {
     if (this.mode === next) return;
     this.mode = next;
     this.dragging = false;
+    this.dragGrab = null;
     this.updateAnchor(this.lastRect);
     this.onPrefsChange?.({ mode: this.mode, anchor: this.getAnchor() });
   }
@@ -309,6 +323,7 @@ export class FloatingBarWindow {
     if (this.expanded === expanded) return;
     this.expanded = expanded;
     this.dragging = false;
+    this.dragGrab = null;
     if (!this.win || this.win.isDestroyed()) return;
     this.updateAnchor(this.lastRect);
     if (expanded) {
@@ -333,6 +348,78 @@ export class FloatingBarWindow {
     return Boolean(this.win && !this.win.isDestroyed() && this.win.isFocused());
   }
 
+  beginDrag(): void {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    const cursor = screen.getCursorScreenPoint();
+    const bounds = win.getBounds();
+    const width = this.lastAppliedBounds?.width || bounds.width;
+    const height = this.lastAppliedBounds?.height || bounds.height;
+    this.dragging = true;
+    this.dragGrab = {
+      offsetX: cursor.x - bounds.x,
+      offsetY: cursor.y - bounds.y,
+      width,
+      height,
+    };
+  }
+
+  updateDrag(): void {
+    const win = this.win;
+    if (!win || win.isDestroyed()) return;
+    if (!this.dragging || !this.dragGrab) {
+      this.beginDrag();
+    }
+    const grab = this.dragGrab;
+    if (!grab) return;
+    const cursor = screen.getCursorScreenPoint();
+    const rawX = cursor.x - grab.offsetX;
+    const rawY = cursor.y - grab.offsetY;
+    const display = screen.getDisplayNearestPoint(cursor);
+    const boundsRect = this.lastRect?.fullscreen ? display.bounds : display.workArea;
+    const clamped = clampFloatingWindowPosition({
+      x: rawX,
+      y: rawY,
+      width: grab.width,
+      height: grab.height,
+      boundsRect,
+    });
+    const prev = this.lastAppliedBounds;
+    if (prev && prev.x === clamped.x && prev.y === clamped.y) return;
+    this.lastAppliedBounds = clamped;
+    win.setPosition(clamped.x, clamped.y, false);
+  }
+
+  endDrag(): void {
+    const win = this.win;
+    const wasDragging = this.dragging;
+    const grab = this.dragGrab;
+    this.dragging = false;
+    this.dragGrab = null;
+    if (!win || win.isDestroyed() || !wasDragging) return;
+
+    const curBounds = this.lastAppliedBounds ?? win.getBounds();
+    const width = grab?.width || curBounds.width;
+    const height = grab?.height || curBounds.height;
+    const finalRect: Rect = { x: curBounds.x, y: curBounds.y, width, height };
+    const { containerRect } = this.resolveContainerAndBounds(this.lastRect);
+
+    if (this.mode === "bubble" && !this.expanded) {
+      this.anchor = snapBubbleToEdge({ bubbleRect: finalRect, containerRect });
+      this.positionFor(this.lastRect);
+      this.onPrefsChange?.({ mode: this.mode, anchor: this.getAnchor() });
+      return;
+    }
+
+    if (this.mode === "bar") {
+      const baseX = Math.round(containerRect.x + (containerRect.width - width) / 2);
+      const baseY = containerRect.y + EDGE_MARGIN;
+      this.offsetX = Math.round(finalRect.x - baseX);
+      this.offsetY = Math.round(finalRect.y - baseY);
+      this.positionFor(this.lastRect);
+    }
+  }
+
   moveBubbleTo(screenX: number, screenY: number): void {
     const win = this.win;
     if (!win || win.isDestroyed() || this.expanded || this.mode !== "bubble") return;
@@ -346,24 +433,26 @@ export class FloatingBarWindow {
     const boundsRect = this.lastRect?.fullscreen ? display.bounds : display.workArea;
     const clamped = clampBubbleFreeBounds({ x: screenX, y: screenY, boundsRect });
     this.lastAppliedBounds = clamped;
-    win.setBounds(clamped, false);
+    win.setPosition(clamped.x, clamped.y, false);
   }
 
   finishBubbleDrag(): void {
     const win = this.win;
     const wasDragging = this.dragging;
     this.dragging = false;
+    this.dragGrab = null;
     if (!win || win.isDestroyed() || !wasDragging || this.expanded || this.mode !== "bubble") return;
 
-    const bubbleRect = win.getBounds();
+    const bubbleRect = this.lastAppliedBounds ?? win.getBounds();
     const { containerRect } = this.resolveContainerAndBounds(this.lastRect);
     this.anchor = snapBubbleToEdge({ bubbleRect, containerRect });
     this.positionFor(this.lastRect);
     this.onPrefsChange?.({ mode: this.mode, anchor: this.getAnchor() });
   }
 
-  nudgeOffset(deltaX: number): void {
+  nudgeOffset(deltaX: number, deltaY = 0): void {
     this.offsetX += Math.round(deltaX);
+    this.offsetY += Math.round(deltaY);
     this.updateAnchor(this.lastRect);
   }
 
@@ -412,6 +501,7 @@ export class FloatingBarWindow {
     this.ready = false;
     this.loaded = false;
     this.dragging = false;
+    this.dragGrab = null;
     this.lastAppliedBounds = null;
     this.lastState = null;
     if (!win) return;

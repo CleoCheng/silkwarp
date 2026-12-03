@@ -43,6 +43,8 @@ export interface PersistedState {
   streamQualityByDevice: Record<string, StreamQualitySummary>;
   floatingBarMode: FloatingBarMode;
   floatingBubbleAnchor: FloatingBubbleAnchor;
+  /** One-time v3.12 migration flag clearing legacy v3.10–v3.11 default `localCursor: true` that caused double-cursor ghosting. */
+  localCursorGhostFixMigrated?: boolean;
 }
 
 function normalizeApiUrl(raw: unknown): string {
@@ -127,6 +129,7 @@ export class StateStore {
       streamQualityByDevice: {},
       floatingBarMode: "bar",
       floatingBubbleAnchor: { ...DEFAULT_BUBBLE_ANCHOR },
+      localCursorGhostFixMigrated: true,
     };
     try {
       if (!fs.existsSync(this.filePath)) {
@@ -176,6 +179,13 @@ export class StateStore {
         floatingBubbleAnchor: normalizeBubbleAnchor(parsed.floatingBubbleAnchor),
       };
       let needsSync = false;
+      if (parsed.localCursorGhostFixMigrated !== true) {
+        if (merged.preset.localCursor) {
+          merged.preset = normalizeStreamPreset({ ...merged.preset, localCursor: false });
+        }
+        merged.localCursorGhostFixMigrated = true;
+        needsSync = true;
+      }
       if (!merged.apiUrl && this.externalConfig.apiUrl) {
         merged.apiUrl = this.externalConfig.apiUrl;
         needsSync = true;

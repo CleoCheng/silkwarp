@@ -132,6 +132,9 @@ const api = {
     ipcRenderer.invoke("session:setBarExpanded", expanded),
   setSessionFloatingMode: (mode: FloatingBarMode): Promise<ActiveSessionState | null> =>
     ipcRenderer.invoke("session:setFloatingMode", mode),
+  startSessionFloatingDrag: (): Promise<void> => ipcRenderer.invoke("session:startDrag"),
+  moveSessionFloatingDrag: (): Promise<void> => ipcRenderer.invoke("session:dragMove"),
+  endSessionFloatingDrag: (): Promise<void> => ipcRenderer.invoke("session:endDrag"),
   moveSessionBubble: (x: number, y: number): Promise<void> =>
     ipcRenderer.invoke("session:moveBubble", { x, y }),
   finishSessionBubbleDrag: (): Promise<void> => ipcRenderer.invoke("session:finishBubbleDrag"),

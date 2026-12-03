@@ -9,9 +9,9 @@ import type { BubbleDockEdge, FloatingBarMode, FloatingBubbleAnchor, WindowRect 
  * load the compiled CommonJS module directly.
  */
 
-export const BUBBLE_SIZE = { width: 64, height: 64 } as const;
-export const BAR_SIZE = { width: 564, height: 46 } as const;
-export const PANEL_MAX_SIZE = { width: 616, height: 590 } as const;
+export const BUBBLE_SIZE = { width: 68, height: 68 } as const;
+export const BAR_SIZE = { width: 616, height: 54 } as const;
+export const PANEL_MAX_SIZE = { width: 644, height: 616 } as const;
 export const EDGE_MARGIN = 6;
 
 export interface Rect {
@@ -140,18 +140,33 @@ function computeCollapsedBubbleOrigin(
 }
 
 /**
+ * Clamps arbitrary floating-window coordinates (`bar`, `bubble`, or expanded
+ * drawer) inside `boundsRect` during an active 2D drag so the window stays
+ * fully visible and reachable on any display.
+ */
+export function clampFloatingWindowPosition(input: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  boundsRect: Rect;
+}): Rect {
+  const pos = clampToBounds(input.x, input.y, input.width, input.height, input.boundsRect);
+  return { x: pos.x, y: pos.y, width: input.width, height: input.height };
+}
+
+/**
  * Clamps free bubble coordinates inside `boundsRect` during an active drag so
  * the bubble stays fully reachable on any display.
  */
 export function clampBubbleFreeBounds(input: { x: number; y: number; boundsRect: Rect }): Rect {
-  const pos = clampToBounds(
-    input.x,
-    input.y,
-    BUBBLE_SIZE.width,
-    BUBBLE_SIZE.height,
-    input.boundsRect,
-  );
-  return { x: pos.x, y: pos.y, width: BUBBLE_SIZE.width, height: BUBBLE_SIZE.height };
+  return clampFloatingWindowPosition({
+    x: input.x,
+    y: input.y,
+    width: BUBBLE_SIZE.width,
+    height: BUBBLE_SIZE.height,
+    boundsRect: input.boundsRect,
+  });
 }
 
 /**
@@ -166,10 +181,19 @@ export function computeFloatingWindowBounds(input: {
   containerRect: Rect;
   boundsRect: Rect;
   barOffsetX: number;
-}): { x: number; y: number; width: number; height: number; clampedBarOffsetX: number } {
+  barOffsetY?: number;
+}): {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  clampedBarOffsetX: number;
+  clampedBarOffsetY: number;
+} {
   const mode = normalizeBubbleMode(input.mode);
   const anchor = normalizeBubbleAnchor(input.anchor);
   const { containerRect, boundsRect } = input;
+  const barOffsetY = typeof input.barOffsetY === "number" && Number.isFinite(input.barOffsetY) ? input.barOffsetY : 0;
 
   if (!input.expanded) {
     if (mode === "bubble") {
@@ -180,15 +204,17 @@ export function computeFloatingWindowBounds(input: {
         width: BUBBLE_SIZE.width,
         height: BUBBLE_SIZE.height,
         clampedBarOffsetX: input.barOffsetX,
+        clampedBarOffsetY: barOffsetY,
       };
     }
 
-    const width = Math.min(BAR_SIZE.width, Math.max(260, boundsRect.width - EDGE_MARGIN * 2));
+    const width = Math.min(BAR_SIZE.width, Math.max(280, boundsRect.width - EDGE_MARGIN * 2));
     const height = BAR_SIZE.height;
     const baseX = Math.round(containerRect.x + (containerRect.width - width) / 2);
+    const baseY = containerRect.y + EDGE_MARGIN;
     const pos = clampToBounds(
       baseX + Math.round(input.barOffsetX),
-      containerRect.y + EDGE_MARGIN,
+      baseY + Math.round(barOffsetY),
       width,
       height,
       boundsRect,
@@ -199,11 +225,12 @@ export function computeFloatingWindowBounds(input: {
       width,
       height,
       clampedBarOffsetX: pos.x - baseX,
+      clampedBarOffsetY: pos.y - baseY,
     };
   }
 
-  const panelWidth = Math.min(PANEL_MAX_SIZE.width, Math.max(340, boundsRect.width - EDGE_MARGIN * 2));
-  const panelHeight = Math.min(PANEL_MAX_SIZE.height, Math.max(360, boundsRect.height - EDGE_MARGIN * 2));
+  const panelWidth = Math.min(PANEL_MAX_SIZE.width, Math.max(360, boundsRect.width - EDGE_MARGIN * 2));
+  const panelHeight = Math.min(PANEL_MAX_SIZE.height, Math.max(380, boundsRect.height - EDGE_MARGIN * 2));
 
   if (mode === "bubble") {
     const bubble = computeCollapsedBubbleOrigin(anchor, containerRect, boundsRect);
@@ -228,13 +255,15 @@ export function computeFloatingWindowBounds(input: {
       width: panelWidth,
       height: panelHeight,
       clampedBarOffsetX: input.barOffsetX,
+      clampedBarOffsetY: barOffsetY,
     };
   }
 
   const baseX = Math.round(containerRect.x + (containerRect.width - panelWidth) / 2);
+  const baseY = containerRect.y + EDGE_MARGIN;
   const pos = clampToBounds(
     baseX + Math.round(input.barOffsetX),
-    containerRect.y + EDGE_MARGIN,
+    baseY + Math.round(barOffsetY),
     panelWidth,
     panelHeight,
     boundsRect,
@@ -245,6 +274,7 @@ export function computeFloatingWindowBounds(input: {
     width: panelWidth,
     height: panelHeight,
     clampedBarOffsetX: pos.x - baseX,
+    clampedBarOffsetY: pos.y - baseY,
   };
 }
 

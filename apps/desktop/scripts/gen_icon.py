@@ -98,15 +98,50 @@ def render_icon(size: int) -> bytes:
     return bytes(buf)
 
 
+def encode_bmp_dib(rgba: bytes, size: int) -> bytes:
+    """Encode top-down RGBA bytes into an uncompressed 32-bit ICO BITMAPINFOHEADER DIB."""
+    xor_rows = bytearray()
+    and_stride = ((size + 31) // 32) * 4
+    and_rows = bytearray()
+    for y in range(size - 1, -1, -1):
+        and_row = bytearray(and_stride)
+        row_off = y * size * 4
+        for x in range(size):
+            i = row_off + x * 4
+            r, g, b, a = rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]
+            xor_rows.extend((b, g, r, a))
+            if a == 0:
+                and_row[x // 8] |= 0x80 >> (x % 8)
+        and_rows.extend(and_row)
+    bih = struct.pack(
+        "<IiiHHIIiiII",
+        40,
+        size,
+        size * 2,
+        1,
+        32,
+        0,
+        len(xor_rows) + len(and_rows),
+        0,
+        0,
+        0,
+        0,
+    )
+    return bih + bytes(xor_rows) + bytes(and_rows)
+
+
 def write_ico(sizes: list[int], out_path: Path) -> None:
-    """Write a multi-size Windows ICO wrapping PNG-encoded icon frames."""
-    pngs = [(s, encode_png(render_icon(s), s)) for s in sizes]
-    header = struct.pack("<HHH", 0, 1, len(pngs))
+    """Write a multi-DPI Windows ICO (uncompressed 32bpp DIB for <256px, PNG for 256px)."""
+    frames = [
+        (s, encode_png(render_icon(s), s) if s >= 256 else encode_bmp_dib(render_icon(s), s))
+        for s in sizes
+    ]
+    header = struct.pack("<HHH", 0, 1, len(frames))
     entries = bytearray()
-    offset = 6 + 16 * len(pngs)
+    offset = 6 + 16 * len(frames)
     payload = bytearray()
 
-    for s, data in pngs:
+    for s, data in frames:
         w = 0 if s >= 256 else s
         h = 0 if s >= 256 else s
         entries.extend(struct.pack("<BBBBHHII", w, h, 0, 0, 1, 32, len(data), offset))
@@ -120,7 +155,7 @@ def main() -> None:
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     png256 = encode_png(render_icon(256), 256)
     (BUILD_DIR / "icon.png").write_bytes(png256)
-    write_ico([16, 32, 48, 256], BUILD_DIR / "icon.ico")
+    write_ico([16, 20, 24, 32, 48, 64, 256], BUILD_DIR / "icon.ico")
     print(f"Generated {BUILD_DIR / 'icon.png'} and {BUILD_DIR / 'icon.ico'}")
 
 
