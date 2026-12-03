@@ -830,6 +830,8 @@ export function SessionBar() {
 
   const statusDot = state.reconnecting ? (
     <span className={`h-2 w-2 rounded-full ${pulse ? "bg-amber-300" : "bg-amber-500/40"} transition-colors`} />
+  ) : netWarn ? (
+    <span className="h-2 w-2 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.85)]" />
   ) : (
     <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
   );
@@ -840,7 +842,7 @@ export function SessionBar() {
         <button
           type="button"
           aria-label="展开远程控制气泡"
-          title={`${state.device.name} · ${route} ${latency} · 单击展开工具箱 / 拖动贴边 / ${hotkeyLabel} 全屏 / Ctrl+Alt+B 开关`}
+          title={`${state.device.name} · ${route} ${latency}${netWarn ? ` · ${netWarn.label}` : ""} · 单击展开工具箱 / 拖动贴边 / ${hotkeyLabel} 全屏 / Ctrl+Alt+B 开关`}
           onPointerEnter={() => setBubbleHovered(true)}
           onPointerLeave={() => setBubbleHovered(false)}
           onPointerDown={startBubblePointer}
@@ -860,7 +862,9 @@ export function SessionBar() {
                 ? pulse
                   ? "bg-amber-300"
                   : "bg-amber-500/40"
-                : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.95)]"
+                : netWarn
+                  ? "bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]"
+                  : "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.95)]"
             }`}
           />
           {dragActive ? (

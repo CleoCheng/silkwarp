@@ -1471,15 +1471,27 @@ namespace SilkWarpWinHelper
                 }
             }
 
-            // Native app icons are embedded directly into SilkWarp.exe & Moonlight.exe
-            // resources at pack time (`after_pack.cjs` / rcedit). Avoid sending a
-            // cross-process LoadImageW HICON via WM_SETICON, which Windows 11 Taskbar
-            // cannot dereference across processes and renders as a blank white icon.
+            // Load SilkWarp's multi-resolution icon so we also override any runtime
+            // `SDL_SetWindowIcon` call from Moonlight on the live `SDL_app` HWND.
+            // Handles remain owned & alive until this helper exits when the stream ends.
             IntPtr hSmallIcon = IntPtr.Zero;
             IntPtr hBigIcon = IntPtr.Zero;
-            if (!string.IsNullOrEmpty(iconPath))
+            if (!string.IsNullOrEmpty(iconPath) && File.Exists(iconPath))
             {
-                // Accepted for CLI backward compatibility; icon comes natively from PE resource.
+                try
+                {
+                    hSmallIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, 1u, 16, 16, 0x0010u);
+                    hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, 1u, 0, 0, 0x0010u | 0x0040u);
+                    if (hBigIcon == IntPtr.Zero)
+                    {
+                        hBigIcon = Win32Native.LoadImageW(IntPtr.Zero, iconPath, 1u, 32, 32, 0x0010u);
+                    }
+                }
+                catch
+                {
+                    hSmallIcon = IntPtr.Zero;
+                    hBigIcon = IntPtr.Zero;
+                }
             }
 
             try
@@ -1507,6 +1519,7 @@ namespace SilkWarpWinHelper
             IntPtr lastChromeHwnd = IntPtr.Zero;
             bool lastChromeFullscreen = false;
             IntPtr lastIconHwnd = IntPtr.Zero;
+            long iconReapplyDueMs = 0L;
             IntPtr lastImeHwnd = IntPtr.Zero;
             bool wasForeground = false;
             bool wasFullscreen = false;
@@ -1695,10 +1708,12 @@ namespace SilkWarpWinHelper
                                     lastChromeFullscreen = fullscreen;
                                 }
 
-                                if (hwnd != lastIconHwnd && (hSmallIcon != IntPtr.Zero || hBigIcon != IntPtr.Zero))
+                                if ((hwnd != lastIconHwnd || (iconReapplyDueMs > 0L && nowMs >= iconReapplyDueMs)) && (hSmallIcon != IntPtr.Zero || hBigIcon != IntPtr.Zero))
                                 {
+                                    bool isNewIconHwnd = (hwnd != lastIconHwnd);
                                     ApplyWindowIcons(hwnd, hSmallIcon, hBigIcon);
                                     lastIconHwnd = hwnd;
+                                    iconReapplyDueMs = isNewIconHwnd ? (nowMs + 500L) : 0L;
                                 }
 
                                 if (!string.IsNullOrEmpty(desiredTitle))

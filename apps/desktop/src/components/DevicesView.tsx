@@ -270,6 +270,24 @@ export function DevicesView({
     };
   }, []);
 
+  useEffect(() => {
+    if (!detailTarget && !editTarget && !transferDevice && !passwordPrompt) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (passwordPrompt && !submittingPassword) {
+        closePasswordPrompt();
+      } else if (editTarget) {
+        setEditTarget(null);
+      } else if (detailTarget) {
+        setDetailTarget(null);
+      } else if (transferDevice) {
+        closeTransferModal();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [detailTarget, editTarget, transferDevice, passwordPrompt, submittingPassword]);
+
   function updatePresetSafe(next: StreamPreset) {
     void onUpdatePreset(next).catch((err) => notify(err instanceof Error ? err.message : String(err)));
   }
@@ -1501,7 +1519,22 @@ export function DevicesView({
                   <span className="text-slate-400 flex items-center gap-1 shrink-0">
                     <Cpu className="w-3.5 h-3.5 text-sky-400" /> 显卡
                   </span>
-                  <span className="text-slate-200 truncate text-right font-medium">{d.gpu || "检测中"}</span>
+                  <span className="text-slate-200 truncate text-right font-medium" title={d.gpu || ""}>
+                    {(() => {
+                      const parts = (d.gpu || "")
+                        .split(/\s*\/\s*/)
+                        .map((s) => s.trim())
+                        .filter(Boolean);
+                      if (parts.length === 0) return "检测中";
+                      const physical = parts.filter(
+                        (n) =>
+                          !/orayidd|gameviewer|sudomaker|apollo|iddsample|parsec|virtual\s*display|indirect\s*display|microsoft\s+(?:basic|remote)\s+display|luminoncore|spacedesk|todesk|sunlogin|citrix/i.test(
+                            n,
+                          ),
+                      );
+                      return Array.from(new Set(physical.length > 0 ? physical : parts)).join(" / ");
+                    })()}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-slate-400 shrink-0">处理器</span>

@@ -83,9 +83,26 @@ function getMoonlightBackupIniPath(): string | null {
 export function syncMoonlightCertBackup(activeIniPath?: string | null): boolean {
   const iniPath = activeIniPath || getMoonlightIniPath();
   if (!iniPath) return false;
-  return syncMoonlightCertFiles(iniPath, getMoonlightBackupIniPath(), [
+  const localAppData = (process.env.LOCALAPPDATA || "").trim();
+  const appData = (process.env.APPDATA || "").trim();
+  const extraSources = [
     "C:\\Program Files\\SilkWarp\\resources\\moonlight\\Moonlight Game Streaming Project\\Moonlight.ini",
-  ]);
+    ...(localAppData
+      ? [
+          path.join(
+            localAppData,
+            "Programs",
+            "SilkWarp",
+            "resources",
+            "moonlight",
+            "Moonlight Game Streaming Project",
+            "Moonlight.ini",
+          ),
+        ]
+      : []),
+    ...(appData ? [path.join(appData, "Moonlight Game Streaming Project", "Moonlight.ini")] : []),
+  ];
+  return syncMoonlightCertFiles(iniPath, getMoonlightBackupIniPath(), extraSources);
 }
 
 /**

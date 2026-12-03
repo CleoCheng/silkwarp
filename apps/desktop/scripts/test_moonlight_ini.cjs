@@ -132,6 +132,14 @@ test("syncMoonlightCertFiles: backs up valid certs and restores them into fresh 
     assert.ok(restored.includes("uniqueid=abc1234567890def"), "uniqueid must be restored");
     assert.ok(restored.includes("1\\hostname=Think"), "[hosts] must be restored");
     assert.ok(restored.includes("connwarnings=false"), "restored ini must apply connwarnings=false");
+
+    // Step 3: restore from extraRestoreSources (e.g. legacy install dir) when backup is absent
+    const legacyOnlyIni = path.join(tmp, "install-c", "Moonlight.ini");
+    const freshBackup = path.join(tmp, "appdata2", "moonlight-certs-backup.ini");
+    assert.equal(syncMoonlightCertFiles(legacyOnlyIni, freshBackup, [activeIni]), true);
+    assert.ok(fs.existsSync(legacyOnlyIni), "legacy fallback must restore into active ini");
+    assert.ok(fs.existsSync(freshBackup), "legacy restore must also seed AppData backup");
+    assert.ok(fs.readFileSync(legacyOnlyIni, "utf-8").includes("connwarnings=false"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

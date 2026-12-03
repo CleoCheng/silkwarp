@@ -842,7 +842,7 @@ async function autoProvisionHostIfNeeded(forceManualRetry = false): Promise<void
  * Moonlight finishes writing its certificate to disk.
  */
 function scheduleGrantApolloPermissions(): void {
-  for (const delayMs of [1500, 4000, 8000]) {
+  for (const delayMs of [350, 1200, 3000, 6000]) {
     const timer = setTimeout(() => {
       const latest = store.get();
       if (!latest.token || !latest.isHost || !latest.apolloUser || !latest.apolloPass) return;
@@ -2094,6 +2094,25 @@ async function assertRemoteInputPermission(device: DeviceInfo): Promise<void> {
   assertInputAllowed(device, permInfo);
 }
 
+/**
+ * Right after a fast 1-RTT pairing finishes, the host grants `APOLLO_PERM_ALL`
+ * asynchronously (~350-1200ms). Wait briefly for `hasInput` to flip true instead
+ * of failing immediately on Apollo's initial `view|list` default permission.
+ */
+async function waitForRemoteInputPermission(device: DeviceInfo, maxWaitMs = 3200): Promise<void> {
+  const port = device.apollo_port || 47984;
+  const deadline = Date.now() + maxWaitMs;
+  let lastPerm: { paired: boolean; permission: number | null; hasInput: boolean; currentGameId: number } | null = null;
+  while (Date.now() < deadline) {
+    lastPerm = await probeRemoteApolloPermission(device.mesh_ip, port, 900).catch(() => null);
+    if (!lastPerm || !lastPerm.paired || lastPerm.hasInput || lastPerm.permission === null) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  assertInputAllowed(device, lastPerm);
+}
+
 type AgentSessionResult =
   | { ok: true; agentConnected: boolean; port: number; token: string; lanIps?: string[]; ipv6Ips?: string[] }
   | { ok: false; needsPassword?: boolean; retryAfterSec?: number; message: string };
@@ -2392,7 +2411,13 @@ ipcMain.handle(
         return deniedResult(settledAgent);
       }
 
-      const agentContext =
+      const agentContext: {
+        agentConnected: boolean;
+        agentPort: number;
+        agentToken: string;
+        lanIps?: string[];
+        ipv6Ips?: string[];
+      } =
         settledAgent && settledAgent.ok
           ? {
               agentConnected: settledAgent.agentConnected,
@@ -2519,6 +2544,29 @@ ipcMain.handle(
         latencyMs: liveLink.latencyMs,
       });
 
+      // Ensure the in-flight Mesh Agent authentication (for passwordless hosts)
+      // has settled so 1-RTT direct pairing works even when agent auth takes >60ms.
+      if (!agentContext.agentConnected) {
+        const lateAgent = await Promise.race([
+          agentPromise,
+          new Promise<null>((resolve) => {
+            const t = setTimeout(() => resolve(null), 1200);
+            t.unref?.();
+          }),
+        ]);
+        if (lateAgent && !lateAgent.ok) {
+          emitConnectProgress(null);
+          return deniedResult(lateAgent);
+        }
+        if (lateAgent && lateAgent.ok && lateAgent.agentConnected && lateAgent.token) {
+          agentContext.agentConnected = true;
+          agentContext.agentPort = lateAgent.port;
+          agentContext.agentToken = lateAgent.token;
+          agentContext.lanIps = lateAgent.lanIps;
+          agentContext.ipv6Ips = lateAgent.ipv6Ips;
+        }
+      }
+
       let lastReason = "安全配对未响应";
       for (let attempt = 0; attempt < 2; attempt++) {
         const s = store.get();
@@ -2528,6 +2576,7 @@ ipcMain.handle(
           await new Promise((r) => setTimeout(r, 250));
           let remoteFailure = "";
           let handledDirect = false;
+          let autoPairDisabled = false;
 
           // Fast-path: submit PIN directly over the 1ms Mesh/LAN agent (~0.6s total
           // instead of waiting 15-30s for a tray host to poll the cloud control plane).
@@ -2547,12 +2596,19 @@ ipcMain.handle(
                 remoteFailure = directRes.message;
               }
             } catch (err) {
-              // Fall back cleanly to cloud control-plane pairing for older hosts (404)
-              // or transient agent failures.
+              // Fail fast if the host explicitly disabled auto-pairing; otherwise fall
+              // back cleanly to cloud control-plane pairing for older hosts (404).
               if (err instanceof AgentClientError && err.statusCode === 403) {
-                remoteFailure = "被控端未开启自动安全配对";
+                remoteFailure = "被控端未开启自动安全配对，请在对方【本机受控】开启后重试";
+                autoPairDisabled = true;
               }
             }
+          }
+
+          if (autoPairDisabled) {
+            pairProc.cancel();
+            lastReason = remoteFailure;
+            break;
           }
 
           let pairOutcome: { ok: boolean; output: string };
@@ -2584,8 +2640,7 @@ ipcMain.handle(
             ensureOptimizedMoonlightIni();
             const cur = store.get();
             store.update({ pairedHosts: { ...cur.pairedHosts, [device.id]: device.mesh_ip } });
-            await new Promise((r) => setTimeout(r, 150));
-            await assertRemoteInputPermission(device);
+            await waitForRemoteInputPermission(device);
             emitConnectProgress({
               deviceId: device.id,
               deviceName: device.name,
@@ -2609,7 +2664,9 @@ ipcMain.handle(
                 antiUdpQos: store.get().antiUdpQos,
               },
             );
-            wireDeferredAgentAttachment(session, settledAgent, agentPromise);
+            if (!agentContext.agentConnected) {
+              wireDeferredAgentAttachment(session, settledAgent, agentPromise);
+            }
             clearConnectProgressSoon();
             return { ok: true, stage: "connected", message: `已成功连接「${device.name}」桌面` };
           }
@@ -2686,7 +2743,13 @@ ipcMain.handle(
         latencyMs: liveLink.latencyMs,
       });
 
-      const agentContext =
+      const agentContext: {
+        agentConnected: boolean;
+        agentPort: number;
+        agentToken: string;
+        lanIps?: string[];
+        ipv6Ips?: string[];
+      } =
         settledAgent && settledAgent.ok
           ? {
               agentConnected: settledAgent.agentConnected,

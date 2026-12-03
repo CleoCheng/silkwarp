@@ -239,8 +239,11 @@ export class StreamSessionManager {
   private ensureFloatingBar(): FloatingBarWindow {
     if (!this.floatingBar) {
       const s = this.store.get();
+      // Treat zero-overlay `hidden` mode as per-session so users starting a new
+      // remote session always see the floating toolbar instead of wondering where it went.
+      const initialMode: FloatingBarMode = s.floatingBarMode === "hidden" ? "bar" : s.floatingBarMode;
       this.floatingBar = new FloatingBarWindow({
-        mode: s.floatingBarMode,
+        mode: initialMode,
         anchor: s.floatingBubbleAnchor,
         onPrefsChange: ({ mode, anchor }) => {
           this.store.setFloatingBarPrefs({ mode, anchor });
@@ -557,7 +560,26 @@ export class StreamSessionManager {
     let fatalVideoError = false;
     let stabilityTimer: NodeJS.Timeout | null = null;
     let localCursorTimer: NodeJS.Timeout | null = null;
+    let networkWarnDecayTimer: NodeJS.Timeout | null = null;
     let localCursorAttempts = 0;
+
+    const scheduleNetworkWarnDecay = () => {
+      if (networkWarnDecayTimer) clearTimeout(networkWarnDecayTimer);
+      networkWarnDecayTimer = setTimeout(() => {
+        networkWarnDecayTimer = null;
+        if (this.active !== active || this.moonlight !== child) return;
+        const prevLevel = active.networkStatus?.level || "good";
+        const prevHint = active.linkHint || "";
+        active.networkStatus = this.computeNetworkStatus(active);
+        if (!active.networkStatus && prevHint.startsWith("网络波动频繁")) {
+          active.linkHint = "";
+        }
+        if ((active.networkStatus?.level || "good") !== prevLevel || (active.linkHint || "") !== prevHint) {
+          this.broadcast();
+        }
+      }, 12_500);
+      networkWarnDecayTimer.unref?.();
+    };
 
     const scheduleLocalCursorEnable = (delayMs = 300) => {
       if (
@@ -588,6 +610,11 @@ export class StreamSessionManager {
         }
         localCursorAttempts += 1;
         this.tracker?.sendHotkey("show_cursor");
+        // Closed-loop verification: if Moonlight's SDL loop missed attempt #1 during
+        // initial surface creation, retry once 900ms later only if still unacknowledged.
+        if (localCursorAttempts < 2) {
+          scheduleLocalCursorEnable(900);
+        }
       }, delayMs);
       localCursorTimer.unref?.();
     };
@@ -641,9 +668,12 @@ export class StreamSessionManager {
         };
         active.localCursorActive = Boolean(active.preset.absoluteMouse && snap.localCursorShown);
         active.networkStatus = this.computeNetworkStatus(active);
+        if (snap.lastWarningAt && Date.now() - snap.lastWarningAt < 12_000) {
+          scheduleNetworkWarnDecay();
+        }
         if (snap.softwareDecoder) {
           active.linkHint = "检测到软件解码（CPU 负载偏高），建议切回 H.264/HEVC 或检查显卡驱动";
-        } else if (snap.networkWarnings >= 3 && !active.canUpgradeRoute) {
+        } else if (snap.networkWarnings >= 3 && active.networkStatus && !active.canUpgradeRoute) {
           active.linkHint = "网络波动频繁（本地光标正常，可点下方「稳流」降码率或开启抗 UDP 限速）";
         }
         this.broadcast();
@@ -730,6 +760,10 @@ export class StreamSessionManager {
       if (localCursorTimer) {
         clearTimeout(localCursorTimer);
         localCursorTimer = null;
+      }
+      if (networkWarnDecayTimer) {
+        clearTimeout(networkWarnDecayTimer);
+        networkWarnDecayTimer = null;
       }
       // A killed old process may report exit after its replacement spawned;
       // identity check keeps it from tearing down the live session.
@@ -1140,6 +1174,8 @@ export class StreamSessionManager {
     }
 
     const storeState = this.store.get();
+    const initialFloatingMode: FloatingBarMode =
+      storeState.floatingBarMode === "hidden" ? "bar" : storeState.floatingBarMode;
     const active: ActiveSessionState = {
       sessionId: crypto.randomUUID(),
       device,
@@ -1161,7 +1197,7 @@ export class StreamSessionManager {
       hostDisplayResolution: cachedHostRes || undefined,
       windowRect: null,
       isFullscreen: preset.displayMode !== "windowed",
-      floatingMode: storeState.floatingBarMode,
+      floatingMode: initialFloatingMode,
       bubbleEdge: storeState.floatingBubbleAnchor.edge,
       bubbleExpanded: false,
       reconnecting: false,
@@ -1184,6 +1220,9 @@ export class StreamSessionManager {
     this.active = active;
 
     const bar = this.ensureFloatingBar();
+    if (bar.getMode() === "hidden") {
+      bar.setMode("bar");
+    }
     bar.setExpanded(false);
     bar.updateAnchor(null);
 
@@ -2089,12 +2128,22 @@ export class StreamSessionManager {
   updateTelemetry(peers: PeerStatus[]): void {
     const active = this.active;
     if (!active) return;
-    // Direct LAN and direct IPv6 bypass EasyTier; keep their route & latency intact.
+    // Direct LAN and direct IPv6 bypass EasyTier; keep their route & latency intact,
+    // while still refreshing transient network-warning decay.
     if (
       (active.routeType === "lan_direct" || active.routeType === "ipv6_direct") &&
       this.streamHostIp &&
       this.streamHostIp !== active.device.mesh_ip
     ) {
+      const prevLevel = active.networkStatus?.level || "good";
+      const prevHint = active.linkHint || "";
+      active.networkStatus = this.computeNetworkStatus(active);
+      if (!active.networkStatus && prevHint.startsWith("网络波动频繁")) {
+        active.linkHint = "";
+      }
+      if ((active.networkStatus?.level || "good") !== prevLevel || (active.linkHint || "") !== prevHint) {
+        this.broadcast();
+      }
       return;
     }
 
@@ -2141,9 +2190,11 @@ export class StreamSessionManager {
     } else if (nextLoss !== null && nextLoss >= 2 && nextTunnel.toLowerCase().includes("udp")) {
       active.canUpgradeRoute = false;
       active.linkHint = "检测到 UDP 链路丢包/可能遭运营商限速，可开启「抗 UDP 限速」或调低码率";
-    } else if (!active.liveMetrics?.softwareDecoder && (active.liveMetrics?.networkWarnings ?? 0) < 3) {
+    } else if (!active.liveMetrics?.softwareDecoder && !active.networkStatus) {
       active.canUpgradeRoute = false;
-      if (prevCanUpgrade) active.linkHint = "";
+      if (prevCanUpgrade || prevHint.startsWith("网络波动频繁") || prevHint.startsWith("检测到 UDP 链路丢包")) {
+        active.linkHint = "";
+      }
     }
 
     const telemetryChanged =
