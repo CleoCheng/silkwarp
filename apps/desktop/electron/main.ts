@@ -15,6 +15,7 @@ import { buildNetworkDiagnostics, inspectLocalIpv6Interfaces } from "./services/
 import {
   checkApolloAuthStatus,
   collectHostInfo,
+  collectLocalGlobalIpv6Addresses,
   collectLocalPhysicalLanInterfaces,
   configureAutoStartTask,
   configureBootTunnelTask,
@@ -48,6 +49,7 @@ import { AgentClientError, HostAgentClient } from "./services/hostAgentClient";
 import { HostAgentServer } from "./services/hostAgentServer";
 import { createHostTransferExtraRoute } from "./services/hostTransferService";
 import {
+  captureHostThumbnail,
   getHostMasterMute,
   listHostDisplays,
   runHostSystemAction,
@@ -112,6 +114,8 @@ let isQuitting = false;
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let pairPollTimer: NodeJS.Timeout | null = null;
 let sessionTelemetryTimer: NodeJS.Timeout | null = null;
+let mainWindowReclaimTimer: NodeJS.Timeout | null = null;
+const MAIN_WINDOW_RECLAIM_DELAY_MS = 15_000;
 
 const store = new StateStore();
 const client = new ControlClient(
@@ -119,6 +123,7 @@ const client = new ControlClient(
   () => store.get().token,
 );
 const easyTier = new EasyTierManager();
+easyTier.setAntiUdpQosPreference(store.get().antiUdpQos);
 
 const SESSION_FULLSCREEN_SHORTCUTS_BY_PRESET: Record<FullscreenHotkeyPreset, readonly string[]> = {
   ctrl_alt_f: ["CommandOrControl+Alt+F", "CommandOrControl+Alt+Return"],
@@ -144,9 +149,9 @@ function syncSessionTelemetryLoop(active: boolean): void {
       const current = sessionManager.getState();
       if (!current) return;
       const highFreq = Boolean(current.bubbleExpanded || current.reconnecting);
-      // Direct LAN bypasses EasyTier; only poll peers when the user opens the
-      // drawer or the session is reconnecting.
-      if (current.routeType === "lan_direct" && !highFreq) return;
+      // Direct LAN / IPv6 bypasses EasyTier; only poll peers when the user opens
+      // the drawer or the session is reconnecting.
+      if ((current.routeType === "lan_direct" || current.routeType === "ipv6_direct") && !highFreq) return;
       const minIntervalMs = highFreq ? 5_000 : 15_000;
       const now = Date.now();
       if (now - lastTelemetryPollAt < minIntervalMs) return;
@@ -198,6 +203,11 @@ const sessionManager = new StreamSessionManager(
     }
     syncSessionGlobalShortcuts(Boolean(sessionState));
     syncSessionTelemetryLoop(Boolean(sessionState));
+    if (sessionState) {
+      scheduleMainWindowMemoryReclaim();
+    } else {
+      cancelMainWindowReclaim();
+    }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send("session:stateChanged", sessionState);
     }
@@ -359,6 +369,13 @@ const hostAgentServer = new HostAgentServer({
       },
     }),
     getLanIps: () => collectLocalPhysicalLanInterfaces(getDefaultMeshCidr()).map((n) => n.address),
+    getIpv6Ips: () => collectLocalGlobalIpv6Addresses(),
+    getThumbnail: async () => {
+      if (privacyScreen.isActive()) {
+        return { ok: false, error: "privacy_active" };
+      }
+      return captureHostThumbnail(320);
+    },
     getHostInfo: async () => {
       const s = store.get();
       const muted = await getHostMasterMute().catch(() => false);
@@ -370,6 +387,7 @@ const hostAgentServer = new HostAgentServer({
         if (output.startsWith("\\\\.\\DISPLAY")) hostSelectedDisplayId = output;
       }
       const lanIps = collectLocalPhysicalLanInterfaces(getDefaultMeshCidr()).map((n) => n.address);
+      const ipv6Ips = collectLocalGlobalIpv6Addresses();
       return {
         hostDeviceId: s.deviceId,
         hostname: os.hostname(),
@@ -380,6 +398,7 @@ const hostAgentServer = new HostAgentServer({
         apolloPort: hostInfoCache.apolloPort,
         apolloReady: hostInfoCache.apolloRunning && apolloAuthReady,
         lanIps,
+        ipv6Ips,
         capabilities: [
           "displays",
           "audio_mute",
@@ -388,6 +407,7 @@ const hostAgentServer = new HostAgentServer({
           "temp_password",
           "files",
           "clipboard",
+          "thumbnail",
         ],
       };
     },
@@ -526,6 +546,7 @@ async function prewarmSingleDevice(device: DeviceInfo): Promise<void> {
           auth.token,
           auth.expiresAt,
           auth.lanIps,
+          auth.ipv6Ips,
         );
       }
     } catch {
@@ -1095,10 +1116,56 @@ function getIconPath(): string {
   return candidates.find((p) => fs.existsSync(p)) || candidates[3];
 }
 
+function cancelMainWindowReclaim(): void {
+  if (mainWindowReclaimTimer) {
+    clearTimeout(mainWindowReclaimTimer);
+    mainWindowReclaimTimer = null;
+  }
+}
+
+/**
+ * While a remote stream is active and the main window is tucked away in the
+ * system tray, release its Chromium renderer after 15s to reclaim ~150-280 MB
+ * of RAM and GPU compositor overhead. Clicking the tray or relaunching
+ * recreates it seamlessly via `ensureMainWindow(true)`.
+ */
+function scheduleMainWindowMemoryReclaim(): void {
+  cancelMainWindowReclaim();
+  if (isQuitting || !sessionManager.getState()) return;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isVisible()) return;
+  mainWindowReclaimTimer = setTimeout(() => {
+    mainWindowReclaimTimer = null;
+    if (isQuitting || !sessionManager.getState()) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isVisible()) return;
+    const win = mainWindow;
+    mainWindow = null;
+    try {
+      win.destroy();
+    } catch {
+      // ignore if already destroyed
+    }
+  }, MAIN_WINDOW_RECLAIM_DELAY_MS);
+  mainWindowReclaimTimer.unref?.();
+}
+
+function ensureMainWindow(showAndFocus = false): BrowserWindow {
+  cancelMainWindowReclaim();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+  }
+  const win = mainWindow!;
+  if (showAndFocus) {
+    if (!win.isVisible()) win.show();
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  }
+  return win;
+}
+
 function createWindow(): void {
   nativeTheme.themeSource = "dark";
   const icon = nativeImage.createFromPath(getIconPath());
-  mainWindow = new BrowserWindow({
+  const win = new BrowserWindow({
     width: 1180,
     height: 760,
     minWidth: 960,
@@ -1113,33 +1180,47 @@ function createWindow(): void {
       nodeIntegration: false,
     },
   });
+  mainWindow = win;
 
   if (process.env.VITE_DEV_SERVER_URL) {
-    void mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);
+    void win.loadURL(process.env.VITE_DEV_SERVER_URL);
   } else {
-    void mainWindow.loadFile(path.resolve(__dirname, "../dist/index.html"));
+    void win.loadFile(path.resolve(__dirname, "../dist/index.html"));
   }
 
-  mainWindow.on("close", (e) => {
+  win.on("close", (e) => {
     if (!isQuitting) {
       e.preventDefault();
-      mainWindow?.hide();
+      win.hide();
+      scheduleMainWindowMemoryReclaim();
+    }
+  });
+
+  win.on("closed", () => {
+    if (mainWindow === win) {
+      mainWindow = null;
     }
   });
 
   const onVisibilityChange = () => {
+    if (win.isDestroyed()) return;
+    if (win.isVisible()) {
+      cancelMainWindowReclaim();
+    } else {
+      scheduleMainWindowMemoryReclaim();
+    }
     if (!pairPollStopped && !isQuitting && store.get().token) {
       schedulePairPoll();
-      if (mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()) {
+      if (win.isVisible() && !win.isMinimized()) {
         emitState(true);
         void scheduleBackgroundPrewarm(devicesCache, easyTier.getStatus().peers);
       }
     }
   };
-  mainWindow.on("show", onVisibilityChange);
-  mainWindow.on("restore", onVisibilityChange);
-  mainWindow.on("hide", onVisibilityChange);
-  mainWindow.on("minimize", onVisibilityChange);
+  win.on("show", onVisibilityChange);
+  win.on("restore", onVisibilityChange);
+  win.on("hide", onVisibilityChange);
+  win.on("minimize", onVisibilityChange);
 }
 
 function setupTray(): void {
@@ -1148,7 +1229,7 @@ function setupTray(): void {
   tray.setToolTip("SilkWarp 远程桌面与低延迟串流");
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "打开 SilkWarp", click: () => { mainWindow?.show(); mainWindow?.focus(); } },
+      { label: "打开 SilkWarp", click: () => { ensureMainWindow(true); } },
       { type: "separator" },
       {
         label: "彻底退出",
@@ -1161,8 +1242,7 @@ function setupTray(): void {
     ]),
   );
   tray.on("double-click", () => {
-    mainWindow?.show();
-    mainWindow?.focus();
+    ensureMainWindow(true);
   });
 }
 
@@ -1184,11 +1264,7 @@ app.whenReady().then(async () => {
     return;
   }
   app.on("second-instance", () => {
-    if (mainWindow) {
-      if (!mainWindow.isVisible()) mainWindow.show();
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
-    }
+    ensureMainWindow(true);
   });
 
   createWindow();
@@ -1202,6 +1278,7 @@ let quitCleanupDone = false;
 
 app.on("before-quit", (e) => {
   isQuitting = true;
+  cancelMainWindowReclaim();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
   pairPollStopped = true;
   stopPairPoll();
@@ -1362,6 +1439,7 @@ ipcMain.handle("session:sendHotkey", async (_evt, action: SessionHotkeyAction) =
 ipcMain.handle("session:focusRemote", async () => {
   sessionManager.focusRemoteWindow();
 });
+ipcMain.handle("session:upgradeRoute", async () => sessionManager.upgradeRouteNow());
 ipcMain.handle("session:switchOfficeMode", async () => {
   if (!bootstrapCache) throw new Error("请先登录账号");
   await sessionManager.switchToOfficeMode(bootstrapCache);
@@ -1777,6 +1855,7 @@ ipcMain.handle("easytier:start", async () => {
 });
 
 ipcMain.handle("easytier:reconnectUdp", async () => {
+  store.update({ antiUdpQos: false });
   if (bootstrapCache) {
     hostInfoCache = await collectHostInfo({ forceFirewallCheck: true, forceBootTunnelCheck: true });
     if (easyTier.getStatus().externalService && hostInfoCache.isElevated) {
@@ -1785,6 +1864,27 @@ ipcMain.handle("easytier:reconnectUdp", async () => {
     }
     await easyTier.reconnectUdp(bootstrapCache, hostInfoCache.isElevated);
     await syncAll({ force: true });
+  } else {
+    easyTier.setAntiUdpQosPreference(false);
+    emitState();
+  }
+  return buildRuntimeState();
+});
+
+ipcMain.handle("easytier:setAntiUdpQos", async (_evt, enabled: boolean) => {
+  const next = Boolean(enabled);
+  store.update({ antiUdpQos: next });
+  easyTier.setAntiUdpQosPreference(next);
+  if (bootstrapCache) {
+    hostInfoCache = await collectHostInfo({ forceFirewallCheck: false, forceBootTunnelCheck: false });
+    if (easyTier.getStatus().externalService && hostInfoCache.isElevated) {
+      easyTier.syncMachineConfig(bootstrapCache);
+      await restartBootTunnelTask(true);
+    }
+    await easyTier.applyAntiUdpQos(next, bootstrapCache, hostInfoCache.isElevated);
+    await syncAll({ force: true });
+  } else {
+    emitState();
   }
   return buildRuntimeState();
 });
@@ -1907,7 +2007,7 @@ async function assertRemoteInputPermission(device: DeviceInfo): Promise<void> {
 }
 
 type AgentSessionResult =
-  | { ok: true; agentConnected: boolean; port: number; token: string; lanIps?: string[] }
+  | { ok: true; agentConnected: boolean; port: number; token: string; lanIps?: string[]; ipv6Ips?: string[] }
   | { ok: false; needsPassword?: boolean; retryAfterSec?: number; message: string };
 
 /**
@@ -1932,12 +2032,14 @@ async function ensureRemoteAgentSession(
     const cachedToken = prewarmCache.getValidAgentToken(device.id, device.mesh_ip, port, userId);
     if (cachedToken) {
       const cachedLanIps = prewarmCache.getCachedLanIps(device.id, device.mesh_ip, port);
+      const cachedIpv6Ips = prewarmCache.getCachedIpv6Ips(device.id, device.mesh_ip, port);
       return {
         ok: true,
         agentConnected: true,
         port,
         token: cachedToken,
         ...(cachedLanIps.length > 0 ? { lanIps: cachedLanIps } : {}),
+        ...(cachedIpv6Ips.length > 0 ? { ipv6Ips: cachedIpv6Ips } : {}),
       };
     }
   }
@@ -1972,6 +2074,7 @@ async function ensureRemoteAgentSession(
       auth.token,
       auth.expiresAt,
       auth.lanIps,
+      auth.ipv6Ips,
     );
     return {
       ok: true,
@@ -1979,6 +2082,7 @@ async function ensureRemoteAgentSession(
       port,
       token: auth.token,
       ...(Array.isArray(auth.lanIps) && auth.lanIps.length > 0 ? { lanIps: auth.lanIps } : {}),
+      ...(Array.isArray(auth.ipv6Ips) && auth.ipv6Ips.length > 0 ? { ipv6Ips: auth.ipv6Ips } : {}),
     };
   } catch (err) {
     if (err instanceof AgentClientError) {
@@ -2098,10 +2202,78 @@ function wireDeferredAgentAttachment(
         agentPort: late.port,
         agentToken: late.token,
         lanIps: late.lanIps,
+        ipv6Ips: late.ipv6Ips,
       });
     }
   });
 }
+
+ipcMain.handle(
+  "device:thumbnail",
+  async (
+    _evt,
+    device: DeviceInfo,
+  ): Promise<{ ok: boolean; dataUrl?: string; width?: number; height?: number; capturedAt?: number; error?: string }> => {
+    if (!device || !device.mesh_ip || !device.online) {
+      return { ok: false, error: "offline" };
+    }
+    if (sessionManager.getState() !== null) {
+      return { ok: false, error: "streaming_active" };
+    }
+    const port = device.agent_port || DEFAULT_AGENT_PORT;
+    const s = store.get();
+    const userId = s.user?.id || "";
+    let token = prewarmCache.getValidAgentToken(device.id, device.mesh_ip, port, userId);
+    if (!token) {
+      const savedPassword = store.getSavedDevicePassword(device.id);
+      const canSilentAuth =
+        !device.has_access_password ||
+        Boolean(savedPassword) ||
+        Boolean(userId && device.owner_user_id === userId);
+      if (!canSilentAuth) {
+        return { ok: false, error: "password_required" };
+      }
+      const session = await ensureRemoteAgentSession(device);
+      if (!session.ok || !session.agentConnected || !session.token) {
+        return {
+          ok: false,
+          error: session.ok
+            ? "agent_unavailable"
+            : session.needsPassword
+              ? "password_required"
+              : "auth_failed",
+        };
+      }
+      token = session.token;
+    }
+    try {
+      const res = await agentClient.getThumbnail(device.mesh_ip, port, token, 3000);
+      if (!res.ok || !res.jpegBase64) {
+        return { ok: false, error: res.error || "capture_failed" };
+      }
+      return {
+        ok: true,
+        dataUrl: `data:image/jpeg;base64,${res.jpegBase64}`,
+        width: res.width,
+        height: res.height,
+        capturedAt: res.capturedAt,
+      };
+    } catch (err) {
+      if (err instanceof AgentClientError) {
+        if (err.statusCode === 401) {
+          prewarmCache.invalidateAgent(device.id);
+        }
+        if (err.statusCode === 403 && err.code === "privacy_active") {
+          return { ok: false, error: "privacy_active" };
+        }
+        if (err.statusCode === 404) {
+          return { ok: false, error: "thumbnail_unsupported" };
+        }
+      }
+      return { ok: false, error: "capture_failed" };
+    }
+  },
+);
 
 ipcMain.handle(
   "device:connect",
@@ -2139,6 +2311,7 @@ ipcMain.handle(
               agentPort: settledAgent.port,
               agentToken: settledAgent.token,
               lanIps: settledAgent.lanIps,
+              ipv6Ips: settledAgent.ipv6Ips,
             }
           : {
               agentConnected: false,
@@ -2175,6 +2348,7 @@ ipcMain.handle(
             onFirstWindow: () => emitConnectProgress(null),
             linkQuality: liveLink.linkQuality,
             meshCidr: getDefaultMeshCidr(),
+            antiUdpQos: store.get().antiUdpQos,
           },
         );
         wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2235,6 +2409,7 @@ ipcMain.handle(
             onFirstWindow: () => emitConnectProgress(null),
             linkQuality: liveLink.linkQuality,
             meshCidr: getDefaultMeshCidr(),
+            antiUdpQos: store.get().antiUdpQos,
           },
         );
         wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2306,6 +2481,7 @@ ipcMain.handle(
                 onFirstWindow: () => emitConnectProgress(null),
                 linkQuality: liveLink.linkQuality,
                 meshCidr: getDefaultMeshCidr(),
+                antiUdpQos: store.get().antiUdpQos,
               },
             );
             wireDeferredAgentAttachment(session, settledAgent, agentPromise);
@@ -2392,6 +2568,7 @@ ipcMain.handle(
               agentPort: settledAgent.port,
               agentToken: settledAgent.token,
               lanIps: settledAgent.lanIps,
+              ipv6Ips: settledAgent.ipv6Ips,
             }
           : {
               agentConnected: false,
@@ -2410,6 +2587,7 @@ ipcMain.handle(
           onFirstWindow: () => emitConnectProgress(null),
           linkQuality: liveLink.linkQuality,
           meshCidr: getDefaultMeshCidr(),
+          antiUdpQos: store.get().antiUdpQos,
         },
       );
       wireDeferredAgentAttachment(session, settledAgent, agentPromise);

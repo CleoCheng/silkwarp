@@ -12,7 +12,7 @@ import { APOLLO_PERM_ALL, needsApolloPermissionUpgrade } from "./apolloPermissio
 import { APOLLO_READONLY_CONFIG_KEYS, buildOptimalApolloConfigPatch } from "./apolloTuning";
 import { ensureProgramDataEasyTierBinaries, renderEasyTierConfig, resolveEasyTierDir } from "./easytierManager";
 import { ensureOptimizedMoonlightIni, getMoonlightConfigDir } from "./streamLauncher";
-import { isPrivateLanIpv4 } from "./streamOptions";
+import { isGlobalUnicastIpv6, isPrivateLanIpv4 } from "./streamOptions";
 import { DEFAULT_AGENT_PORT } from "./hostAgentAuth";
 import {
   AUTO_START_TASK_NAME,
@@ -505,6 +505,29 @@ export function collectLocalPhysicalLanInterfaces(
   return results;
 }
 
+/**
+ * Enumerates local global unicast IPv6 addresses (`2000::/3`) on physical
+ * interfaces so dual-stack peers can establish direct IPv6 streams bypassing
+ * Wintun and EasyTier encryption overhead.
+ */
+export function collectLocalGlobalIpv6Addresses(): string[] {
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const ifaces = os.networkInterfaces();
+  for (const [name, entries] of Object.entries(ifaces)) {
+    if (!entries || VIRTUAL_NIC_RE.test(name)) continue;
+    for (const info of entries) {
+      if (!info || info.internal || info.family !== "IPv6") continue;
+      const addr = String(info.address || "").split("%")[0].trim();
+      const key = addr.toLowerCase();
+      if (!addr || seen.has(key) || !isGlobalUnicastIpv6(addr)) continue;
+      seen.add(key);
+      results.push(addr);
+    }
+  }
+  return results;
+}
+
 export async function ensureEasyTierDataPlanePriority(
   isElevated: boolean,
 ): Promise<{ taskUpgraded: boolean; processes: PriorityBoostResult | null }> {
@@ -642,6 +665,8 @@ export async function collectHostInfo(opts: CollectHostInfoOptions = {}): Promis
     apolloAuthReady: false,
     agentRunning: false,
     agentPort: DEFAULT_AGENT_PORT,
+    lanIps: collectLocalPhysicalLanInterfaces().map((n) => n.address),
+    ipv6Ips: collectLocalGlobalIpv6Addresses(),
   };
 }
 

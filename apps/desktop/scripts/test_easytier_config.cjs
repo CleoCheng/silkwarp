@@ -79,6 +79,25 @@ test("renderEasyTierConfig: udp_and_tcp mode restores TCP listeners and TCP hole
   assert.ok(toml.indexOf("udp://relay.example.com:11011") < toml.indexOf("tcp://relay.example.com:11011"));
 });
 
+test("selectEasyTierPeers & renderEasyTierConfig: tcp_relay mode forces TCP-only anti-UDP-QoS transport", () => {
+  const selected = selectEasyTierPeers(SAMPLE_CFG.easytier.peers, "tcp_relay");
+  assert.deepEqual(selected, [
+    "tcp://relay.example.com:11011",
+    "tcp://coord.example.com:11010",
+    "tcp://tcp-only.example.com:11012",
+  ]);
+
+  const toml = renderEasyTierConfig(SAMPLE_CFG, "AntiQosNode", "tcp_relay");
+  assert.match(toml, /default_protocol = "tcp"/);
+  assert.match(toml, /"tcp:\/\/0\.0\.0\.0:0"/);
+  assert.match(toml, /"tcp:\/\/\[::\]:0"/);
+  assert.doesNotMatch(toml, /"udp:\/\/0\.0\.0\.0:0"/);
+  assert.match(toml, /disable_udp_hole_punching = true/);
+  assert.match(toml, /disable_tcp_hole_punching = false/);
+  assert.match(toml, /tcp:\/\/relay\.example\.com:11011/);
+  assert.doesNotMatch(toml, /udp:\/\/relay\.example\.com:11011/);
+});
+
 test("hasConnectedRemotePeer: requires at least one non-local p2p or relay peer", () => {
   assert.equal(hasConnectedRemotePeer([]), false);
   assert.equal(
@@ -98,7 +117,7 @@ test("hasConnectedRemotePeer: requires at least one non-local p2p or relay peer"
   );
 });
 
-test("easytier-core --check-config accepts rendered udp_only and udp_and_tcp TOML", { timeout: 10000 }, (t) => {
+test("easytier-core --check-config accepts rendered udp_only, udp_and_tcp, and tcp_relay TOML", { timeout: 10000 }, (t) => {
   const candidates = [
     path.resolve(__dirname, "../resources/easytier/easytier-core.exe"),
     "C:\\Program Files\\SilkWarp\\resources\\easytier\\easytier-core.exe",
@@ -109,7 +128,7 @@ test("easytier-core --check-config accepts rendered udp_only and udp_and_tcp TOM
     return;
   }
 
-  for (const mode of ["udp_only", "udp_and_tcp"]) {
+  for (const mode of ["udp_only", "udp_and_tcp", "tcp_relay"]) {
     const tmpPath = path.join(os.tmpdir(), `silkwarp-et-check-${mode}-${process.pid}.toml`);
     try {
       fs.writeFileSync(tmpPath, renderEasyTierConfig(SAMPLE_CFG, "TestNode", mode), "utf8");

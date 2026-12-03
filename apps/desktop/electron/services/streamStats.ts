@@ -335,3 +335,97 @@ export function appendSessionRecord(
     return null;
   }
 }
+
+export interface LiveDiagnosticsSnapshot {
+  decoderName: string;
+  softwareDecoder: boolean;
+  activeCodec: string;
+  networkWarnings: number;
+}
+
+/**
+ * Lightweight real-time stderr observer for a running Moonlight session.
+ * Surfaces active hardware/software decoder choice and live network warnings
+ * without polling or adding IPC noise unless a displayed field changes.
+ */
+export class LiveStreamDiagnosticsParser {
+  private decoderName = "硬解自动";
+  private softwareDecoder = false;
+  private activeCodec: string;
+  private networkWarnings = 0;
+
+  constructor(initialCodec = "HEVC") {
+    this.activeCodec = initialCodec;
+  }
+
+  push(line: string): boolean {
+    const text = String(line || "");
+    if (!text) return false;
+    let changed = false;
+
+    if (/Using software decoding|software video decoder|falling back to software/i.test(text)) {
+      if (!this.softwareDecoder || this.decoderName !== "软件解码") {
+        this.softwareDecoder = true;
+        this.decoderName = "软件解码";
+        changed = true;
+      }
+    } else if (/Using D3D11VA accelerated renderer|D3D11VA/i.test(text) && !/Failed to initialize D3D11VA/i.test(text)) {
+      if (this.decoderName !== "D3D11VA 硬解" || this.softwareDecoder) {
+        this.decoderName = "D3D11VA 硬解";
+        this.softwareDecoder = false;
+        changed = true;
+      }
+    } else if (/Using DXVA2 accelerated renderer|DXVA2/i.test(text) && !/Failed to allocate DXVA2/i.test(text)) {
+      if (this.decoderName !== "DXVA2 硬解" || this.softwareDecoder) {
+        this.decoderName = "DXVA2 硬解";
+        this.softwareDecoder = false;
+        changed = true;
+      }
+    } else if (/Using CUDA|NVDEC/i.test(text)) {
+      if (this.decoderName !== "NVDEC 硬解" || this.softwareDecoder) {
+        this.decoderName = "NVDEC 硬解";
+        this.softwareDecoder = false;
+        changed = true;
+      }
+    } else if (/Using Vulkan|Vulkan video/i.test(text)) {
+      if (this.decoderName !== "Vulkan 硬解" || this.softwareDecoder) {
+        this.decoderName = "Vulkan 硬解";
+        this.softwareDecoder = false;
+        changed = true;
+      }
+    }
+
+    if (/\bAV1\b/i.test(text) && /codec|stream|video/i.test(text)) {
+      if (this.activeCodec !== "AV1") {
+        this.activeCodec = "AV1";
+        changed = true;
+      }
+    } else if (/\bHEVC\b|\bH\.?265\b/i.test(text) && /codec|stream|video/i.test(text)) {
+      if (this.activeCodec !== "HEVC") {
+        this.activeCodec = "HEVC";
+        changed = true;
+      }
+    } else if (/\bH\.?264\b|\bAVC\b/i.test(text) && /codec|stream|video/i.test(text)) {
+      if (this.activeCodec !== "H.264") {
+        this.activeCodec = "H.264";
+        changed = true;
+      }
+    }
+
+    if (/Slow connection to PC|Poor connection to PC|Reduce your bitrate/i.test(text)) {
+      this.networkWarnings += 1;
+      changed = true;
+    }
+
+    return changed;
+  }
+
+  snapshot(): LiveDiagnosticsSnapshot {
+    return {
+      decoderName: this.decoderName,
+      softwareDecoder: this.softwareDecoder,
+      activeCodec: this.activeCodec,
+      networkWarnings: this.networkWarnings,
+    };
+  }
+}

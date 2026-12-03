@@ -32,9 +32,11 @@ import type { ClipboardAdapter } from "./hostTransferService";
 import type { StateStore } from "./store";
 import {
   computeEffectivePreset,
+  isDegradedLink,
   normalizeStreamPreset,
   normalizeWindowResolution,
   parseLossPercent,
+  pickDirectIpv6Candidates,
   pickHostNativeDisplay,
   pickSameSubnetLanCandidates,
   resolvePacketSize,
@@ -43,7 +45,10 @@ import {
   shouldUseVSyncPacing,
   type StreamLinkQuality,
 } from "./streamOptions";
-import { collectLocalPhysicalLanInterfaces } from "./hostManager";
+import {
+  collectLocalGlobalIpv6Addresses,
+  collectLocalPhysicalLanInterfaces,
+} from "./hostManager";
 import {
   type ApolloAppEntry,
   cancelRemoteApolloApp,
@@ -56,6 +61,7 @@ import {
   appendSessionRecord,
   assessStreamQuality,
   LineSplitter,
+  LiveStreamDiagnosticsParser,
   MoonlightStatsCollector,
   summarizeSessionRecord,
   type MoonlightVideoStats,
@@ -112,10 +118,15 @@ export class StreamSessionManager {
   private agentPort = DEFAULT_AGENT_PORT;
   private agentToken = "";
   private agentConnected = false;
-  /** Effective host IP passed to Moonlight (may be a verified direct LAN IP or `device.mesh_ip`). */
+  /** Effective host IP passed to Moonlight (direct LAN IPv4, direct global IPv6, or `device.mesh_ip`). */
   private streamHostIp = "";
   private lanDirectBlockedForSession = false;
+  private ipv6DirectBlockedForSession = false;
   private hostLanIpsCache = new Map<string, string[]>();
+  private hostIpv6IpsCache = new Map<string, string[]>();
+  private spawnedBitrateMbps = 0;
+  private spawnedFps = 0;
+  private spawnedRouteType = "";
 
   private closing = false;
   private generation = 0;
@@ -438,10 +449,36 @@ export class StreamSessionManager {
     return valid[0];
   }
 
+  private async probeDirectIpv6(
+    remoteIpv6Ips: readonly string[],
+    apolloPort: number,
+  ): Promise<{ ip: string; latencyMs: number } | null> {
+    if (!remoteIpv6Ips || remoteIpv6Ips.length === 0) return null;
+    const localIpv6s = collectLocalGlobalIpv6Addresses();
+    const candidates = pickDirectIpv6Candidates(localIpv6s, remoteIpv6Ips);
+    if (candidates.length === 0) return null;
+
+    const checks = candidates.slice(0, 2).map(async (ip) => {
+      const started = Date.now();
+      const perm = await probeRemoteApolloPermission(ip, apolloPort, 320).catch(() => null);
+      if (perm && perm.paired && perm.hasInput) {
+        return { ip, latencyMs: Math.max(1, Date.now() - started) };
+      }
+      return null;
+    });
+    const results = await Promise.all(checks);
+    const valid = results.filter((r): r is { ip: string; latencyMs: number } => r !== null);
+    if (valid.length === 0) return null;
+    valid.sort((a, b) => a.latencyMs - b.latencyMs);
+    return valid[0];
+  }
+
   private spawnFor(active: ActiveSessionState, onFirstWindow?: () => void): void {
     const linkQuality = this.buildLinkQuality(active);
-    const targetIp =
-      !this.lanDirectBlockedForSession && this.streamHostIp ? this.streamHostIp : active.device.mesh_ip;
+    const directBlocked =
+      (active.routeType === "lan_direct" && this.lanDirectBlockedForSession) ||
+      (active.routeType === "ipv6_direct" && this.ipv6DirectBlockedForSession);
+    const targetIp = !directBlocked && this.streamHostIp ? this.streamHostIp : active.device.mesh_ip;
     const child = spawnMoonlightStreamProcess(
       targetIp,
       active.preset,
@@ -453,6 +490,26 @@ export class StreamSessionManager {
     this.stderrTail = [];
     // Same derivation as buildMoonlightStreamArgs, captured for the session record.
     const spawnedEffective = computeEffectivePreset(active.preset, active.routeType, linkQuality);
+    const spawnedPacketSize = resolvePacketSize(spawnedEffective, active.routeType, linkQuality);
+    const spawnedVsyncPacing = shouldUseVSyncPacing(spawnedEffective, active.routeType, linkQuality);
+    this.spawnedBitrateMbps = spawnedEffective.bitrateMbps;
+    this.spawnedFps = spawnedEffective.fps;
+    this.spawnedRouteType = active.routeType;
+
+    const codecLabelMap: Record<StreamPreset["codec"], string> = {
+      hevc: "HEVC",
+      av1: "AV1",
+      h264: "H.264",
+    };
+    const liveDiag = new LiveStreamDiagnosticsParser(codecLabelMap[spawnedEffective.codec] || "HEVC");
+    active.liveMetrics = {
+      ...liveDiag.snapshot(),
+      packetSize: spawnedPacketSize,
+      vsyncPacing: spawnedVsyncPacing,
+    };
+    active.canUpgradeRoute = false;
+    active.linkHint = "";
+
     const spawnedConfig: StreamSessionRecord["config"] = {
       resolution: spawnedEffective.resolution,
       fps: spawnedEffective.fps,
@@ -461,8 +518,8 @@ export class StreamSessionManager {
       yuv444: Boolean(spawnedEffective.yuv444),
       displayMode: spawnedEffective.displayMode,
       app: active.resolvedApp,
-      packetSize: resolvePacketSize(spawnedEffective, active.routeType, linkQuality),
-      vsyncPacing: shouldUseVSyncPacing(spawnedEffective, active.routeType, linkQuality),
+      packetSize: spawnedPacketSize,
+      vsyncPacing: spawnedVsyncPacing,
     };
     const statsCollector = new MoonlightStatsCollector();
     const stderrLines = new LineSplitter();
@@ -498,8 +555,12 @@ export class StreamSessionManager {
       // Chunks do not respect line boundaries; the splitter keeps partial lines.
       const lines = stderrLines.push(typeof chunk === "string" ? chunk : chunk.toString("utf-8"));
       if (lines.length === 0) return;
+      let liveChanged = false;
       for (const line of lines) {
         statsCollector.push(line);
+        if (liveDiag.push(line)) {
+          liveChanged = true;
+        }
         if (/Received first video packet|Decoded frame with POC 0\/0/i.test(line)) {
           sawFirstVideoPacket = true;
           fireFirstReady();
@@ -507,6 +568,20 @@ export class StreamSessionManager {
         if (/No video received from host|fatal video encoding error|Connection terminated|The connection was terminated/i.test(line)) {
           fatalVideoError = true;
         }
+      }
+      if (liveChanged && this.active === active) {
+        const snap = liveDiag.snapshot();
+        active.liveMetrics = {
+          ...snap,
+          packetSize: spawnedPacketSize,
+          vsyncPacing: spawnedVsyncPacing,
+        };
+        if (snap.softwareDecoder) {
+          active.linkHint = "检测到软件解码（CPU 负载偏高），建议切回 H.264/HEVC 或检查显卡驱动";
+        } else if (snap.networkWarnings >= 3 && !active.canUpgradeRoute) {
+          active.linkHint = "网络波动频繁（若跨网遭 UDP 限速，可在下方开启「抗 UDP 限速」或调低码率）";
+        }
+        this.broadcast();
       }
       this.stderrTail.push(...lines);
       if (this.stderrTail.length > 10) {
@@ -600,11 +675,15 @@ export class StreamSessionManager {
         const needVideoRecovery = !sawFirstVideoPacket || fatalVideoError;
         let needCancelRemote = fatalVideoError;
         if (needVideoRecovery) {
-          // If direct LAN failed to deliver video (e.g. strict VLAN blocking UDP
-          // 47998-48010), immediately fall back to the EasyTier mesh tunnel without
-          // throttling bitrate unnecessarily.
+          // If direct LAN or direct IPv6 failed to deliver video (e.g. router/VLAN
+          // blocking inbound UDP 47998-48010), immediately fall back to EasyTier mesh
+          // without throttling bitrate unnecessarily.
           if (this.streamHostIp && this.streamHostIp !== active.device.mesh_ip) {
-            this.lanDirectBlockedForSession = true;
+            if (active.routeType === "ipv6_direct") {
+              this.ipv6DirectBlockedForSession = true;
+            } else {
+              this.lanDirectBlockedForSession = true;
+            }
             this.streamHostIp = active.device.mesh_ip;
             active.routeType = "p2p";
             active.effectivePreset = computeEffectivePreset(
@@ -724,7 +803,13 @@ export class StreamSessionManager {
 
   attachAgentContext(
     sessionId: string,
-    agentContext: { agentConnected: boolean; agentPort: number; agentToken: string; lanIps?: string[] },
+    agentContext: {
+      agentConnected: boolean;
+      agentPort: number;
+      agentToken: string;
+      lanIps?: string[];
+      ipv6Ips?: string[];
+    },
   ): void {
     const active = this.active;
     if (this.closing || !active || active.sessionId !== sessionId) return;
@@ -734,6 +819,9 @@ export class StreamSessionManager {
     this.agentConnected = true;
     if (Array.isArray(agentContext.lanIps) && agentContext.lanIps.length > 0) {
       this.hostLanIpsCache.set(active.device.id, [...agentContext.lanIps]);
+    }
+    if (Array.isArray(agentContext.ipv6Ips) && agentContext.ipv6Ips.length > 0) {
+      this.hostIpv6IpsCache.set(active.device.id, [...agentContext.ipv6Ips]);
     }
     active.agentConnected = true;
     this.broadcast();
@@ -749,7 +837,13 @@ export class StreamSessionManager {
     device: DeviceInfo,
     routeType: string,
     latencyMs: number | null,
-    agentContext?: { agentConnected: boolean; agentPort: number; agentToken: string; lanIps?: string[] },
+    agentContext?: {
+      agentConnected: boolean;
+      agentPort: number;
+      agentToken: string;
+      lanIps?: string[];
+      ipv6Ips?: string[];
+    },
     options?: {
       prefetchedApps?: string[];
       prefetchedAppEntries?: ApolloAppEntry[];
@@ -757,6 +851,7 @@ export class StreamSessionManager {
       onFirstWindow?: () => void;
       linkQuality?: StreamLinkQuality;
       meshCidr?: string;
+      antiUdpQos?: boolean;
     },
   ): Promise<ActiveSessionState> {
     return this.runLifecycle(() =>
@@ -768,7 +863,13 @@ export class StreamSessionManager {
     device: DeviceInfo,
     routeType: string,
     latencyMs: number | null,
-    agentContext?: { agentConnected: boolean; agentPort: number; agentToken: string; lanIps?: string[] },
+    agentContext?: {
+      agentConnected: boolean;
+      agentPort: number;
+      agentToken: string;
+      lanIps?: string[];
+      ipv6Ips?: string[];
+    },
     options?: {
       prefetchedApps?: string[];
       prefetchedAppEntries?: ApolloAppEntry[];
@@ -776,6 +877,7 @@ export class StreamSessionManager {
       onFirstWindow?: () => void;
       linkQuality?: StreamLinkQuality;
       meshCidr?: string;
+      antiUdpQos?: boolean;
     },
   ): Promise<ActiveSessionState> {
     const generation = ++this.generation;
@@ -786,6 +888,7 @@ export class StreamSessionManager {
     this.autoReconnectCount = 0;
     this.recoveryBitrateCapMbps = null;
     this.lanDirectBlockedForSession = false;
+    this.ipv6DirectBlockedForSession = false;
     this.streamHostIp = device.mesh_ip;
 
     // A new session replaces the previous one without going through
@@ -858,13 +961,37 @@ export class StreamSessionManager {
       }
     }
 
+    const candidateIpv6Ips =
+      Array.isArray(agentContext?.ipv6Ips) && agentContext.ipv6Ips.length > 0
+        ? agentContext.ipv6Ips
+        : this.hostIpv6IpsCache.get(device.id) ?? [];
+    if (candidateIpv6Ips.length > 0) {
+      this.hostIpv6IpsCache.set(device.id, [...candidateIpv6Ips]);
+    }
+    if (effectiveRouteType !== "lan_direct" && !options?.antiUdpQos && candidateIpv6Ips.length > 0) {
+      const directV6 = await this.probeDirectIpv6(candidateIpv6Ips, device.apollo_port || 47984);
+      if (generation !== this.generation) {
+        throw new Error("连接请求已被更新的会话取代。");
+      }
+      if (directV6) {
+        this.streamHostIp = directV6.ip;
+        effectiveRouteType = "ipv6_direct";
+        effectiveLatencyMs = directV6.latencyMs;
+      }
+    }
+
     const clientSize = this.getClientDisplaySize(null);
     const clientDisplayResolution = normalizeWindowResolution(clientSize.width, clientSize.height);
     const clientDisplayRefreshHz = this.getClientDisplayRefreshHz(null);
     const initialLink: StreamLinkQuality = {
-      tunnel: effectiveRouteType === "lan_direct" ? "lan" : tunnelProto,
+      tunnel:
+        effectiveRouteType === "lan_direct"
+          ? "lan"
+          : effectiveRouteType === "ipv6_direct"
+            ? "ipv6"
+            : tunnelProto,
       latencyMs: effectiveLatencyMs,
-      lossPercent: effectiveRouteType === "lan_direct" ? 0 : lossPercent,
+      lossPercent: effectiveRouteType === "lan_direct" || effectiveRouteType === "ipv6_direct" ? 0 : lossPercent,
       clientRefreshHz: clientDisplayRefreshHz,
       recoveryBitrateCapMbps: this.recoveryBitrateCapMbps,
     };
@@ -930,8 +1057,13 @@ export class StreamSessionManager {
       effectivePreset: computeEffectivePreset(preset, effectiveRouteType, initialLink),
       routeType: effectiveRouteType,
       latencyMs: effectiveLatencyMs,
-      tunnelProto: effectiveRouteType === "lan_direct" ? "lan" : tunnelProto,
-      lossPercent: effectiveRouteType === "lan_direct" ? 0 : lossPercent,
+      tunnelProto:
+        effectiveRouteType === "lan_direct"
+          ? "lan"
+          : effectiveRouteType === "ipv6_direct"
+            ? "ipv6"
+            : tunnelProto,
+      lossPercent: effectiveRouteType === "lan_direct" || effectiveRouteType === "ipv6_direct" ? 0 : lossPercent,
       resolvedApp,
       availableApps,
       clientDisplayResolution,
@@ -1015,6 +1147,9 @@ export class StreamSessionManager {
       active.autoLockOnDisconnect = Boolean(info.value.autoLockOnDisconnect);
       if (Array.isArray(info.value.lanIps) && info.value.lanIps.length > 0) {
         this.hostLanIpsCache.set(active.device.id, [...info.value.lanIps]);
+      }
+      if (Array.isArray(info.value.ipv6Ips) && info.value.ipv6Ips.length > 0) {
+        this.hostIpv6IpsCache.set(active.device.id, [...info.value.ipv6Ips]);
       }
     }
     if (mute.status === "fulfilled") {
@@ -1816,11 +1951,26 @@ export class StreamSessionManager {
     this.tracker?.focusTarget();
   }
 
+  async upgradeRouteNow(): Promise<ActiveSessionState | null> {
+    const active = this.active;
+    if (!active) return null;
+    active.canUpgradeRoute = false;
+    active.linkHint = "";
+    this.recoveryBitrateCapMbps = null;
+    this.broadcast();
+    await this.reloadCurrentStream(false);
+    return this.active;
+  }
+
   updateTelemetry(peers: PeerStatus[]): void {
     const active = this.active;
     if (!active) return;
-    // Direct LAN bypasses EasyTier; keep its route & latency intact.
-    if (active.routeType === "lan_direct" && this.streamHostIp && this.streamHostIp !== active.device.mesh_ip) {
+    // Direct LAN and direct IPv6 bypass EasyTier; keep their route & latency intact.
+    if (
+      (active.routeType === "lan_direct" || active.routeType === "ipv6_direct") &&
+      this.streamHostIp &&
+      this.streamHostIp !== active.device.mesh_ip
+    ) {
       return;
     }
 
@@ -1832,22 +1982,51 @@ export class StreamSessionManager {
     const nextTunnel = peer.tunnel && peer.tunnel !== "-" ? peer.tunnel : active.tunnelProto || "";
     const nextLoss = parseLossPercent(peer.loss);
 
+    const prevRoute = active.routeType;
+    const prevTunnel = active.tunnelProto || "";
     const prevRoundedLatency = active.latencyMs != null ? Math.round(active.latencyMs) : null;
     const nextRoundedLatency = nextLatency != null ? Math.round(nextLatency) : null;
     const prevRoundedLoss = active.lossPercent != null ? Math.round(active.lossPercent) : null;
     const nextRoundedLoss = nextLoss != null ? Math.round(nextLoss) : null;
-
-    const telemetryChanged =
-      nextRoute !== active.routeType ||
-      nextRoundedLatency !== prevRoundedLatency ||
-      nextTunnel !== (active.tunnelProto || "") ||
-      nextRoundedLoss !== prevRoundedLoss;
+    const prevCanUpgrade = Boolean(active.canUpgradeRoute);
+    const prevHint = active.linkHint || "";
 
     active.routeType = nextRoute;
     active.latencyMs = nextLatency;
     active.tunnelProto = nextTunnel;
     active.lossPercent = nextLoss;
-    active.effectivePreset = computeEffectivePreset(active.preset, nextRoute, this.buildLinkQuality(active));
+    const nextLink = this.buildLinkQuality(active);
+    const nextEffective = computeEffectivePreset(active.preset, nextRoute, nextLink);
+    active.effectivePreset = nextEffective;
+
+    const spawnedWasThrottled =
+      this.spawnedRouteType.toLowerCase().startsWith("relay") ||
+      (this.spawnedBitrateMbps > 0 && this.spawnedBitrateMbps < nextEffective.bitrateMbps) ||
+      (this.spawnedFps > 0 && this.spawnedFps < nextEffective.fps);
+    const nowCleanP2p =
+      nextRoute.toLowerCase() === "p2p" &&
+      !isDegradedLink(nextRoute, nextLink) &&
+      (nextLatency === null || nextLatency < 45) &&
+      (nextLoss === null || nextLoss < 0.5);
+
+    if (spawnedWasThrottled && nowCleanP2p) {
+      active.canUpgradeRoute = true;
+      active.linkHint = `已打通 P2P 直连，点击可升档至 ${nextEffective.fps}FPS · ${nextEffective.bitrateMbps}Mbps`;
+    } else if (nextLoss !== null && nextLoss >= 2 && nextTunnel.toLowerCase().includes("udp")) {
+      active.canUpgradeRoute = false;
+      active.linkHint = "检测到 UDP 链路丢包/可能遭运营商限速，可开启「抗 UDP 限速」或调低码率";
+    } else if (!active.liveMetrics?.softwareDecoder && (active.liveMetrics?.networkWarnings ?? 0) < 3) {
+      active.canUpgradeRoute = false;
+      if (prevCanUpgrade) active.linkHint = "";
+    }
+
+    const telemetryChanged =
+      nextRoute !== prevRoute ||
+      nextRoundedLatency !== prevRoundedLatency ||
+      nextTunnel !== prevTunnel ||
+      nextRoundedLoss !== prevRoundedLoss ||
+      prevCanUpgrade !== Boolean(active.canUpgradeRoute) ||
+      prevHint !== (active.linkHint || "");
 
     if (telemetryChanged) {
       this.broadcast();
@@ -1942,6 +2121,10 @@ export class StreamSessionManager {
       this.agentHost = "";
       this.streamHostIp = "";
       this.lanDirectBlockedForSession = false;
+      this.ipv6DirectBlockedForSession = false;
+      this.spawnedBitrateMbps = 0;
+      this.spawnedFps = 0;
+      this.spawnedRouteType = "";
       this.stopClipboardSync();
       this.clearTransferTimers();
       this.transfers = [];

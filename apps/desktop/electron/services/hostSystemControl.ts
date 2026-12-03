@@ -46,6 +46,8 @@ const MUTE_MARKER_PATTERN = /<<<SILKWARP_MUTE:(true|false)>>>/i;
 const ACTION_OK_MARKER = "<<<SILKWARP_ACTION:OK>>>";
 const SAS_OK_MARKER = "<<<SILKWARP_SAS:OK>>>";
 const SAS_DENIED_MARKER = "<<<SILKWARP_SAS:DENIED>>>";
+const THUMB_MARKER_PATTERN = /<<<SILKWARP_THUMB:(\d+)x(\d+):([A-Za-z0-9+/=]+)>>>/;
+const THUMBNAIL_CACHE_TTL_MS = 15_000;
 
 const VIRTUAL_MONITOR_KEYWORDS = [
   "virtual",
@@ -903,4 +905,70 @@ export async function runHostSystemAction(
     const detail = err instanceof Error ? err.message : String(err);
     return { ok: false, message: `执行失败：${detail}` };
   }
+}
+
+export interface HostThumbnailResult {
+  ok: boolean;
+  jpegBase64?: string;
+  width?: number;
+  height?: number;
+  capturedAt?: number;
+  error?: string;
+}
+
+export function parseThumbnailMarker(
+  output: string,
+): { width: number; height: number; jpegBase64: string } | null {
+  const match = THUMB_MARKER_PATTERN.exec(String(output || ""));
+  if (!match) return null;
+  const width = Number(match[1]) || 0;
+  const height = Number(match[2]) || 0;
+  const jpegBase64 = match[3] || "";
+  if (width <= 0 || height <= 0 || !jpegBase64) return null;
+  return { width, height, jpegBase64 };
+}
+
+let cachedThumbnail: { value: HostThumbnailResult; expiresAt: number } | null = null;
+let thumbnailInFlight: Promise<HostThumbnailResult> | null = null;
+
+/**
+ * Captures a lightweight primary-display JPEG thumbnail (~8–15 KB) on demand
+ * via `silkwarp-win-helper.exe thumbnail <maxWidth>`, with a 15-second TTL
+ * cache and in-flight deduplication so rapid device-list refreshes never pile
+ * up capture processes.
+ */
+export async function captureHostThumbnail(
+  maxWidth = 320,
+  options: { force?: boolean } = {},
+): Promise<HostThumbnailResult> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "unsupported_platform" };
+  }
+  const clampedWidth = Math.max(160, Math.min(640, Math.round(maxWidth || 320)));
+  const now = Date.now();
+  if (!options.force && cachedThumbnail && now < cachedThumbnail.expiresAt) {
+    return cachedThumbnail.value;
+  }
+  if (thumbnailInFlight) return thumbnailInFlight;
+
+  thumbnailInFlight = (async (): Promise<HostThumbnailResult> => {
+    const output = await runWinHelper(["thumbnail", String(clampedWidth)], 4000);
+    const parsed = output ? parseThumbnailMarker(output) : null;
+    if (!parsed) {
+      return { ok: false, error: "capture_failed" };
+    }
+    const result: HostThumbnailResult = {
+      ok: true,
+      jpegBase64: parsed.jpegBase64,
+      width: parsed.width,
+      height: parsed.height,
+      capturedAt: Date.now(),
+    };
+    cachedThumbnail = { value: result, expiresAt: Date.now() + THUMBNAIL_CACHE_TTL_MS };
+    return result;
+  })().finally(() => {
+    thumbnailInFlight = null;
+  });
+
+  return thumbnailInFlight;
 }

@@ -8,6 +8,7 @@ const path = require("node:path");
 
 const {
   LineSplitter,
+  LiveStreamDiagnosticsParser,
   MIN_SUMMARY_DURATION_SEC,
   MoonlightStatsCollector,
   STREAM_LOG_FILENAME,
@@ -253,4 +254,25 @@ test("appendSessionRecord: writes JSON lines, trims to the newest half and never
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("LiveStreamDiagnosticsParser: detects hardware/software decoder, codec, and slow-connection warnings", () => {
+  const hw = new LiveStreamDiagnosticsParser("H.264");
+  assert.equal(hw.push("00:00:01 - SDL Info (0): Using D3D11VA accelerated renderer"), true);
+  assert.equal(hw.push("00:00:01 - SDL Info (0): Video stream is 2560x1440x120 (format 0x100)"), false);
+  assert.equal(hw.push("00:00:01 - SDL Info (0): Using HEVC video codec"), true);
+  assert.equal(hw.push("00:00:01 - SDL Info (0): Using HEVC video codec"), false);
+  assert.equal(hw.push("00:00:05 - SDL Warn (0): Slow connection to PC"), true);
+  assert.equal(hw.push("00:00:06 - SDL Warn (0): Reduce your bitrate"), true);
+  const hwSnap = hw.snapshot();
+  assert.equal(hwSnap.decoderName, "D3D11VA 硬解");
+  assert.equal(hwSnap.softwareDecoder, false);
+  assert.equal(hwSnap.activeCodec, "HEVC");
+  assert.equal(hwSnap.networkWarnings, 2);
+
+  const sw = new LiveStreamDiagnosticsParser();
+  assert.equal(sw.push("00:00:01 - SDL Warn (0): Using software decoding"), true);
+  const swSnap = sw.snapshot();
+  assert.equal(swSnap.decoderName, "软件解码");
+  assert.equal(swSnap.softwareDecoder, true);
 });

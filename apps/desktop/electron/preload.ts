@@ -52,6 +52,8 @@ const api = {
   }): Promise<AppRuntimeState> => ipcRenderer.invoke("host:updateSettings", patch),
   startEasyTier: (): Promise<AppRuntimeState> => ipcRenderer.invoke("easytier:start"),
   reconnectEasyTierUdp: (): Promise<AppRuntimeState> => ipcRenderer.invoke("easytier:reconnectUdp"),
+  setAntiUdpQos: (enabled: boolean): Promise<AppRuntimeState> =>
+    ipcRenderer.invoke("easytier:setAntiUdpQos", enabled),
   diagnoseNetwork: (): Promise<NetworkDiagnosticsReport> => ipcRenderer.invoke("network:diagnose"),
   checkForUpdates: (): Promise<UpdateCheckResult> => ipcRenderer.invoke("updater:check"),
   downloadUpdate: (release: UpdateReleaseInfo): Promise<UpdateDownloadResult> =>
@@ -121,6 +123,7 @@ const api = {
   sendSessionHotkey: (action: SessionHotkeyAction): Promise<void> =>
     ipcRenderer.invoke("session:sendHotkey", action),
   focusSessionRemote: (): Promise<void> => ipcRenderer.invoke("session:focusRemote"),
+  upgradeSessionRoute: (): Promise<ActiveSessionState | null> => ipcRenderer.invoke("session:upgradeRoute"),
   switchSessionOfficeMode: (): Promise<void> => ipcRenderer.invoke("session:switchOfficeMode"),
   disconnectSession: (): Promise<void> => ipcRenderer.invoke("session:disconnect"),
   setSessionBarExpanded: (expanded: boolean): Promise<void> =>
@@ -162,6 +165,10 @@ const api = {
     device: DeviceInfo,
     opts?: ConnectOptions,
   ): Promise<DeviceAgentSessionResult> => ipcRenderer.invoke("device:prepareAgent", device, opts),
+  fetchDeviceThumbnail: (
+    device: DeviceInfo,
+  ): Promise<{ ok: boolean; dataUrl?: string; width?: number; height?: number; capturedAt?: number; error?: string }> =>
+    ipcRenderer.invoke("device:thumbnail", device),
   listDeviceFiles: (args: {
     meshIp: string;
     port: number;

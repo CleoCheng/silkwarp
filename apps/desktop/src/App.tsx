@@ -272,7 +272,7 @@ export default function App() {
           )}
 
           <div className="flex items-center justify-between px-1 text-[11px] text-slate-400">
-            <span className="font-mono">v{state.appVersion || "3.3.0"}</span>
+            <span className="font-mono">v{state.appVersion || "3.9.0"}</span>
             <button
               type="button"
               disabled={checkingUpdate}
@@ -339,6 +339,7 @@ export default function App() {
             onUpdateHostSettings={async (patch) => setState(await bridge.updateHostSettings(patch))}
             onSetAccessPassword={async (payload) => setState(await bridge.setAccessPassword(payload))}
             onRotateTempPassword={async () => setState(await bridge.rotateTempPassword())}
+            onSetAntiUdpQos={async (enabled) => setState(await bridge.setAntiUdpQos(enabled))}
             onRetryProvision={async () => setState(await bridge.retryProvision())}
             onConfigureFirewall={async () => setState(await bridge.configureFirewall())}
             onConfigureRustDesk={async () => {
@@ -363,6 +364,7 @@ export default function App() {
             easytier={state.easytier}
             onStartEasyTier={async () => setState(await bridge.startEasyTier())}
             onReconnectUdp={async () => setState(await bridge.reconnectEasyTierUdp())}
+            onSetAntiUdpQos={async (enabled) => setState(await bridge.setAntiUdpQos(enabled))}
             onDiagnoseNetwork={() => bridge.diagnoseNetwork()}
             onRelaunchAdmin={() => bridge.relaunchAsAdmin()}
             onRefresh={async () => setState(await bridge.refresh())}

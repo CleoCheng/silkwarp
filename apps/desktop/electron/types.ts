@@ -169,6 +169,15 @@ export interface WindowRect {
   fullscreen?: boolean;
 }
 
+export interface LiveStreamMetrics {
+  decoderName: string;
+  softwareDecoder: boolean;
+  activeCodec: string;
+  packetSize: number;
+  vsyncPacing: boolean;
+  networkWarnings: number;
+}
+
 export interface ActiveSessionState {
   sessionId: string;
   device: DeviceInfo;
@@ -204,6 +213,9 @@ export interface ActiveSessionState {
   clipboardLastSyncAt: number | null;
   clipboardError: string;
   transfers: TransferTaskItem[];
+  liveMetrics?: LiveStreamMetrics;
+  linkHint?: string;
+  canUpgradeRoute?: boolean;
 }
 
 /** One upload/download shown in the session bar and the device transfer modal. */
@@ -256,6 +268,7 @@ export interface EasyTierStatus {
   meshIp: string;
   peers: PeerStatus[];
   error: string;
+  antiUdpQos?: boolean;
 }
 
 export type ProvisionStage =
@@ -297,6 +310,8 @@ export interface HostHardwareInfo {
   apolloAuthReady: boolean;
   agentRunning: boolean;
   agentPort: number;
+  lanIps?: string[];
+  ipv6Ips?: string[];
 }
 
 export interface AppSettings {
@@ -305,6 +320,7 @@ export interface AppSettings {
   isHost: boolean;
   autoApprovePair: boolean;
   autoStart: boolean;
+  antiUdpQos: boolean;
   apolloUser: string;
   apolloPass: string;
   preset: StreamPreset;

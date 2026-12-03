@@ -125,6 +125,18 @@ function buildPreviewSession(device: DeviceInfo): ActiveSessionState {
     effectivePreset: previewState.settings.preset,
     routeType: device.route_type || "p2p",
     latencyMs: device.latency_ms,
+    tunnelProto: "udp",
+    lossPercent: 0,
+    liveMetrics: {
+      decoderName: "D3D11VA 硬解",
+      softwareDecoder: false,
+      activeCodec: "HEVC",
+      packetSize: 1392,
+      vsyncPacing: true,
+      networkWarnings: 0,
+    },
+    canUpgradeRoute: true,
+    linkHint: "已打通 P2P 直连，点击可升档至 120FPS · 35Mbps",
     resolvedApp: "Virtual Display",
     availableApps: ["Desktop", "Virtual Display"],
     clientDisplayResolution: "2560x1440",
@@ -242,7 +254,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.6.0",
+  appVersion: "3.9.0",
   authenticated: false,
   user: null,
   bootstrap: null,
@@ -252,6 +264,7 @@ let previewState: AppRuntimeState = {
     isHost: true,
     autoApprovePair: true,
     autoStart: false,
+    antiUdpQos: false,
     apolloUser: "",
     apolloPass: "",
     preset: {
@@ -283,6 +296,7 @@ let previewState: AppRuntimeState = {
     running: true,
     externalService: false,
     needsElevation: false,
+    antiUdpQos: false,
     meshIp: "10.144.0.12",
     peers: [
       {
@@ -330,6 +344,8 @@ let previewState: AppRuntimeState = {
     apolloAuthReady: true,
     agentRunning: true,
     agentPort: 19580,
+    lanIps: ["192.168.1.108"],
+    ipv6Ips: ["2408:8207:1234::a1"],
   },
   devices: PREVIEW_DEVICES,
   lastPairLogs: [],
@@ -382,7 +398,22 @@ const previewFallback: SilkWarpBridge = {
     return previewState;
   },
   startEasyTier: async () => previewState,
-  reconnectEasyTierUdp: async () => previewState,
+  reconnectEasyTierUdp: async () => {
+    previewState = {
+      ...previewState,
+      settings: { ...previewState.settings, antiUdpQos: false },
+      easytier: { ...previewState.easytier, antiUdpQos: false },
+    };
+    return previewState;
+  },
+  setAntiUdpQos: async (enabled: boolean) => {
+    previewState = {
+      ...previewState,
+      settings: { ...previewState.settings, antiUdpQos: Boolean(enabled) },
+      easytier: { ...previewState.easytier, antiUdpQos: Boolean(enabled) },
+    };
+    return previewState;
+  },
   diagnoseNetwork: async (): Promise<NetworkDiagnosticsReport> => ({
     checkedAt: Date.now(),
     overall: "good",
@@ -639,6 +670,16 @@ const previewFallback: SilkWarpBridge = {
   },
   sendSessionHotkey: async () => {},
   focusSessionRemote: async () => {},
+  upgradeSessionRoute: async () => {
+    if (!previewSessionState) return null;
+    previewSessionState = {
+      ...previewSessionState,
+      routeType: "p2p",
+      canUpgradeRoute: false,
+      linkHint: "",
+    };
+    return previewSessionState;
+  },
   switchSessionOfficeMode: async () => {},
   disconnectSession: async () => {
     previewSessionState = null;
@@ -756,6 +797,17 @@ const previewFallback: SilkWarpBridge = {
       message: "预览模式：已连接文件通道",
       agentPort: device.agent_port || 19580,
       agentToken: "preview-agent-token",
+    };
+  },
+  fetchDeviceThumbnail: async (device: DeviceInfo) => {
+    if (!device.online) return { ok: false, error: "offline" };
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0f172a"/><stop offset="55%" stop-color="#1e293b"/><stop offset="100%" stop-color="#172554"/></linearGradient></defs><rect width="320" height="180" fill="url(#bg)"/><rect x="18" y="18" width="166" height="106" rx="8" fill="#0b1120" stroke="#38bdf8" stroke-opacity="0.35"/><rect x="26" y="28" width="60" height="6" rx="3" fill="#38bdf8" fill-opacity="0.8"/><rect x="26" y="42" width="142" height="4" rx="2" fill="#94a3b8" fill-opacity="0.45"/><rect x="26" y="52" width="118" height="4" rx="2" fill="#94a3b8" fill-opacity="0.35"/><rect x="26" y="66" width="146" height="46" rx="5" fill="#1e293b"/><rect x="196" y="34" width="106" height="86" rx="8" fill="#111827" stroke="#818cf8" stroke-opacity="0.35"/><rect x="206" y="46" width="44" height="5" rx="2.5" fill="#818cf8" fill-opacity="0.75"/><rect x="206" y="58" width="84" height="48" rx="4" fill="#1e1b4b"/><rect x="0" y="156" width="320" height="24" fill="#020617" fill-opacity="0.82"/><circle cx="160" cy="168" r="5" fill="#38bdf8"/></svg>`;
+    return {
+      ok: true,
+      dataUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`,
+      width: 320,
+      height: 180,
+      capturedAt: Date.now(),
     };
   },
   listDeviceFiles: async (args) => buildPreviewListing(args.dirPath),

@@ -776,3 +776,48 @@ test("HostAgentClient: connection errors and timeouts surface as AgentClientErro
 test("DEFAULT_AGENT_PORT is 19580", () => {
   assert.equal(DEFAULT_AGENT_PORT, 19580);
 });
+
+test("HostAgentServer: GET /api/agent/thumbnail enforces auth, privacy_active 403 guard, and auth returns ipv6Ips", async () => {
+  let privacyActive = false;
+  const { server, port } = await startServer({
+    handlers: {
+      getIpv6Ips: () => ["2408:8207:1234::a1"],
+      getThumbnail: async () => {
+        if (privacyActive) {
+          return { ok: false, error: "privacy_active" };
+        }
+        return {
+          ok: true,
+          jpegBase64: "/9j/4AAQSkZJRg==",
+          width: 320,
+          height: 180,
+          capturedAt: 1234567890,
+        };
+      },
+    },
+  });
+  const client = new HostAgentClient();
+  try {
+    const auth = await client.authenticate("127.0.0.1", port, { clientUserId: "owner-user" });
+    assert.equal(auth.ok, true);
+    assert.deepEqual(auth.ipv6Ips, ["2408:8207:1234::a1"]);
+
+    await assert.rejects(
+      () => client.getThumbnail("127.0.0.1", port, "bad-token"),
+      (err) => err instanceof AgentClientError && err.statusCode === 401,
+    );
+
+    const okThumb = await client.getThumbnail("127.0.0.1", port, auth.token);
+    assert.equal(okThumb.ok, true);
+    assert.equal(okThumb.jpegBase64, "/9j/4AAQSkZJRg==");
+    assert.equal(okThumb.width, 320);
+
+    privacyActive = true;
+    await assert.rejects(
+      () => client.getThumbnail("127.0.0.1", port, auth.token),
+      (err) => err instanceof AgentClientError && err.statusCode === 403 && err.code === "privacy_active",
+    );
+  } finally {
+    await server.stop();
+  }
+});

@@ -71,6 +71,7 @@ export class EasyTierManager {
   private machineConfigChanged = false;
   private userConfigChanged = false;
   private transportMode: EasyTierTransportMode = "udp_only";
+  private antiUdpQos = false;
   private tcpFallbackAttempted = false;
   private tcpFallbackEnteredAt = 0;
   private udpRecoveryAttempted = false;
@@ -86,10 +87,29 @@ export class EasyTierManager {
     meshIp: "",
     peers: [],
     error: "",
+    antiUdpQos: false,
   };
 
+  setAntiUdpQosPreference(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.antiUdpQos === next) return;
+    this.antiUdpQos = next;
+    this.status.antiUdpQos = next;
+    this.transportMode = next ? "tcp_relay" : "udp_only";
+    this.tcpFallbackAttempted = false;
+    this.tcpFallbackEnteredAt = 0;
+    this.udpRecoveryAttempted = false;
+    this.lastConfigContent = "";
+    this.lastMachineConfigContent = "";
+    this.userConfigChanged = true;
+  }
+
+  getAntiUdpQos(): boolean {
+    return this.antiUdpQos;
+  }
+
   getStatus(): EasyTierStatus {
-    return this.status;
+    return { ...this.status, antiUdpQos: this.antiUdpQos };
   }
 
   consumeMachineConfigChanged(): boolean {
@@ -124,7 +144,8 @@ export class EasyTierManager {
     }
     try {
       fs.mkdirSync(BOOT_TUNNEL_PROGRAM_DATA_DIR, { recursive: true });
-      const content = renderEasyTierConfig(cfg, os.hostname(), "udp_only");
+      const machineMode: EasyTierTransportMode = this.antiUdpQos ? "tcp_relay" : "udp_only";
+      const content = renderEasyTierConfig(cfg, os.hostname(), machineMode);
       if (!this.lastMachineConfigContent && fs.existsSync(BOOT_TUNNEL_CONFIG_PATH)) {
         this.lastMachineConfigContent = fs.readFileSync(BOOT_TUNNEL_CONFIG_PATH, "utf-8");
       }
@@ -332,10 +353,23 @@ export class EasyTierManager {
     return this.status;
   }
 
+  async applyAntiUdpQos(
+    enabled: boolean,
+    cfg: BootstrapConfig,
+    isElevated: boolean,
+  ): Promise<EasyTierStatus> {
+    this.setAntiUdpQosPreference(enabled);
+    this.killChildOnly();
+    return this.ensureStarted(cfg, isElevated);
+  }
+
   async reconnectUdp(cfg: BootstrapConfig, isElevated: boolean): Promise<EasyTierStatus> {
+    this.antiUdpQos = false;
+    this.status.antiUdpQos = false;
     this.transportMode = "udp_only";
     this.tcpFallbackAttempted = false;
     this.tcpFallbackEnteredAt = 0;
+    this.udpRecoveryAttempted = false;
     this.lastConfigContent = "";
     this.userConfigChanged = true;
     this.killChildOnly();
@@ -349,6 +383,7 @@ export class EasyTierManager {
    */
   async maybeRecoverUdpFromTcp(cfg: BootstrapConfig, isElevated: boolean): Promise<boolean> {
     if (
+      this.antiUdpQos ||
       this.transportMode !== "udp_and_tcp" ||
       this.udpRecoveryAttempted ||
       !isElevated ||

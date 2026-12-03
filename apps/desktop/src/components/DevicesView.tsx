@@ -4,12 +4,14 @@ import {
   ChevronLeft,
   Cpu,
   Edit3,
+  EyeOff,
   File as FileIcon,
   Folder,
   FolderOpen,
   KeyRound,
   Loader2,
   Lock,
+  Monitor,
   MonitorPlay,
   MousePointer2,
   Power,
@@ -51,9 +53,27 @@ const MODE_LABELS: Record<ConnectMode, string> = {
 
 function formatConnectRoute(routeType?: string, latencyMs?: number | null): string {
   const r = (routeType || "").toLowerCase();
-  const base = r.startsWith("relay") ? "私有中继" : r === "p2p" ? "极速直连" : r === "local" ? "局域网" : "";
+  const base =
+    r === "lan_direct"
+      ? "局域网直连"
+      : r === "ipv6_direct"
+        ? "IPv6 直连"
+        : r.startsWith("relay")
+          ? "私有中继"
+          : r === "p2p"
+            ? "极速直连"
+            : r === "local"
+              ? "局域网"
+              : "";
   if (!base) return "";
   return latencyMs != null ? `${base} · ${Math.round(latencyMs)}ms` : base;
+}
+
+interface ThumbnailState {
+  status: "loading" | "ready" | "error";
+  dataUrl?: string;
+  capturedAt?: number;
+  error?: string;
 }
 
 const QUALITY_BADGES: Record<StreamQualitySummary["level"], { label: string; className: string }> = {
@@ -152,8 +172,81 @@ export function DevicesView({
   const [transferTasks, setTransferTasks] = useState<TransferTaskItem[]>([]);
   const [transferDragActive, setTransferDragActive] = useState(false);
   const [confirmDeleteDeviceId, setConfirmDeleteDeviceId] = useState<string>("");
+  const [thumbnails, setThumbnails] = useState<Record<string, ThumbnailState>>({});
+  const thumbnailFetchedAtRef = useRef<Record<string, number>>({});
   const transferDragDepth = useRef(0);
   const confirmDeleteTimerRef = useRef<number | null>(null);
+
+  async function refreshThumbnail(device: DeviceInfo, force = false): Promise<void> {
+    if (!device.online || device.id === selfDeviceId) return;
+    const now = Date.now();
+    const lastFetched = thumbnailFetchedAtRef.current[device.id] ?? 0;
+    if (!force && now - lastFetched < 20_000) return;
+    thumbnailFetchedAtRef.current[device.id] = now;
+    setThumbnails((prev) => ({
+      ...prev,
+      [device.id]: { ...prev[device.id], status: "loading" },
+    }));
+    try {
+      const res = await bridge.fetchDeviceThumbnail(device);
+      if (res.ok && res.dataUrl) {
+        setThumbnails((prev) => ({
+          ...prev,
+          [device.id]: {
+            status: "ready",
+            dataUrl: res.dataUrl,
+            capturedAt: res.capturedAt ?? Date.now(),
+          },
+        }));
+      } else {
+        setThumbnails((prev) => ({
+          ...prev,
+          [device.id]: {
+            status: "error",
+            error: res.error || "capture_failed",
+          },
+        }));
+      }
+    } catch {
+      setThumbnails((prev) => ({
+        ...prev,
+        [device.id]: { status: "error", error: "capture_failed" },
+      }));
+    }
+  }
+
+  const onlineRemoteKey = useMemo(
+    () =>
+      devices
+        .filter((d) => d.online && d.id !== selfDeviceId)
+        .map((d) => `${d.id}:${d.mesh_ip}:${d.apollo_ready ? 1 : 0}`)
+        .join("|"),
+    [devices, selfDeviceId],
+  );
+
+  useEffect(() => {
+    if (connectingId) return;
+    const targets = devices
+      .filter((d) => d.online && d.id !== selfDeviceId && d.apollo_ready)
+      .slice(0, 4);
+    if (targets.length === 0) return;
+    let cancelled = false;
+    const queue = [...targets];
+    const workerCount = Math.min(2, queue.length);
+    void Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!cancelled && queue.length > 0) {
+          const next = queue.shift();
+          if (!next) return;
+          await refreshThumbnail(next, false);
+        }
+      }),
+    );
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlineRemoteKey]);
 
   useEffect(() => {
     void bridge.getLocalDisplayResolution().then(setLocalDisplayRes).catch(() => {});
@@ -783,6 +876,101 @@ export function DevicesView({
                     </span>
                   </div>
 
+                  {/* On-demand desktop preview canvas */}
+                  {(() => {
+                    const thumb = thumbnails[d.id];
+                    if (isSelf) {
+                      return (
+                        <div className="relative h-28 w-full overflow-hidden rounded-xl border border-edge/70 bg-gradient-to-br from-slate-900/90 via-obsidian to-slate-900/70 flex flex-col items-center justify-center gap-1 text-center px-3">
+                          <Monitor className="w-5 h-5 text-sky-400/80" />
+                          <span className="text-[11px] font-semibold text-slate-300">当前本机设备</span>
+                          <span className="text-[10px] text-slate-500">
+                            {d.apollo_ready ? "受控高清通道已就绪" : "可在「本机受控」查看就绪状态"}
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (!d.online) {
+                      return (
+                        <div className="relative h-28 w-full overflow-hidden rounded-xl border border-edge/60 bg-obsidian/70 flex flex-col items-center justify-center gap-1 text-center px-3">
+                          <WifiOff className="w-5 h-5 text-slate-600" />
+                          <span className="text-[11px] font-medium text-slate-400">主机当前离线</span>
+                          <span className="text-[10px] text-slate-500">
+                            {d.mac_address ? "支持点击下方「远程开机」唤醒" : "等待设备上线后可预览桌面"}
+                          </span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        className="group relative h-28 w-full overflow-hidden rounded-xl border border-edge/80 bg-obsidian/80 cursor-pointer"
+                        onDoubleClick={() => void handleConnect(d)}
+                        title="双击预览图可一键发起远程连接"
+                      >
+                        {thumb?.status === "ready" && thumb.dataUrl ? (
+                          <>
+                            <img
+                              src={thumb.dataUrl}
+                              alt={`${d.name} 桌面预览`}
+                              className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02] motion-reduce:transition-none"
+                            />
+                            <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between bg-gradient-to-t from-black/80 via-black/35 to-transparent px-2.5 py-1.5 text-[10px] text-slate-200">
+                              <span className="inline-flex items-center gap-1">
+                                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                桌面实时快照
+                              </span>
+                              <span className="opacity-0 transition-opacity duration-150 group-hover:opacity-100 text-sky-200 font-medium">
+                                双击连接
+                              </span>
+                            </div>
+                          </>
+                        ) : thumb?.status === "loading" ? (
+                          <div className="flex h-full w-full items-center justify-center gap-1.5 text-[11px] text-slate-400">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
+                            <span>正在获取桌面预览…</span>
+                          </div>
+                        ) : thumb?.error === "privacy_active" ? (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
+                            <EyeOff className="w-4 h-4 text-amber-300" />
+                            <span className="text-[11px] font-medium text-amber-200">防窥隐私屏已开启</span>
+                            <span className="text-[10px] text-slate-500">已自动屏蔽卡片桌面预览</span>
+                          </div>
+                        ) : thumb?.error === "password_required" ? (
+                          <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
+                            <Lock className="w-4 h-4 text-amber-300/90" />
+                            <span className="text-[11px] font-medium text-slate-300">已启用访问密码保护</span>
+                            <span className="text-[10px] text-slate-500">连接验证密码后可查看桌面</span>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void refreshThumbnail(d, true);
+                            }}
+                            className="flex h-full w-full flex-col items-center justify-center gap-1 text-slate-400 hover:text-sky-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                          >
+                            <MonitorPlay className="w-4 h-4 text-sky-400/80" />
+                            <span className="text-[11px] font-medium">点击加载桌面预览</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={`刷新 ${d.name} 桌面预览`}
+                          title="刷新桌面快照（被控端 15 秒缓存防抖）"
+                          disabled={thumb?.status === "loading"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void refreshThumbnail(d, true);
+                          }}
+                          className="absolute top-1.5 right-1.5 rounded-lg border border-white/15 bg-black/55 p-1 text-slate-200 hover:bg-black/75 hover:text-white transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${thumb?.status === "loading" ? "animate-spin" : ""}`} />
+                        </button>
+                      </div>
+                    );
+                  })()}
+
                   <div className="rounded-xl bg-obsidian/70 border border-edge/70 p-3 space-y-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2 text-slate-300">
                       <span className="text-slate-400 flex items-center gap-1.5 shrink-0 whitespace-nowrap">
@@ -793,7 +981,11 @@ export function DevicesView({
                     <div className="flex items-center justify-between text-slate-300">
                       <span className="text-slate-400">网络链路</span>
                       <span className="font-medium">
-                        {d.route_type === "p2p" ? (
+                        {d.route_type === "lan_direct" ? (
+                          <span className="text-emerald-300">局域网直连</span>
+                        ) : d.route_type === "ipv6_direct" ? (
+                          <span className="text-sky-300">IPv6 直连</span>
+                        ) : d.route_type === "p2p" ? (
                           <span className="text-emerald-300">极速直连</span>
                         ) : d.route_type?.startsWith("relay") ? (
                           <span className="text-amber-300">私有中继</span>

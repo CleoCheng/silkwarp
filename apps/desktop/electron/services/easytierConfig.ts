@@ -8,7 +8,7 @@ import type { BootstrapConfig, PeerStatus } from "../types";
  * can import the compiled CommonJS module directly.
  */
 
-export type EasyTierTransportMode = "udp_only" | "udp_and_tcp";
+export type EasyTierTransportMode = "udp_only" | "udp_and_tcp" | "tcp_relay";
 
 function splitUriSchemeAndAuthority(rawUri: string): { scheme: string; authority: string } | null {
   const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]+)/i.exec(rawUri.trim());
@@ -27,6 +27,9 @@ function splitUriSchemeAndAuthority(rawUri: string): { scheme: string; authority
  *   ordering UDP endpoints first; `tcp://` peers without a UDP counterpart are
  *   retained for reachability.
  * - `"udp_and_tcp"`: keeps all deduplicated URIs with `udp://` before `tcp://`.
+ * - `"tcp_relay"` (Anti-UDP QoS mode): eliminates `udp://host:port` duplicates
+ *   whenever a matching `tcp://host:port` exists and orders `tcp://` first so
+ *   links bypass ISP UDP QoS throttling via the private relay.
  */
 export function selectEasyTierPeers(
   peers: readonly string[],
@@ -35,6 +38,7 @@ export function selectEasyTierPeers(
   const deduped: string[] = [];
   const seen = new Set<string>();
   const udpAuthorities = new Set<string>();
+  const tcpAuthorities = new Set<string>();
 
   for (const raw of peers) {
     const trimmed = typeof raw === "string" ? raw.trim() : "";
@@ -47,6 +51,8 @@ export function selectEasyTierPeers(
     const parsed = splitUriSchemeAndAuthority(trimmed);
     if (parsed && parsed.scheme === "udp") {
       udpAuthorities.add(parsed.authority);
+    } else if (parsed && parsed.scheme === "tcp") {
+      tcpAuthorities.add(parsed.authority);
     }
   }
 
@@ -57,26 +63,34 @@ export function selectEasyTierPeers(
           if (!parsed || parsed.scheme !== "tcp") return true;
           return !udpAuthorities.has(parsed.authority);
         })
-      : deduped;
+      : mode === "tcp_relay"
+        ? deduped.filter((uri) => {
+            const parsed = splitUriSchemeAndAuthority(uri);
+            if (!parsed || parsed.scheme !== "udp") return true;
+            return !tcpAuthorities.has(parsed.authority);
+          })
+        : deduped;
 
-  const udpFirst: string[] = [];
+  const preferredScheme = mode === "tcp_relay" ? "tcp" : "udp";
+  const preferred: string[] = [];
   const others: string[] = [];
   for (const uri of filtered) {
     const parsed = splitUriSchemeAndAuthority(uri);
-    if (parsed && parsed.scheme === "udp") {
-      udpFirst.push(uri);
+    if (parsed && parsed.scheme === preferredScheme) {
+      preferred.push(uri);
     } else {
       others.push(uri);
     }
   }
-  return [...udpFirst, ...others];
+  return [...preferred, ...others];
 }
 
 /**
  * Renders an EasyTier TOML configuration tailored for desktop SilkWarp nodes.
  * Defaults to `"udp_only"` to avoid TCP-over-TCP head-of-line blocking and
  * sets `relay_network_whitelist = ""` so ordinary desktop nodes never act as
- * accidental LAN relays for other peers.
+ * accidental LAN relays for other peers. `"tcp_relay"` switches the node to
+ * TCP-first transport to evade aggressive ISP UDP QoS throttling.
  */
 export function renderEasyTierConfig(
   cfg: BootstrapConfig,
@@ -86,10 +100,14 @@ export function renderEasyTierConfig(
   const meshCidrPrefix = cfg.mesh_cidr.split("/")[1] || "24";
   const selectedPeers = selectEasyTierPeers(cfg.easytier.peers, mode);
   const listeners =
-    mode === "udp_and_tcp"
-      ? [`    "udp://0.0.0.0:0",`, `    "udp://[::]:0",`, `    "tcp://0.0.0.0:0",`, `    "tcp://[::]:0",`]
-      : [`    "udp://0.0.0.0:0",`, `    "udp://[::]:0",`];
+    mode === "tcp_relay"
+      ? [`    "tcp://0.0.0.0:0",`, `    "tcp://[::]:0",`]
+      : mode === "udp_and_tcp"
+        ? [`    "udp://0.0.0.0:0",`, `    "udp://[::]:0",`, `    "tcp://0.0.0.0:0",`, `    "tcp://[::]:0",`]
+        : [`    "udp://0.0.0.0:0",`, `    "udp://[::]:0",`];
+  const defaultProtocol = mode === "tcp_relay" ? "tcp" : "udp";
   const disableTcpHolePunching = mode === "udp_only";
+  const disableUdpHolePunching = mode === "tcp_relay";
 
   const lines = [
     `hostname = "${hostname.replace(/"/g, "")}"`,
@@ -109,7 +127,7 @@ export function renderEasyTierConfig(
     ``,
     `[flags]`,
     `dev_name = "SilkWarp"`,
-    `default_protocol = "udp"`,
+    `default_protocol = "${defaultProtocol}"`,
     `enable_exit_node = false`,
     `accept_dns = false`,
     `latency_first = false`,
@@ -118,6 +136,7 @@ export function renderEasyTierConfig(
     `enable_ipv6 = true`,
     `enable_encryption = true`,
     `compression = "none"`,
+    ...(disableUdpHolePunching ? [`disable_udp_hole_punching = true`] : []),
     `disable_tcp_hole_punching = ${disableTcpHolePunching ? "true" : "false"}`,
     `disable_sym_hole_punching = false`,
     `relay_network_whitelist = ""`,

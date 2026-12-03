@@ -6,10 +6,12 @@ const assert = require("node:assert/strict");
 const {
   buildListDisplaysScript,
   buildSystemActionScript,
+  captureHostThumbnail,
   getHostMasterMute,
   isVirtualMonitorDescriptor,
   listHostDisplays,
   parseMonitorLines,
+  parseThumbnailMarker,
 } = require("../dist-electron/services/hostSystemControl.js");
 
 const START = "<<<SILKWARP_MONITORS>>>";
@@ -269,4 +271,30 @@ test("listHostDisplays: enumerates at least one real display on Windows", { skip
 test("getHostMasterMute: returns a boolean without mutating audio state", { skip: !isWindows }, async () => {
   const muted = await getHostMasterMute();
   assert.equal(typeof muted, "boolean");
+});
+
+test("parseThumbnailMarker: extracts width, height and base64 payload safely", () => {
+  assert.deepEqual(parseThumbnailMarker("noise\n<<<SILKWARP_THUMB:320x180:/9j/4AAQ>>>\n"), {
+    width: 320,
+    height: 180,
+    jpegBase64: "/9j/4AAQ",
+  });
+  assert.equal(parseThumbnailMarker("<<<SILKWARP_THUMB:0x180:/9j/4AAQ>>>"), null);
+  assert.equal(parseThumbnailMarker("no marker"), null);
+});
+
+test("captureHostThumbnail: returns valid JPEG on interactive desktop or degrades cleanly when desktop is locked/non-interactive", { skip: !isWindows }, async () => {
+  const res = await captureHostThumbnail(240, { force: true });
+  assert.equal(typeof res.ok, "boolean");
+  if (res.ok) {
+    assert.ok(res.width > 0 && res.width <= 240);
+    assert.ok(res.height > 0);
+    assert.equal(typeof res.jpegBase64, "string");
+    const bytes = Buffer.from(res.jpegBase64, "base64");
+    assert.ok(bytes.length > 500, "thumbnail JPEG should have non-trivial byte length");
+    assert.equal(bytes[0], 0xff);
+    assert.equal(bytes[1], 0xd8);
+  } else {
+    assert.equal(res.error, "capture_failed");
+  }
 });

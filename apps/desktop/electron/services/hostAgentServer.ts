@@ -56,6 +56,7 @@ export interface HostAgentInfoPayload {
   apolloReady: boolean;
   capabilities: string[];
   lanIps?: string[];
+  ipv6Ips?: string[];
 }
 
 export interface HostAgentExtraRouteContext {
@@ -72,6 +73,8 @@ export interface HostAgentExtraRouteContext {
 export interface HostAgentHandlers {
   getHostInfo: () => Promise<Omit<HostAgentInfoPayload, "ok" | "version">>;
   getLanIps?: () => string[];
+  getIpv6Ips?: () => string[];
+  getThumbnail?: () => Promise<{ ok: boolean; jpegBase64?: string; width?: number; height?: number; capturedAt?: number; error?: string }>;
   listDisplays: () => Promise<DisplayMonitorInfo[]>;
   selectDisplay: (displayId: string) => Promise<{
     ok: boolean;
@@ -285,11 +288,13 @@ export class HostAgentServer {
           return;
         }
         const lanIps = this.handlers.getLanIps ? this.handlers.getLanIps() : undefined;
+        const ipv6Ips = this.handlers.getIpv6Ips ? this.handlers.getIpv6Ips() : undefined;
         sendJson(200, {
           ok: true,
           token: result.token,
           expiresAt: result.expiresAt,
           ...(lanIps && lanIps.length > 0 ? { lanIps } : {}),
+          ...(ipv6Ips && ipv6Ips.length > 0 ? { ipv6Ips } : {}),
         });
         return;
       }
@@ -325,6 +330,20 @@ export class HostAgentServer {
 
   private async handleAuthenticatedRoute(ctx: HostAgentExtraRouteContext): Promise<boolean> {
     const { method, pathname, sendJson } = ctx;
+
+    if (method === "GET" && pathname === "/api/agent/thumbnail") {
+      if (!this.handlers.getThumbnail) {
+        sendJson(404, { ok: false, error: "thumbnail_unsupported" });
+        return true;
+      }
+      const result = await this.handlers.getThumbnail();
+      if (!result.ok && result.error === "privacy_active") {
+        sendJson(403, result);
+        return true;
+      }
+      sendJson(result.ok ? 200 : 500, result);
+      return true;
+    }
 
     if (method === "GET" && pathname === "/api/agent/displays") {
       const displays = await this.handlers.listDisplays();

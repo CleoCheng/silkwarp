@@ -2,6 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -309,6 +312,12 @@ namespace SilkWarpWinHelper
 
         [DllImport("imm32.dll")]
         public static extern IntPtr ImmGetDefaultIMEWnd(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern int GetSystemMetrics(int nIndex);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
     }
 
     [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E"), ClassInterface(ClassInterfaceType.None)]
@@ -1759,6 +1768,103 @@ namespace SilkWarpWinHelper
         }
     }
 
+    internal static class ThumbnailCaptureHelper
+    {
+        private const int SM_CXSCREEN = 0;
+        private const int SM_CYSCREEN = 1;
+
+        private static ImageCodecInfo FindJpegEncoder()
+        {
+            ImageCodecInfo[] encoders = ImageCodecInfo.GetImageEncoders();
+            for (int i = 0; i < encoders.Length; i++)
+            {
+                if (string.Equals(encoders[i].MimeType, "image/jpeg", StringComparison.OrdinalIgnoreCase))
+                {
+                    return encoders[i];
+                }
+            }
+            return null;
+        }
+
+        public static int Run(string[] args)
+        {
+            int maxWidth = 320;
+            if (args != null && args.Length >= 2)
+            {
+                int parsed;
+                if (int.TryParse(args[1].Trim(), out parsed))
+                {
+                    maxWidth = Math.Max(160, Math.Min(640, parsed));
+                }
+            }
+
+            try
+            {
+                Win32Native.SetProcessDPIAware();
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                int srcW = Win32Native.GetSystemMetrics(SM_CXSCREEN);
+                int srcH = Win32Native.GetSystemMetrics(SM_CYSCREEN);
+                if (srcW <= 0 || srcH <= 0)
+                {
+                    return 1;
+                }
+
+                int dstW = Math.Min(maxWidth, srcW);
+                int dstH = Math.Max(1, (int)Math.Round(srcH * (dstW / (double)srcW)));
+
+                using (Bitmap full = new Bitmap(srcW, srcH, PixelFormat.Format32bppArgb))
+                {
+                    using (Graphics g = Graphics.FromImage(full))
+                    {
+                        g.CopyFromScreen(0, 0, 0, 0, new Size(srcW, srcH), CopyPixelOperation.SourceCopy);
+                    }
+
+                    using (Bitmap scaled = new Bitmap(dstW, dstH, PixelFormat.Format24bppRgb))
+                    {
+                        using (Graphics gs = Graphics.FromImage(scaled))
+                        {
+                            gs.CompositingQuality = CompositingQuality.HighSpeed;
+                            gs.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                            gs.PixelOffsetMode = PixelOffsetMode.Half;
+                            gs.DrawImage(full, 0, 0, dstW, dstH);
+                        }
+
+                        using (MemoryStream ms = new MemoryStream())
+                        {
+                            ImageCodecInfo jpegCodec = FindJpegEncoder();
+                            if (jpegCodec != null)
+                            {
+                                using (EncoderParameters encParams = new EncoderParameters(1))
+                                {
+                                    encParams.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 68L);
+                                    scaled.Save(ms, jpegCodec, encParams);
+                                }
+                            }
+                            else
+                            {
+                                scaled.Save(ms, ImageFormat.Jpeg);
+                            }
+
+                            string b64 = Convert.ToBase64String(ms.ToArray());
+                            Console.WriteLine("<<<SILKWARP_THUMB:" + dstW + "x" + dstH + ":" + b64 + ">>>");
+                        }
+                    }
+                }
+                return 0;
+            }
+            catch
+            {
+                return 1;
+            }
+        }
+    }
+
     internal static class Program
     {
         [STAThread]
@@ -1846,6 +1952,11 @@ namespace SilkWarpWinHelper
             if (cmd == "priority")
             {
                 return ProcessPriorityHelper.Run(args);
+            }
+
+            if (cmd == "thumbnail")
+            {
+                return ThumbnailCaptureHelper.Run(args);
             }
 
             return 1;

@@ -383,13 +383,64 @@ export function resolvePacketSize(
   routeType: string,
   link?: StreamLinkQuality | null,
 ): number {
-  const isLanDirect = routeType.trim().toLowerCase() === "lan_direct";
-  const ceiling = isLanDirect ? MAX_PACKET_SIZE : MAX_TUNNEL_PACKET_SIZE;
+  const normalizedRoute = routeType.trim().toLowerCase();
+  const isLanDirect = normalizedRoute === "lan_direct";
+  const isIpv6Direct = normalizedRoute === "ipv6_direct";
+  const ceiling = isLanDirect ? MAX_PACKET_SIZE : isIpv6Direct ? 1184 : MAX_TUNNEL_PACKET_SIZE;
   if (typeof preset.packetSize === "number" && Number.isFinite(preset.packetSize)) {
     return Math.min(ceiling, Math.max(MIN_PACKET_SIZE, Math.round(preset.packetSize)));
   }
   if (isLanDirect) return 1392;
+  if (isIpv6Direct) return isDegradedLink(routeType, link) ? 1024 : 1184;
   return isDegradedLink(routeType, link) ? 1024 : 1240;
+}
+
+/**
+ * Returns true if `ip` is a global unicast IPv6 literal (`2000::/3`), rejecting
+ * loopback (`::1`), link-local (`fe80::`), ULA (`fc00::/7`), multicast (`ff00::`),
+ * IPv4-mapped (`::ffff:`), and zone-scoped strings (`%...`).
+ */
+export function isGlobalUnicastIpv6(ip: string): boolean {
+  const raw = String(ip || "").trim().replace(/^\[|\]$/g, "");
+  if (!raw || raw.includes("%") || raw.includes(".") || !raw.includes(":")) return false;
+  if (!/^[0-9a-f:]+$/i.test(raw)) return false;
+  const doubleColons = raw.split("::").length - 1;
+  if (doubleColons > 1) return false;
+  const groups = raw.split(":");
+  if (doubleColons === 0 && groups.length !== 8) return false;
+  if (doubleColons === 1 && groups.length > 8) return false;
+  const first = groups[0];
+  if (!first || first.length > 4) return false;
+  const firstHex = Number.parseInt(first, 16);
+  if (!Number.isFinite(firstHex)) return false;
+  return firstHex >= 0x2000 && firstHex <= 0x3fff;
+}
+
+/**
+ * Selects global unicast IPv6 candidates for direct cross-network bypass when
+ * BOTH the client and the remote host hold at least one global unicast IPv6.
+ */
+export function pickDirectIpv6Candidates(
+  localIpv6Ips: readonly string[],
+  remoteIpv6Ips: readonly string[],
+): string[] {
+  const localValid = new Set(
+    localIpv6Ips
+      .map((ip) => String(ip || "").trim().toLowerCase())
+      .filter((ip) => isGlobalUnicastIpv6(ip)),
+  );
+  if (localValid.size === 0) return [];
+
+  const matched: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of remoteIpv6Ips) {
+    const ip = String(raw || "").trim().replace(/^\[|\]$/g, "");
+    const key = ip.toLowerCase();
+    if (!ip || seen.has(key) || localValid.has(key) || !isGlobalUnicastIpv6(ip)) continue;
+    seen.add(key);
+    matched.push(ip);
+  }
+  return matched;
 }
 
 function parseIpv4ToUint32(ip: string): number | null {

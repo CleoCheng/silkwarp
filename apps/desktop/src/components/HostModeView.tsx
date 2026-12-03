@@ -16,7 +16,9 @@ import {
   RefreshCw,
   Shield,
   ShieldCheck,
+  Smartphone,
   Wrench,
+  Zap,
 } from "lucide-react";
 import type { AppRuntimeState } from "../../electron/types";
 import type { AccessPasswordPayload } from "../../electron/preload";
@@ -32,6 +34,7 @@ interface HostModeViewProps {
   }) => Promise<void>;
   onSetAccessPassword: (payload: AccessPasswordPayload) => Promise<void>;
   onRotateTempPassword: () => Promise<void>;
+  onSetAntiUdpQos: (enabled: boolean) => Promise<void>;
   onRetryProvision: () => Promise<void>;
   onConfigureFirewall: () => Promise<void>;
   onConfigureRustDesk: () => Promise<void>;
@@ -70,6 +73,7 @@ export function HostModeView({
   onUpdateHostSettings,
   onSetAccessPassword,
   onRotateTempPassword,
+  onSetAntiUdpQos,
   onRetryProvision,
   onConfigureFirewall,
   onConfigureRustDesk,
@@ -79,6 +83,8 @@ export function HostModeView({
   notify,
 }: HostModeViewProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showMobileGuide, setShowMobileGuide] = useState(false);
+  const [togglingQos, setTogglingQos] = useState(false);
   const [apolloUser, setApolloUser] = useState(state.settings.apolloUser);
   const [apolloPass, setApolloPass] = useState(state.settings.apolloPass);
   const [permanentPassword, setPermanentPassword] = useState("");
@@ -149,6 +155,30 @@ export function HostModeView({
       setRotatingTemp(false);
     }
   }
+
+  async function handleCopyValue(text: string, label: string) {
+    if (!text) return;
+    const ok = await copyText(text);
+    notify(ok ? `已复制 ${label}` : `复制 ${label} 失败，请手动选中复制`);
+  }
+
+  async function handleToggleAntiUdpQos(next: boolean) {
+    if (togglingQos) return;
+    setTogglingQos(true);
+    try {
+      await onSetAntiUdpQos(next);
+      notify(next ? "已开启抗 UDP 限速模式（强制 TCP 通道）" : "已切回默认纯 UDP 极速直连模式");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTogglingQos(false);
+    }
+  }
+
+  const hostMeshIp = easytier.meshIp || state.bootstrap?.mesh_ip || "";
+  const primaryLanIp = host.lanIps && host.lanIps.length > 0 ? host.lanIps[0] : "";
+  const primaryIpv6 = host.ipv6Ips && host.ipv6Ips.length > 0 ? host.ipv6Ips[0] : "";
+  const antiUdpQosEnabled = Boolean(settings.antiUdpQos || easytier.antiUdpQos);
 
   const isProvisioning =
     host.provisionStage === "configuring_firewall" ||
@@ -554,6 +584,161 @@ export function HostModeView({
               配置写入后会重启轻办公服务使识别码与中继立即生效。
             </span>
           )}
+        </div>
+      </div>
+
+      {/* Mobile / Tablet / Mac Quick-Connect Guide & Anti-UDP QoS */}
+      <div className="rounded-2xl border border-edge bg-panel p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Smartphone className="w-4 h-4 text-sky-300" />
+              <h3 className="text-sm font-bold text-slate-50">手机 / 平板 / Mac 快速接入本机</h3>
+              {primaryIpv6 && (
+                <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold border border-emerald-500/35 bg-emerald-500/12 text-emerald-300">
+                  IPv6 直连就绪
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 leading-relaxed max-w-2xl">
+              使用 iOS / Android / iPad / macOS 端的 Moonlight 或 Artemis，配合 EasyTier 或局域网/公网 IPv6 地址，3 步即可高刷连接本机。
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowMobileGuide((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-sky-500/35 bg-sky-500/10 px-3 py-1.5 text-xs font-semibold text-sky-200 hover:bg-sky-500/20 transition-colors"
+          >
+            {showMobileGuide ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+            {showMobileGuide ? "收起接入步骤" : "展开接入指南"}
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
+          <div className="rounded-xl border border-edge bg-obsidian/70 px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[10px] text-slate-500">虚拟内网地址（外网推荐）</div>
+              <div className="font-mono font-semibold text-sky-200 truncate">{hostMeshIp || "等待组网就绪"}</div>
+            </div>
+            <button
+              type="button"
+              disabled={!hostMeshIp}
+              onClick={() => void handleCopyValue(hostMeshIp, "虚拟内网 IP")}
+              className="shrink-0 rounded-lg border border-edge bg-panelHover p-1.5 text-slate-300 hover:text-white disabled:opacity-35"
+              title="复制虚拟内网 IP"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="rounded-xl border border-edge bg-obsidian/70 px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[10px] text-slate-500">局域网直连（同 Wi-Fi / 路由器）</div>
+              <div className="font-mono font-semibold text-emerald-200 truncate">{primaryLanIp || "未检测到物理局域网 IP"}</div>
+            </div>
+            <button
+              type="button"
+              disabled={!primaryLanIp}
+              onClick={() => void handleCopyValue(primaryLanIp, "局域网 IP")}
+              className="shrink-0 rounded-lg border border-edge bg-panelHover p-1.5 text-slate-300 hover:text-white disabled:opacity-35"
+              title="复制局域网 IP"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="rounded-xl border border-edge bg-obsidian/70 px-3.5 py-2.5 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-[10px] text-slate-500">公网 IPv6 直连 · 端口 {host.apolloPort || 47984}</div>
+              <div className="font-mono font-semibold text-slate-200 truncate" title={primaryIpv6 || undefined}>
+                {primaryIpv6 || "未检测到全局 IPv6"}
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={!primaryIpv6}
+              onClick={() => void handleCopyValue(primaryIpv6, "公网 IPv6 地址")}
+              className="shrink-0 rounded-lg border border-edge bg-panelHover p-1.5 text-slate-300 hover:text-white disabled:opacity-35"
+              title="复制公网 IPv6 地址"
+            >
+              <Copy className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {showMobileGuide && (
+          <div className="rounded-xl border border-edge/80 bg-obsidian/65 p-4 space-y-3 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="rounded-lg border border-edge/70 bg-panel/70 p-3 space-y-1">
+                <div className="font-bold text-sky-300">第 1 步 · 安装客户端</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  手机/平板安装 <strong>Moonlight</strong>（Android 亦可选 <strong>Artemis</strong>）；如需跨外网直连，再装 EasyTier 移动端加入同一网络。
+                </p>
+              </div>
+              <div className="rounded-lg border border-edge/70 bg-panel/70 p-3 space-y-1">
+                <div className="font-bold text-emerald-300">第 2 步 · 添加主机地址</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  在 Moonlight 右上角点「+」手动添加主机：同局域网填上方<strong>局域网 IP</strong>，跨外网填<strong>虚拟内网 IP</strong>或<strong>公网 IPv6</strong>（端口默认 {host.apolloPort || 47984}）。
+                </p>
+              </div>
+              <div className="rounded-lg border border-edge/70 bg-panel/70 p-3 space-y-1">
+                <div className="font-bold text-amber-300">第 3 步 · 首次 PIN 配对</div>
+                <p className="text-[11px] text-slate-300 leading-relaxed">
+                  点击主机弹出 4 位 PIN 码后，在本机浏览器打开 Apollo 控制台（<span className="font-mono text-slate-200">https://localhost:47990</span>）输入 PIN 完成一次性授权即可随时高刷远控。
+                </p>
+              </div>
+            </div>
+            {state.bootstrap?.easytier && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-edge/60 bg-panel/60 px-3 py-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-300">
+                  <span>
+                    EasyTier 网络名：<span className="font-mono text-slate-100">{state.bootstrap.easytier.network_name}</span>
+                  </span>
+                  {state.bootstrap.easytier.peers[0] && (
+                    <span>
+                      节点：<span className="font-mono text-slate-100">{state.bootstrap.easytier.peers[0]}</span>
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyValue(state.bootstrap!.easytier.network_secret, "EasyTier 网络密钥")}
+                  className="inline-flex items-center gap-1 rounded-lg border border-edge bg-panelHover px-2.5 py-1 text-[11px] text-slate-200 hover:text-white"
+                >
+                  <Copy className="w-3 h-3" /> 复制网络密钥
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Anti-UDP QoS quick toggle */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-edge/80 bg-obsidian/60 px-4 py-3 text-xs">
+          <div className="space-y-0.5 min-w-0">
+            <div className="flex items-center gap-2">
+              <Zap className={`w-3.5 h-3.5 ${antiUdpQosEnabled ? "text-amber-300" : "text-sky-300"}`} />
+              <span className="font-semibold text-slate-100">抗运营商 UDP 限速（强制 TCP 通道）</span>
+              {antiUdpQosEnabled && (
+                <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                  TCP 穿透中
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              如遇晚高峰跨省/移动宽带 UDP 丢包限速、画面持续卡顿，开启后将强制 EasyTier 走 TCP 隧道绕过 UDP QoS 限流；平时保持关闭以享受纯 UDP 最低延迟。
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={togglingQos}
+            onClick={() => void handleToggleAntiUdpQos(!antiUdpQosEnabled)}
+            className={`shrink-0 inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-bold transition-colors disabled:opacity-50 ${
+              antiUdpQosEnabled
+                ? "border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                : "border-edge bg-panelHover text-slate-200 hover:border-sky-400/50 hover:text-white"
+            }`}
+          >
+            {togglingQos && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+            {antiUdpQosEnabled ? "切回纯 UDP 直连" : "开启抗 UDP 限速"}
+          </button>
         </div>
       </div>
 

@@ -255,8 +255,17 @@ export class HostAgentClient {
     port: number,
     payload: { password?: string; clientUserId?: string; deviceId?: string },
     timeoutMs = DEFAULT_TIMEOUT_MS,
-  ): Promise<{ ok: boolean; token: string; expiresAt: number; lanIps?: string[] }> {
+  ): Promise<{ ok: boolean; token: string; expiresAt: number; lanIps?: string[]; ipv6Ips?: string[] }> {
     return this.requestJson(host, port, "POST", "/api/agent/auth", { body: payload, timeoutMs });
+  }
+
+  getThumbnail(
+    host: string,
+    port: number,
+    token: string,
+    timeoutMs = 3500,
+  ): Promise<{ ok: boolean; jpegBase64?: string; width?: number; height?: number; capturedAt?: number; error?: string }> {
+    return this.requestJson(host, port, "GET", "/api/agent/thumbnail", { token, timeoutMs });
   }
 
   async listDisplays(host: string, port: number, token: string): Promise<DisplayMonitorInfo[]> {

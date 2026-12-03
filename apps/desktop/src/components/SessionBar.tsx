@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowDownToLine,
   ArrowUpFromLine,
   AudioLines,
@@ -9,6 +10,7 @@ import {
   CircleDot,
   ClipboardCheck,
   ClipboardCopy,
+  Cpu,
   Crosshair,
   EyeOff,
   File as FileIcon,
@@ -66,6 +68,7 @@ const FULLSCREEN_HOTKEY_LABELS: Record<FullscreenHotkeyPreset, string> = {
 function routeLabel(routeType: string, lowLatencyRelay = false): string {
   const r = routeType.toLowerCase();
   if (r === "lan_direct") return "局域网直连";
+  if (r === "ipv6_direct") return "IPv6 直连";
   if (r.startsWith("relay")) return lowLatencyRelay ? "局域网中继" : "私有中继";
   if (r === "p2p") return "极速直连";
   if (r === "local") return "局域网";
@@ -418,6 +421,7 @@ export function SessionBar() {
   const [dragActive, setDragActive] = useState(false);
   const [fileDrawerOpen, setFileDrawerOpen] = useState(false);
   const [clipboardBusy, setClipboardBusy] = useState(false);
+  const [upgradingRoute, setUpgradingRoute] = useState(false);
   const [bubbleActive, setBubbleActive] = useState(true);
   const [bubbleHovered, setBubbleHovered] = useState(false);
   const [bubbleDragging, setBubbleDragging] = useState(false);
@@ -542,6 +546,20 @@ export function SessionBar() {
       applySession(await bridge.setSessionAutoLock(next));
     } catch (err) {
       showBanner(false, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function handleUpgradeRoute() {
+    if (upgradingRoute) return;
+    setUpgradingRoute(true);
+    try {
+      const next = await bridge.upgradeSessionRoute();
+      applySession(next);
+      showBanner(true, "已切换至 P2P 满帧高清链路");
+    } catch (err) {
+      showBanner(false, err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpgradingRoute(false);
     }
   }
 
@@ -894,13 +912,26 @@ export function SessionBar() {
             </span>
           </span>
 
-          {cappedByRelay && (
-            <span
-              className="shrink-0 rounded-full border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[9px] font-bold text-amber-200"
-              title={`保持 ${state.effectivePreset.resolution} 原分辨率，自动稳流 ${state.effectivePreset.bitrateMbps}Mbps · ${state.effectivePreset.fps}FPS（手动拉高码率/帧率可解除）`}
+          {state.canUpgradeRoute ? (
+            <button
+              type="button"
+              disabled={upgradingRoute}
+              onClick={() => void handleUpgradeRoute()}
+              title={state.linkHint || "P2P 直连已打通，点击一键升档至满帧高码率"}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/65 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-100 hover:bg-emerald-500/30 disabled:opacity-50"
             >
-              稳流
-            </span>
+              {upgradingRoute ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Zap className="h-2.5 w-2.5 text-emerald-300" />}
+              <span>升至满帧</span>
+            </button>
+          ) : (
+            cappedByRelay && (
+              <span
+                className="shrink-0 rounded-full border border-amber-400/35 bg-amber-400/12 px-1.5 py-0.5 text-[9px] font-bold text-amber-200"
+                title={`保持 ${state.effectivePreset.resolution} 原分辨率，自动稳流 ${state.effectivePreset.bitrateMbps}Mbps · ${state.effectivePreset.fps}FPS（手动拉高码率/帧率可解除）`}
+              >
+                稳流
+              </span>
+            )
           )}
 
           <button
@@ -1104,6 +1135,40 @@ export function SessionBar() {
               }`}
             >
               {actionBanner.text}
+            </div>
+          </div>
+        )}
+
+        {(state.canUpgradeRoute || state.linkHint) && (
+          <div className="px-3 pt-2">
+            <div
+              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[10px] ${
+                state.canUpgradeRoute
+                  ? "border-emerald-400/45 bg-emerald-500/12 text-emerald-100"
+                  : "border-amber-400/40 bg-amber-500/12 text-amber-100"
+              }`}
+            >
+              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                {state.canUpgradeRoute ? (
+                  <Zap className="h-3 w-3 shrink-0 text-emerald-300" />
+                ) : (
+                  <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" />
+                )}
+                <span className="truncate" title={state.linkHint}>
+                  {state.linkHint || "已打通更优直连路径，可立即切换至满帧画质"}
+                </span>
+              </span>
+              {state.canUpgradeRoute && (
+                <button
+                  type="button"
+                  disabled={upgradingRoute}
+                  onClick={() => void handleUpgradeRoute()}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-400 px-2 py-0.5 text-[10px] font-bold text-slate-950 hover:bg-emerald-300 disabled:opacity-50"
+                >
+                  {upgradingRoute ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : null}
+                  {upgradingRoute ? "切换中…" : "切回满帧"}
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -1728,6 +1793,47 @@ export function SessionBar() {
             )}
           </div>
         </div>
+
+        {state.liveMetrics && (
+          <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-white/10 bg-black/25 px-3 py-1.5 text-[9px]">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 font-semibold ${
+                  state.liveMetrics.softwareDecoder
+                    ? "border-rose-400/45 bg-rose-500/15 text-rose-200"
+                    : "border-emerald-400/35 bg-emerald-500/12 text-emerald-200"
+                }`}
+                title={
+                  state.liveMetrics.softwareDecoder
+                    ? "当前解码回退到了 CPU 软解，建议在上方切换为 H.265 或 H.264 编码器以恢复 GPU 硬件解码"
+                    : "已启用 GPU 硬件加速解码"
+                }
+              >
+                <Cpu className="h-2.5 w-2.5" />
+                {state.liveMetrics.decoderName || (state.liveMetrics.softwareDecoder ? "软件解码" : "硬件解码")}
+              </span>
+              {state.liveMetrics.activeCodec && (
+                <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-slate-300">
+                  {state.liveMetrics.activeCodec}
+                </span>
+              )}
+              {state.liveMetrics.packetSize ? (
+                <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 font-mono text-slate-400">
+                  MTU {state.liveMetrics.packetSize}B
+                </span>
+              ) : null}
+              <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-slate-400">
+                {state.liveMetrics.vsyncPacing ? "VSync 平滑" : "低延迟直出"}
+              </span>
+            </div>
+            {state.liveMetrics.networkWarnings > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-200">
+                <AlertTriangle className="h-2.5 w-2.5" />
+                链路抖动 ×{state.liveMetrics.networkWarnings}
+              </span>
+            )}
+          </div>
+        )}
 
         <div className="flex items-center justify-between border-t border-white/10 px-3 py-1.5 text-[9px] text-slate-500">
           <span className="inline-flex items-center gap-1 font-mono text-slate-400">

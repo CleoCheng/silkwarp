@@ -10,6 +10,7 @@ const {
   computeEffectivePreset,
   formatFullscreenHotkeyLabel,
   isDegradedLink,
+  isGlobalUnicastIpv6,
   isLocalLanLink,
   isLowLatencyRelay,
   isPrivateLanIpv4,
@@ -17,6 +18,7 @@ const {
   normalizeStreamPreset,
   normalizeWindowResolution,
   parseLossPercent,
+  pickDirectIpv6Candidates,
   pickHostNativeDisplay,
   pickOptimalFpsForDisplay,
   pickSameSubnetLanCandidates,
@@ -595,4 +597,36 @@ test("LAN direct bypass helpers: isPrivateLanIpv4, pickSameSubnetLanCandidates, 
   assert.ok(args.includes("--no-vsync"));
   assert.ok(args.includes("--no-frame-pacing"));
   assert.deepEqual(args.slice(-3), ["stream", "192.168.1.50", "Desktop"]);
+});
+
+test("IPv6 direct bypass helpers: isGlobalUnicastIpv6, pickDirectIpv6Candidates, and 1184B packet size", () => {
+  assert.equal(isGlobalUnicastIpv6("2408:8207:1234::a1"), true);
+  assert.equal(isGlobalUnicastIpv6("2001:db8::1"), true);
+  assert.equal(isGlobalUnicastIpv6("3fff::10"), true);
+  assert.equal(isGlobalUnicastIpv6("fe80::1"), false);
+  assert.equal(isGlobalUnicastIpv6("fd12:3456::1"), false);
+  assert.equal(isGlobalUnicastIpv6("fc00::1"), false);
+  assert.equal(isGlobalUnicastIpv6("::1"), false);
+  assert.equal(isGlobalUnicastIpv6("::ffff:192.168.1.1"), false);
+  assert.equal(isGlobalUnicastIpv6("192.168.1.10"), false);
+
+  assert.deepEqual(
+    pickDirectIpv6Candidates(["2408:8207:1::10"], ["fe80::2", "2408:8207:1::10", "2409:8a00::20", "fd00::5"]),
+    ["2409:8a00::20"],
+  );
+  assert.deepEqual(pickDirectIpv6Candidates(["fe80::1"], ["2409:8a00::20"]), []);
+
+  const preset = normalizeStreamPreset({ fps: 120, bitrateMbps: 35, lowLatency: true });
+  const healthyArgs = buildMoonlightStreamArgs("2409:8a00::20", preset, "ipv6_direct", "Desktop", {
+    tunnel: "ipv6",
+    latencyMs: 14,
+    lossPercent: 0,
+  });
+  assert.equal(healthyArgs[healthyArgs.indexOf("--packet-size") + 1], "1184");
+  assert.deepEqual(healthyArgs.slice(-3), ["stream", "2409:8a00::20", "Desktop"]);
+
+  assert.equal(
+    resolvePacketSize("auto", "ipv6_direct", { tunnel: "ipv6", latencyMs: 75, lossPercent: 2 }),
+    1024,
+  );
 });

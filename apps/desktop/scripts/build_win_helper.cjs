@@ -46,10 +46,14 @@ function main() {
 
   fs.mkdirSync(OUT_DIR, { recursive: true });
   console.log(`[build:helper] Compiling ${path.relative(ROOT, SRC)} -> ${path.relative(ROOT, OUT_EXE)}...`);
-  execFileSync(csc, ["/nologo", "/optimize+", "/platform:anycpu", "/target:exe", `/out:${OUT_EXE}`, SRC], {
-    stdio: "inherit",
-    windowsHide: true,
-  });
+  execFileSync(
+    csc,
+    ["/nologo", "/optimize+", "/platform:anycpu", "/target:exe", "/r:System.Drawing.dll", `/out:${OUT_EXE}`, SRC],
+    {
+      stdio: "inherit",
+      windowsHide: true,
+    },
+  );
   const sizeKb = (fs.statSync(OUT_EXE).size / 1024).toFixed(1);
   console.log(`[build:helper] Built ${OUT_EXE} (${sizeKb} KB).`);
 }

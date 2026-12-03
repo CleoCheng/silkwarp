@@ -27,6 +27,7 @@ export interface PersistedState {
   isHost: boolean;
   autoApprovePair: boolean;
   autoStart: boolean;
+  antiUdpQos: boolean;
   apolloUser: string;
   apolloPass: string;
   pairedHosts: Record<string, string>;
@@ -111,6 +112,7 @@ export class StateStore {
       isHost: true,
       autoApprovePair: true,
       autoStart: false,
+      antiUdpQos: false,
       apolloUser: "",
       apolloPass: "",
       pairedHosts: {},
@@ -145,6 +147,7 @@ export class StateStore {
           typeof parsed.allowSameAccountBypass === "boolean" ? parsed.allowSameAccountBypass : true,
         autoLockOnDisconnect:
           typeof parsed.autoLockOnDisconnect === "boolean" ? parsed.autoLockOnDisconnect : false,
+        antiUdpQos: typeof parsed.antiUdpQos === "boolean" ? parsed.antiUdpQos : false,
         savedDevicePasswords:
           parsed.savedDevicePasswords &&
           typeof parsed.savedDevicePasswords === "object" &&
@@ -209,6 +212,7 @@ export class StateStore {
       isHost: this.state.isHost,
       autoApprovePair: this.state.autoApprovePair,
       autoStart: this.state.autoStart,
+      antiUdpQos: this.state.antiUdpQos,
       apolloUser: this.state.apolloUser,
       apolloPass: this.state.apolloPass,
       preset: this.state.preset,

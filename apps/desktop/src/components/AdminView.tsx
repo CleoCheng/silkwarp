@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Copy,
   RefreshCw,
+  Shield,
   Smartphone,
   Stethoscope,
   UserPlus,
@@ -27,6 +28,7 @@ interface AdminViewProps {
   easytier: EasyTierStatus;
   onStartEasyTier: () => Promise<void>;
   onReconnectUdp: () => Promise<void>;
+  onSetAntiUdpQos: (enabled: boolean) => Promise<void>;
   onDiagnoseNetwork: () => Promise<NetworkDiagnosticsReport>;
   onRelaunchAdmin: () => Promise<void>;
   onRefresh: () => Promise<void>;
@@ -74,6 +76,7 @@ export function AdminView({
   easytier,
   onStartEasyTier,
   onReconnectUdp,
+  onSetAntiUdpQos,
   onDiagnoseNetwork,
   onRelaunchAdmin,
   onRefresh,
@@ -91,6 +94,7 @@ export function AdminView({
   const [password, setPassword] = useState("");
   const [role, setRole] = useState<"member" | "admin">("member");
   const [reconnectingUdp, setReconnectingUdp] = useState(false);
+  const [togglingAntiUdpQos, setTogglingAntiUdpQos] = useState(false);
   const [diagnosing, setDiagnosing] = useState(false);
   const [diagReport, setDiagReport] = useState<NetworkDiagnosticsReport | null>(null);
   const [diagOpen, setDiagOpen] = useState(false);
@@ -242,29 +246,59 @@ export function AdminView({
               {diagnosing ? "体检中..." : "链路体检"}
             </button>
             {easytier.running && (
-              <button
-                type="button"
-                disabled={reconnectingUdp}
-                onClick={() => {
-                  setReconnectingUdp(true);
-                  void onReconnectUdp()
-                    .then(() => {
-                      notify("已重新触发纯 UDP 直连协商");
-                      if (diagOpen) void runDiagnostics();
-                    })
-                    .catch((e) => notify(e instanceof Error ? e.message : String(e)))
-                    .finally(() => setReconnectingUdp(false));
-                }}
-                title="当隧道因临时断网回落为 TCP 时，点击可强制重新尝试纯 UDP 低延迟建链"
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
-                  hasTcpFallbackPeer
-                    ? "border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
-                    : "border-edge bg-panelHover text-slate-200 hover:border-sky-500/40"
-                }`}
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${reconnectingUdp ? "animate-spin" : ""}`} />
-                {reconnectingUdp ? "正在重建 UDP..." : "重建纯 UDP"}
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={togglingAntiUdpQos}
+                  onClick={() => {
+                    const next = !easytier.antiUdpQos;
+                    setTogglingAntiUdpQos(true);
+                    void onSetAntiUdpQos(next)
+                      .then(() => {
+                        notify(next ? "已开启抗 UDP 限速（强制 TCP 通道）" : "已关闭抗 UDP 限速，恢复纯 UDP 优先");
+                        if (diagOpen) void runDiagnostics();
+                      })
+                      .catch((e) => notify(e instanceof Error ? e.message : String(e)))
+                      .finally(() => setTogglingAntiUdpQos(false));
+                  }}
+                  title="当运营商对 UDP 限速或晚高峰高丢包时，开启可强制 EasyTier 走 TCP 通道绕过 UDP QoS"
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                    easytier.antiUdpQos
+                      ? "border-amber-400/60 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30"
+                      : "border-edge bg-panelHover text-slate-200 hover:border-sky-500/40"
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  {togglingAntiUdpQos
+                    ? "切换通道中..."
+                    : easytier.antiUdpQos
+                      ? "抗 UDP 限速：开 (TCP)"
+                      : "抗 UDP 限速"}
+                </button>
+                <button
+                  type="button"
+                  disabled={reconnectingUdp}
+                  onClick={() => {
+                    setReconnectingUdp(true);
+                    void onReconnectUdp()
+                      .then(() => {
+                        notify("已重新触发纯 UDP 直连协商");
+                        if (diagOpen) void runDiagnostics();
+                      })
+                      .catch((e) => notify(e instanceof Error ? e.message : String(e)))
+                      .finally(() => setReconnectingUdp(false));
+                  }}
+                  title="当隧道因临时断网回落为 TCP 时，点击可强制重新尝试纯 UDP 低延迟建链"
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold disabled:opacity-50 ${
+                    hasTcpFallbackPeer && !easytier.antiUdpQos
+                      ? "border-amber-500/45 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                      : "border-edge bg-panelHover text-slate-200 hover:border-sky-500/40"
+                  }`}
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${reconnectingUdp ? "animate-spin" : ""}`} />
+                  {reconnectingUdp ? "正在重建 UDP..." : "重建纯 UDP"}
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -275,6 +309,14 @@ export function AdminView({
             </button>
           </div>
         </div>
+
+        {easytier.antiUdpQos && (
+          <div className="px-5 py-2.5 border-b border-edge bg-amber-500/10 text-xs text-amber-100 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              当前已开启<strong>抗运营商 UDP 限速模式</strong>（强制 TCP 通道，自动跳过 IPv6 UDP 直连），若网络恢复正常可随时切回纯 UDP 低延迟。
+            </span>
+          </div>
+        )}
 
         {diagOpen && (
           <div className="p-4 border-b border-edge bg-obsidian/70 space-y-3">
