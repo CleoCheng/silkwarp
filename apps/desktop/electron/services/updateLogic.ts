@@ -195,7 +195,9 @@ export function parseSelfHostedManifest(
       ).map((m) => m.trim())
     : [];
   const githubUrl = githubInstallerUrl(latestVersion, assetName);
-  const mirrorUrls = Array.from(new Set([primaryUrl, ...extraMirrors, githubUrl]));
+  // Manifest-declared high-bandwidth mirrors first, the control plane itself as a
+  // reliable domestic fallback, GitHub last.
+  const mirrorUrls = Array.from(new Set([...extraMirrors, primaryUrl, githubUrl]));
   const tagName = `v${latestVersion}`;
   const releaseUrl =
     typeof obj.github_url === "string" && /^https:\/\/github\.com\//i.test(obj.github_url)
@@ -215,7 +217,7 @@ export function parseSelfHostedManifest(
       publishedAt: typeof obj.published_at === "string" ? obj.published_at : "",
       notes,
       releaseUrl,
-      downloadUrl: primaryUrl,
+      downloadUrl: mirrorUrls[0],
       assetName,
       sizeBytes,
       sha256,

@@ -187,7 +187,8 @@ async function computeFileSha256Hex(filePath: string): Promise<string> {
 function sourceLabel(url: string): string {
   try {
     const host = new URL(url).hostname.toLowerCase();
-    return host.endsWith("github.com") || host.endsWith("githubusercontent.com") ? "GitHub" : "国内高速镜像";
+    if (host.endsWith("github.com") || host.endsWith("githubusercontent.com")) return "GitHub";
+    return new URL(url).pathname.includes("/silkwarp/downloads/") ? "控制中心镜像" : "国内高速镜像";
   } catch {
     return "下载源";
   }
@@ -376,6 +377,7 @@ async function runDownloadUpdate(
   let lastMessage = "下载失败";
   for (const url of candidates) {
     for (let attempt = 0; attempt < MAX_ATTEMPTS_PER_SOURCE; attempt++) {
+      const sizeBefore = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
       const outcome = await downloadFromSource(url, partPath, release, trustedHosts, onProgress);
       if (outcome.kind === "fatal") {
         lastMessage = outcome.message;
@@ -383,6 +385,10 @@ async function runDownloadUpdate(
       }
       if (outcome.kind === "retry") {
         lastMessage = outcome.message;
+        const sizeAfter = fs.existsSync(partPath) ? fs.statSync(partPath).size : 0;
+        // Unreachable source (no bytes at all): fail over to the next source right
+        // away instead of burning retries; mid-transfer drops resume on the same source.
+        if (sizeAfter <= sizeBefore && attempt >= 1) break;
         await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
         continue;
       }

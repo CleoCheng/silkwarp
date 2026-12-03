@@ -1,0 +1,43 @@
+# SilkWarp desktop update mirror — Nginx site for a high-bandwidth node
+# (e.g. a home-broadband box behind a TCP port mapping).
+#
+# The update manifest stays on the control plane (`/api/updates/latest`); this
+# node only serves versioned installers, so it can sit behind a dynamic IP/DDNS.
+# Clients always verify SHA-256 and fall back to the control plane / GitHub.
+#
+# 1. mkdir -p /opt/silkwarp-mirror/releases && chmod 755 /opt/silkwarp-mirror /opt/silkwarp-mirror/releases
+# 2. Copy this file into your Nginx config (include it inside `http {}`), adjust
+#    port / certificate paths, then `nginx -t && systemctl reload nginx`.
+# 3. Open the TCP port in the firewall and the router port mapping.
+# 4. Add to the local (git-ignored) silkwarp.config.json:
+#      "updateMirror": { "baseUrl": "https://relay.example.com:12896", "sshPort": 22,
+#                        "sshUser": "root", "remoteDir": "/opt/silkwarp-mirror/releases" }
+#    scripts/publish-update-mirror.ps1 then uploads every release here first.
+
+server {
+    listen 12896 ssl;
+    server_name relay.example.com;
+
+    ssl_certificate     /etc/nginx/ssl/relay.example.com/fullchain.pem;
+    ssl_certificate_key /etc/nginx/ssl/relay.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:silkwarp_mirror:2m;
+    ssl_session_timeout 1h;
+
+    location ^~ /downloads/ {
+        alias /opt/silkwarp-mirror/releases/;
+        autoindex off;
+        default_type application/octet-stream;
+        sendfile on;
+        tcp_nopush on;
+        sendfile_max_chunk 1m;
+        output_buffers 2 1m;
+        limit_except GET { deny all; }
+        add_header Cache-Control "public, max-age=86400" always;
+        add_header X-Content-Type-Options nosniff always;
+    }
+
+    location / {
+        return 404;
+    }
+}

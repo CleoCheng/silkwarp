@@ -11,5 +11,11 @@
   "relayMeshIp": "10.144.0.1",
   "wolPort": 9580,
   "defaultBroadcastIp": "255.255.255.255",
-  "networkName": "silkwarp-team"
+  "networkName": "silkwarp-team",
+  "updateMirror": {
+    "baseUrl": "https://relay.example.com:12896",
+    "sshPort": 22,
+    "sshUser": "root",
+    "remoteDir": "/opt/silkwarp-mirror/releases"
+  }
 }

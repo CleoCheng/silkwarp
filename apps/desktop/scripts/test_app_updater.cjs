@@ -56,10 +56,17 @@ test("parseSelfHostedManifest: mirror-first candidates with mandatory SHA-256 an
   assert.equal(avail.hasUpdate, true);
   assert.equal(avail.release.source, "mirror");
   assert.equal(avail.release.sha256, sha.toUpperCase());
-  assert.equal(avail.release.downloadUrl, `${MIRROR_BASE}/downloads/SilkWarp-Setup-3.11.0.exe`);
+  assert.equal(avail.release.downloadUrl, "https://fast.example.net/SilkWarp-Setup-3.11.0.exe");
   assert.deepEqual(avail.release.mirrorUrls, [
-    `${MIRROR_BASE}/downloads/SilkWarp-Setup-3.11.0.exe`,
     "https://fast.example.net/SilkWarp-Setup-3.11.0.exe",
+    `${MIRROR_BASE}/downloads/SilkWarp-Setup-3.11.0.exe`,
+    githubInstallerUrl("3.11.0", "SilkWarp-Setup-3.11.0.exe"),
+  ]);
+
+  // Without extra mirrors the control plane itself is the first source.
+  const noExtra = parseSelfHostedManifest("3.10.1", { ...manifest, mirrors: undefined }, MIRROR_BASE);
+  assert.deepEqual(noExtra.release.mirrorUrls, [
+    `${MIRROR_BASE}/downloads/SilkWarp-Setup-3.11.0.exe`,
     githubInstallerUrl("3.11.0", "SilkWarp-Setup-3.11.0.exe"),
   ]);
   assert.deepEqual(collectTrustedUpdateHosts(avail.release).sort(), [

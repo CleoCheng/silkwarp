@@ -17,7 +17,7 @@
   2. **安装包隐私门禁**：检查 `apps/desktop/release/win-unpacked` 及 `apps/desktop/release/win-unpacked/resources`，确认**未打包** `silkwarp.config.json`、`.env*`（`.env.example` 除外）、私钥或个人服务器配置；始终保持 `apps/desktop/release/` 不被纳入 Git 提交；
   3. **发布公开 Release**：计算 `SilkWarp-Setup-<version>.exe` 的 SHA-256 校验值，使用 GitHub CLI（`gh` / `C:\Program Files\GitHub CLI\gh.exe`）创建 `v<version>` Release（标题 `SilkWarp v<version>`，标记 `--latest`），同步上传 `.exe` 与 `.exe.blockmap`，发布脱敏更新说明（严禁出现个人 IP、域名、凭据或私有机名）；
   4. **网络代理兜底**：若 `git push` 或 `gh release create` 直连 GitHub 被重置，自动读取本机 Windows 系统代理完成推送与附件上传。
-  5. **同步国内更新镜像（应用内更新主入口）**：GitHub Release 发布后，紧接着运行 `powershell -ExecutionPolicy Bypass -File scripts/publish-update-mirror.ps1 -Version <version> -NotesFile <脱敏更新说明>`，将同一个 `.exe` 与 `.blockmap` 上传到控制中心服务器的 `/opt/silkwarp/releases/`，并确认脚本输出 `[OK] Update mirror now serves SilkWarp v<version>`（自动校验远端 SHA-256、`/api/updates/latest` 清单、HEAD 长度与 HTTP Range 断点续传）。客户端优先从该国内镜像检查与下载更新，镜像不可用时才回退 GitHub；服务器地址只从本地 `silkwarp.config.json` 读取，严禁写入仓库。
+  5. **同步国内更新镜像（应用内更新主入口）**：GitHub Release 发布后，紧接着运行 `powershell -ExecutionPolicy Bypass -File scripts/publish-update-mirror.ps1 -Version <version> -NotesFile <脱敏更新说明>`：先把同一个 `.exe` 与 `.blockmap` 上传到高带宽下载节点（本地 `silkwarp.config.json` 的 `updateMirror`，Nginx 静态目录），再由控制中心服务器从该节点服务端拉取一份到 `/opt/silkwarp/releases/` 作为兜底，最后原子切换 `latest.json`。必须确认脚本输出 `[OK] Update mirror now serves SilkWarp v<version>`（自动校验两端远端 SHA-256、`/api/updates/latest` 清单、HEAD 长度与 HTTP Range 断点续传）。客户端下载顺序为「高带宽节点 → 控制中心 → GitHub」；服务器地址只从本地 `silkwarp.config.json` 读取，严禁写入仓库。
 
 ## 3. 推送前强制隐私与安全门禁
 
