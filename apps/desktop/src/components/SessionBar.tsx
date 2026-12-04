@@ -15,7 +15,6 @@ import {
   File as FileIcon,
   Folder,
   FolderOpen,
-  Gauge,
   GripVertical,
   Keyboard,
   Layers,
@@ -31,12 +30,21 @@ import {
   Radio,
   RefreshCw,
   SlidersHorizontal,
+  Sparkles,
+  Terminal,
   Unplug,
   Upload,
   Wifi,
   Zap,
 } from "lucide-react";
 import { getBridge } from "../bridge";
+import {
+  QUALITY_PROFILES,
+  applyQualityProfile,
+  detectQualityProfile,
+  pickOptimalFpsForDisplay,
+  type QualityProfileId,
+} from "../../electron/services/streamOptions";
 import type {
   ActiveSessionState,
   ClipboardKind,
@@ -50,6 +58,8 @@ import type {
   SystemKeyCaptureMode,
   TransferTaskItem,
 } from "../../electron/types";
+
+type HubTabId = "quality" | "display" | "input" | "actions" | "files";
 
 const RESOLUTION_PRESETS: Array<{ label: string; value: string }> = [
   { label: "720P", value: "1280x720" },
@@ -76,6 +86,14 @@ function routeLabel(routeType: string, lowLatencyRelay = false): string {
   return routeType || "连接中";
 }
 
+function shortResBadge(resolution: string): string {
+  if (resolution === "3840x2160") return "4K";
+  if (resolution === "2560x1440") return "2K";
+  if (resolution === "1920x1080") return "1080P";
+  if (resolution === "1280x720") return "720P";
+  return resolution.split("x")[1] ? `${resolution.split("x")[1]}P` : resolution;
+}
+
 function Segmented<T extends string>({
   value,
   options,
@@ -93,7 +111,9 @@ function Segmented<T extends string>({
           type="button"
           onClick={() => onChange(opt.value)}
           className={`flex-1 rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
-            value === opt.value ? "bg-sky-400 text-slate-950 font-bold" : "text-slate-200 hover:bg-slate-800 hover:text-white"
+            value === opt.value
+              ? "bg-sky-400 text-slate-950 font-bold"
+              : "text-slate-200 hover:bg-slate-800 hover:text-white"
           }`}
         >
           {opt.label}
@@ -124,16 +144,14 @@ function Toggle({
       title={title}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-600/80 bg-slate-800/90 px-2.5 py-2 text-left transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-50"
+      className="flex w-full items-center justify-between gap-2 rounded-xl border border-slate-600/80 bg-[#152033] px-3 py-2 text-left transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-50"
     >
       <span className="min-w-0">
         <span className="block text-[12px] font-semibold text-white">{label}</span>
-        {hint && <span className="mt-0.5 block text-[11px] leading-snug text-slate-300">{hint}</span>}
+        {hint && <span className="mt-0.5 block text-[10px] leading-snug text-slate-300">{hint}</span>}
       </span>
       <span
-        className={`relative h-4.5 w-8 shrink-0 rounded-full transition-colors ${
-          checked ? "bg-sky-400" : "bg-slate-600"
-        }`}
+        className={`relative shrink-0 rounded-full transition-colors ${checked ? "bg-sky-400" : "bg-slate-600"}`}
         style={{ height: 18, width: 32 }}
       >
         <span
@@ -145,34 +163,6 @@ function Toggle({
     </button>
   );
 }
-
-function SectionTitle({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <div className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-200">
-      {icon}
-      {children}
-    </div>
-  );
-}
-
-const SYSTEM_ACTION_LABELS: Record<SystemActionType, string> = {
-  lock: "锁屏",
-  show_desktop: "显示桌面",
-  taskmgr: "任务管理器",
-  sas: "Ctrl+Alt+Del",
-  repair_ime: "修复输入法",
-  reboot: "重启",
-  shutdown: "关机",
-};
-
-const SYSTEM_ACTION_ORDER: SystemActionType[] = [
-  "lock",
-  "show_desktop",
-  "taskmgr",
-  "sas",
-  "reboot",
-  "shutdown",
-];
 
 const CONFIRM_TIMEOUT_MS = 4000;
 
@@ -190,13 +180,12 @@ function formatBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/** Resolves an OS path for a dropped `File`, falling back to the legacy `.path`. */
 function resolveDroppedPath(bridge: ReturnType<typeof getBridge>, file: File): string {
   try {
     const resolved = bridge.getPathForFile(file);
     if (resolved) return resolved;
   } catch {
-    // webUtils is unavailable outside Electron; fall through to `.path`.
+    // webUtils unavailable outside Electron
   }
   return (file as { path?: string }).path || "";
 }
@@ -211,11 +200,6 @@ function collectDroppedPaths(bridge: ReturnType<typeof getBridge>, data: DataTra
   return paths;
 }
 
-/**
- * `dragenter`/`dragover` expose the payload only through `types`; `files` is
- * empty until `drop`, and some sources omit the `Files` entry entirely, so both
- * are accepted.
- */
 function isFileDrag(data: DataTransfer | null): boolean {
   if (!data) return false;
   if (data.files.length > 0) return true;
@@ -227,21 +211,21 @@ function TransferRow({ task }: { task: TransferTaskItem }) {
     task.total > 0 ? Math.min(100, Math.round((task.transferred / task.total) * 100)) : task.status === "done" ? 100 : 0;
   const statusClass =
     task.status === "done"
-      ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+      ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
       : task.status === "error"
-        ? "border-red-400/30 bg-red-500/10 text-red-200"
-        : "border-sky-400/30 bg-sky-500/10 text-sky-200";
+        ? "border-rose-400/40 bg-rose-500/15 text-rose-200"
+        : "border-sky-400/40 bg-sky-500/15 text-sky-200";
   const statusLabel = task.status === "done" ? "完成" : task.status === "error" ? "失败" : `${percent}%`;
 
   return (
-    <div className="rounded-lg border border-white/10 bg-black/25 px-2 py-1.5">
+    <div className="rounded-lg border border-slate-700 bg-slate-900/90 px-2.5 py-1.5">
       <div className="flex items-center gap-1.5">
         {task.direction === "upload" ? (
           <ArrowUpFromLine className="h-3 w-3 shrink-0 text-sky-300" />
         ) : (
           <ArrowDownToLine className="h-3 w-3 shrink-0 text-emerald-300" />
         )}
-        <span className="min-w-0 flex-1 truncate text-[10px] font-semibold text-slate-200" title={task.filename}>
+        <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-slate-100" title={task.filename}>
           {task.filename}
         </span>
         <span className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[9px] font-bold ${statusClass}`}>
@@ -249,19 +233,19 @@ function TransferRow({ task }: { task: TransferTaskItem }) {
           {statusLabel}
         </span>
       </div>
-      <div className="mt-1 h-1 overflow-hidden rounded-full bg-white/10">
+      <div className="mt-1 h-1 overflow-hidden rounded-full bg-slate-800">
         <div
           className={`h-full rounded-full transition-all ${
-            task.status === "error" ? "bg-red-400" : task.status === "done" ? "bg-emerald-400" : "bg-sky-400"
+            task.status === "error" ? "bg-rose-400" : task.status === "done" ? "bg-emerald-400" : "bg-sky-400"
           }`}
           style={{ width: `${task.status === "error" ? 100 : percent}%` }}
         />
       </div>
-      <div className="mt-0.5 flex items-center justify-between text-[9px] text-slate-500">
+      <div className="mt-0.5 flex items-center justify-between text-[10px] text-slate-400">
         <span>
           {formatBytes(task.transferred)} / {task.total > 0 ? formatBytes(task.total) : "未知大小"}
         </span>
-        {task.message && <span className="max-w-[60%] truncate text-red-300">{task.message}</span>}
+        {task.message && <span className="max-w-[60%] truncate text-rose-300">{task.message}</span>}
       </div>
     </div>
   );
@@ -308,17 +292,17 @@ function FileBrowser({
   }
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex flex-wrap gap-1">
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-1.5">
         {listing?.roots.map((root) => (
           <button
             key={root.path}
             type="button"
             onClick={() => void load(root.path)}
-            className={`rounded-md border px-1.5 py-0.5 text-[9px] font-semibold ${
+            className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold transition-colors ${
               listing.currentPath === root.path
-                ? "border-sky-400/60 bg-sky-400/15 text-sky-100"
-                : "border-white/10 bg-black/20 text-slate-300 hover:text-white"
+                ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
+                : "border-slate-600 bg-slate-800 text-slate-200 hover:text-white"
             }`}
           >
             {root.label}
@@ -328,68 +312,69 @@ function FileBrowser({
           type="button"
           disabled={uploading}
           onClick={() => void handleUpload()}
-          className="ml-auto inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-400/10 px-1.5 py-0.5 text-[9px] font-semibold text-sky-200 hover:bg-sky-400/20 disabled:opacity-40"
+          className="ml-auto inline-flex items-center gap-1 rounded-md border border-sky-400/70 bg-sky-500/20 px-2.5 py-0.5 text-[10px] font-bold text-sky-100 hover:bg-sky-500/30 disabled:opacity-40"
         >
-          {uploading ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : <Upload className="h-2.5 w-2.5" />}
-          选择文件上传
+          {uploading ? <Loader2 className="h-3 w-3 animate-spin" /> : <Upload className="h-3 w-3" />}
+          上传文件
         </button>
       </div>
 
-      <div className="flex items-center gap-1 text-[9px] text-slate-500">
+      <div className="flex items-center gap-1.5 text-[10px] text-slate-300">
         <button
           type="button"
           disabled={loading || !listing?.parentPath}
           onClick={() => listing?.parentPath && void load(listing.parentPath)}
-          className="inline-flex items-center gap-0.5 rounded border border-white/10 bg-black/20 px-1.5 py-0.5 text-slate-300 hover:text-white disabled:opacity-30"
+          className="inline-flex items-center gap-0.5 rounded-md border border-slate-600 bg-slate-800 px-2 py-0.5 text-slate-200 hover:text-white disabled:opacity-35"
         >
-          <ChevronLeft className="h-2.5 w-2.5" /> 上级目录
+          <ChevronLeft className="h-3 w-3" /> 上级
         </button>
-        <span className="min-w-0 flex-1 truncate font-mono" title={listing?.currentPath}>
+        <span className="min-w-0 flex-1 truncate font-mono text-slate-300" title={listing?.currentPath}>
           {listing?.currentPath || "加载中…"}
         </span>
         <button
           type="button"
           disabled={loading}
           onClick={() => void load(listing?.currentPath)}
-          className="rounded border border-white/10 bg-black/20 p-0.5 text-slate-300 hover:text-white disabled:opacity-40"
+          className="rounded-md border border-slate-600 bg-slate-800 p-1 text-slate-200 hover:text-white disabled:opacity-40"
+          title="刷新目录"
         >
-          <RefreshCw className={`h-2.5 w-2.5 ${loading ? "animate-spin" : ""}`} />
+          <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
         </button>
       </div>
 
-      <div className="max-h-40 space-y-0.5 overflow-y-auto rounded-lg border border-white/10 bg-black/20 p-1">
+      <div className="max-h-44 space-y-0.5 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900/90 p-1.5">
         {!listing || listing.entries.length === 0 ? (
-          <div className="px-2 py-2 text-center text-[9px] text-slate-500">
+          <div className="px-2 py-5 text-center text-[11px] text-slate-400">
             {loading ? "正在读取远端目录…" : "此目录为空"}
           </div>
         ) : (
           listing.entries.map((entry) => (
             <div
               key={entry.path}
-              className="flex items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+              className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-800/80"
             >
               {entry.isDirectory ? (
-                <Folder className="h-3 w-3 shrink-0 text-amber-300" />
+                <Folder className="h-3.5 w-3.5 shrink-0 text-amber-300" />
               ) : (
-                <FileIcon className="h-3 w-3 shrink-0 text-slate-400" />
+                <FileIcon className="h-3.5 w-3.5 shrink-0 text-slate-400" />
               )}
               {entry.isDirectory ? (
                 <button
                   type="button"
                   onClick={() => void load(entry.path)}
-                  className="min-w-0 flex-1 truncate text-left text-[10px] text-slate-200 hover:text-sky-200"
+                  className="min-w-0 flex-1 truncate text-left text-[11px] font-medium text-slate-100 hover:text-sky-300"
                   title={entry.path}
                 >
                   {entry.name}
                 </button>
               ) : (
-                <span className="min-w-0 flex-1 truncate text-[10px] text-slate-300" title={entry.path}>
+                <span className="min-w-0 flex-1 truncate text-[11px] text-slate-200" title={entry.path}>
                   {entry.name}
                 </span>
               )}
               {!entry.isDirectory && (
                 <>
-                  <span className="shrink-0 text-[9px] text-slate-500">{formatBytes(entry.size)}</span>
+                  <span className="shrink-0 font-mono text-[10px] text-slate-400">{formatBytes(entry.size)}</span>
                   <button
                     type="button"
                     onClick={() =>
@@ -397,9 +382,9 @@ function FileBrowser({
                         .downloadSessionFile(entry.path, entry.name)
                         .catch((err) => notifyError(err instanceof Error ? err.message : String(err)))
                     }
-                    className="shrink-0 rounded border border-emerald-400/30 bg-emerald-500/10 px-1 py-0.5 text-[9px] font-semibold text-emerald-200 hover:bg-emerald-500/20"
+                    className="shrink-0 rounded-md border border-emerald-400/50 bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25"
                   >
-                    下载到本地
+                    下载
                   </button>
                 </>
               )}
@@ -415,13 +400,13 @@ export function SessionBar() {
   const bridge = useMemo(() => getBridge(), []);
   const [state, setState] = useState<ActiveSessionState | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [activeTab, setActiveTab] = useState<HubTabId>("quality");
   const [pulse, setPulse] = useState(false);
   const [draftBitrate, setDraftBitrate] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [pendingConfirm, setPendingConfirm] = useState<SystemActionType | null>(null);
   const [actionBanner, setActionBanner] = useState<{ ok: boolean; text: string } | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [fileDrawerOpen, setFileDrawerOpen] = useState(false);
   const [clipboardBusy, setClipboardBusy] = useState(false);
   const [upgradingRoute, setUpgradingRoute] = useState(false);
   const [barDragging, setBarDragging] = useState(false);
@@ -486,6 +471,12 @@ export function SessionBar() {
 
   function reportSessionError(err: unknown) {
     showBanner(false, err instanceof Error ? err.message : String(err));
+  }
+
+  function openHubTo(tab?: HubTabId) {
+    if (tab) setActiveTab(tab);
+    setExpanded(true);
+    void bridge.setSessionBarExpanded(true);
   }
 
   function toggleExpanded() {
@@ -604,7 +595,7 @@ export function SessionBar() {
     try {
       targetEl.setPointerCapture(e.pointerId);
     } catch {
-      // ignore when pointer capture is unavailable in synthetic tests
+      // ignore in synthetic tests
     }
 
     const startScreenX = e.screenX;
@@ -671,7 +662,7 @@ export function SessionBar() {
     try {
       targetEl.setPointerCapture(e.pointerId);
     } catch {
-      // ignore if synthetic event lacks pointer capture support
+      // ignore in synthetic tests
     }
 
     const startScreenX = e.screenX;
@@ -735,7 +726,7 @@ export function SessionBar() {
     targetEl.addEventListener("lostpointercapture", finish);
   }
 
-  // --- Stage 3: OS drag-and-drop file transfer ---
+  // --- OS Drag-and-Drop File Upload ---
 
   function handleDragEnter(e: React.DragEvent) {
     if (!isFileDrag(e.dataTransfer)) return;
@@ -778,8 +769,6 @@ export function SessionBar() {
     }
   }
 
-  // --- Stage 3: clipboard sync controls ---
-
   async function handleClipboardToggle(next: boolean) {
     if (clipboardBusy) return;
     setClipboardBusy(true);
@@ -804,23 +793,23 @@ export function SessionBar() {
     }
   }
 
-  function clipboardStatusBadge(state: ActiveSessionState): { text: string; className: string } {
-    if (!state.clipboardSyncEnabled) {
-      return { text: "已暂停", className: "border-white/10 bg-black/20 text-slate-400" };
+  function clipboardStatusBadge(s: ActiveSessionState): { text: string; className: string } {
+    if (!s.clipboardSyncEnabled) {
+      return { text: "已暂停", className: "border-slate-600 bg-slate-800 text-slate-300" };
     }
-    if (state.clipboardError) {
+    if (s.clipboardError) {
       return {
-        text: state.clipboardError.slice(0, 24),
-        className: "border-red-400/30 bg-red-500/10 text-red-200",
+        text: s.clipboardError.slice(0, 22),
+        className: "border-rose-400/40 bg-rose-500/15 text-rose-200",
       };
     }
-    if (state.clipboardLastSyncAt) {
+    if (s.clipboardLastSyncAt) {
       return {
-        text: `已同步 ${CLIPBOARD_KIND_LABELS[state.clipboardLastKind] ?? state.clipboardLastKind}`,
-        className: "border-emerald-400/30 bg-emerald-500/10 text-emerald-200",
+        text: `已同步 ${CLIPBOARD_KIND_LABELS[s.clipboardLastKind] ?? s.clipboardLastKind}`,
+        className: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
       };
     }
-    return { text: "待同步", className: "border-white/10 bg-black/20 text-slate-400" };
+    return { text: "实时待命", className: "border-sky-400/40 bg-sky-500/15 text-sky-200" };
   }
 
   const dragProps = {
@@ -857,9 +846,26 @@ export function SessionBar() {
     typeof state.isFullscreen === "boolean" ? state.isFullscreen : preset.displayMode !== "windowed";
   const hotkeyLabel = FULLSCREEN_HOTKEY_LABELS[preset.fullscreenHotkey ?? "ctrl_alt_f"];
   const cappedByRelay =
-    state.effectivePreset.bitrateMbps < preset.bitrateMbps ||
-    state.effectivePreset.fps < preset.fps;
+    state.effectivePreset.bitrateMbps < preset.bitrateMbps || state.effectivePreset.fps < preset.fps;
   const netWarn = state.networkStatus && state.networkStatus.level !== "good" ? state.networkStatus : null;
+  const activeProfileId = detectQualityProfile(preset);
+  const recommendedFps = state.clientDisplayRefreshHz
+    ? pickOptimalFpsForDisplay(state.clientDisplayRefreshHz, 120)
+    : null;
+
+  function applySessionQualityProfile(profileId: QualityProfileId) {
+    const next = applyQualityProfile(preset, profileId, state?.clientDisplayRefreshHz);
+    patchOptions({
+      resolutionMode: next.resolutionMode,
+      resolution: next.resolution,
+      fps: next.fps,
+      bitrateMbps: next.bitrateMbps,
+      codec: next.codec,
+      yuv444: next.yuv444,
+      lowLatency: next.lowLatency,
+      adaptiveRelayCap: next.adaptiveRelayCap,
+    });
+  }
 
   const statusDot = state.reconnecting ? (
     <span className={`h-2.5 w-2.5 shrink-0 rounded-full ${pulse ? "bg-amber-300" : "bg-amber-500/60"} transition-colors`} />
@@ -869,13 +875,14 @@ export function SessionBar() {
     <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.95)]" />
   );
 
+  // --- 1. Floating Bubble Orb Mode (100% opaque, 2D draggable & edge-snapping) ---
   if (!expanded && floatingMode === "bubble") {
     return (
       <div className="session-hud flex h-screen w-screen items-center justify-center bg-transparent select-none" {...dragProps}>
         <button
           type="button"
           aria-label="展开远程控制气泡"
-          title={`${state.device.name} · ${route} ${latency}${netWarn ? ` · ${netWarn.label}` : ""} · 单击展开工具箱 / 按住任意拖动贴边 / ${hotkeyLabel} 全屏 / Ctrl+Alt+B 开关`}
+          title={`${state.device.name} · ${route} ${latency}${netWarn ? ` · ${netWarn.label}` : ""} · 单击展开 / 按住任意拖动贴边 / ${hotkeyLabel} 全屏 / Ctrl+Alt+B 呼出`}
           onPointerDown={startBubblePointer}
           className={`relative flex h-[56px] w-[56px] touch-none flex-col items-center justify-center rounded-full border-2 transition-transform duration-150 ${
             dragActive
@@ -916,13 +923,14 @@ export function SessionBar() {
     );
   }
 
+  // --- 2. Collapsed Top Floating Bar (High-contrast solid dark capsule, 2D draggable) ---
   if (!expanded) {
     return (
       <div className="session-hud flex h-screen w-screen items-center bg-transparent px-1.5 py-1 select-none" {...dragProps}>
         <div
           onPointerDown={startSurfaceDrag}
-          title="按住工具条空白处或左侧手柄即可自由拖动位置"
-          className={`relative flex h-[44px] w-full touch-none items-center gap-2 rounded-full border px-3 transition-colors ${
+          title="按住悬浮条空白处或左侧手柄即可自由拖动位置"
+          className={`relative flex h-[44px] w-full touch-none items-center gap-1.5 rounded-full border px-3 transition-colors ${
             dragActive
               ? "border-sky-300 bg-[#0e2240] ring-2 ring-sky-400/70 shadow-[0_6px_22px_rgba(0,0,0,0.88)]"
               : barDragging
@@ -935,6 +943,7 @@ export function SessionBar() {
               <Upload className="h-4 w-4 text-sky-300" /> 拖放文件即发送到对方电脑
             </div>
           )}
+
           <div
             data-drag-handle="true"
             aria-label="拖动悬浮条"
@@ -946,7 +955,7 @@ export function SessionBar() {
 
           {statusDot}
 
-          <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden">
             <span className="truncate text-[13px] font-bold tracking-tight text-white">
               {state.device.name}
             </span>
@@ -957,20 +966,9 @@ export function SessionBar() {
                   : "border-slate-600 bg-slate-800 text-slate-100"
               }`}
             >
-              {state.reconnecting ? "重连中" : `${route}${protoTag ? ` · ${protoTag}` : ""} ${latency}${lossTag}`}
+              {state.reconnecting ? "重连中" : `${route} ${latency}${lossTag}`}
             </span>
           </div>
-
-          {netWarn && !state.canUpgradeRoute && (
-            <button
-              type="button"
-              onClick={toggleExpanded}
-              title={`${netWarn.label}：${netWarn.detail || "点击可调整码率或稳流"}`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/75 bg-amber-500/25 px-2.5 py-1 text-[11px] font-bold text-amber-100 hover:bg-amber-500/35 transition-colors"
-            >
-              <span>{netWarn.label}</span>
-            </button>
-          )}
 
           {state.canUpgradeRoute ? (
             <button
@@ -981,17 +979,30 @@ export function SessionBar() {
               className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-400/80 bg-emerald-500/25 px-2.5 py-1 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/35 disabled:opacity-50"
             >
               {upgradingRoute ? <Loader2 className="h-3 w-3 animate-spin" /> : <Zap className="h-3 w-3 text-emerald-300" />}
-              <span>升至满帧</span>
+              <span>升满帧</span>
+            </button>
+          ) : netWarn ? (
+            <button
+              type="button"
+              onClick={() => openHubTo("quality")}
+              title={`${netWarn.label}：${netWarn.detail || "点击快速切换流畅档位"}`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/75 bg-amber-500/25 px-2 py-1 text-[11px] font-bold text-amber-100 hover:bg-amber-500/35"
+            >
+              <span>{netWarn.label}</span>
             </button>
           ) : (
-            cappedByRelay && (
-              <span
-                className="shrink-0 rounded-full border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[11px] font-bold text-amber-100"
-                title={`保持 ${state.effectivePreset.resolution} 原分辨率，自动稳流 ${state.effectivePreset.bitrateMbps}Mbps · ${state.effectivePreset.fps}FPS`}
-              >
-                稳流
-              </span>
-            )
+            <button
+              type="button"
+              onClick={() => openHubTo("quality")}
+              title={`当前画质：${state.effectivePreset.resolution} · ${state.effectivePreset.fps}FPS · ${state.effectivePreset.bitrateMbps}Mbps（点击快速切档）`}
+              className={`shrink-0 rounded-full border px-2 py-1 font-mono text-[11px] font-bold tabular-nums transition-colors ${
+                cappedByRelay
+                  ? "border-amber-400/60 bg-amber-500/20 text-amber-100"
+                  : "border-slate-600 bg-slate-800 text-sky-200 hover:border-sky-400 hover:text-white"
+              }`}
+            >
+              {shortResBadge(state.effectivePreset.resolution)}·{state.effectivePreset.fps}
+            </button>
           )}
 
           <button
@@ -1012,8 +1023,8 @@ export function SessionBar() {
           <button
             type="button"
             aria-label="展开控制面板"
-            title="展开画质、鼠标、多屏与文件传输工具箱 (Ctrl+Alt+B)"
-            onClick={toggleExpanded}
+            title="展开 UU 风格工具舱：画质 / 显示 / 键鼠 / 快捷键 / 文件 (Ctrl+Alt+B)"
+            onClick={() => openHubTo()}
             className="inline-flex shrink-0 items-center gap-1 rounded-full border border-slate-500 bg-slate-800 px-2.5 py-1 text-[11px] font-bold text-white hover:border-sky-400 hover:bg-slate-700 transition-colors"
           >
             <SlidersHorizontal className="h-3 w-3 text-sky-300" />
@@ -1026,9 +1037,7 @@ export function SessionBar() {
             type="button"
             aria-label="收起为悬浮球气泡"
             title="收起为贴边悬浮球"
-            onClick={() =>
-              void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)
-            }
+            onClick={() => void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-200 hover:bg-slate-700 hover:text-sky-200"
           >
             <CircleDot className="h-4 w-4" />
@@ -1038,9 +1047,7 @@ export function SessionBar() {
             type="button"
             aria-label="零覆盖隐藏悬浮条"
             title="隐藏悬浮条（按 Ctrl+Alt+B 随时呼出）"
-            onClick={() =>
-              void bridge.setSessionFloatingMode("hidden").then(applySession).catch(reportSessionError)
-            }
+            onClick={() => void bridge.setSessionFloatingMode("hidden").then(applySession).catch(reportSessionError)}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-200 hover:bg-slate-700 hover:text-emerald-200"
           >
             <EyeOff className="h-4 w-4" />
@@ -1060,10 +1067,19 @@ export function SessionBar() {
     );
   }
 
+  // --- 3. Expanded UU-Remote 5-Tab Control Hub (Compact, Zero Scrolling Wall!) ---
+  const tabs: Array<{ id: HubTabId; label: string; icon: typeof Sparkles }> = [
+    { id: "quality", label: "画质", icon: Sparkles },
+    { id: "display", label: "显示", icon: Monitor },
+    { id: "input", label: "键鼠", icon: MousePointer2 },
+    { id: "actions", label: "快捷键", icon: Keyboard },
+    { id: "files", label: "文件", icon: FolderOpen },
+  ];
+
   return (
-    <div className="session-hud flex h-screen w-full justify-center bg-transparent p-1.5" {...dragProps}>
+    <div className="session-hud flex h-screen w-full justify-center bg-transparent p-1.5 select-none" {...dragProps}>
       <div
-        className={`relative flex h-full w-full max-w-[632px] flex-col overflow-hidden rounded-2xl border transition-colors ${
+        className={`relative flex h-full w-full max-w-[644px] flex-col overflow-hidden rounded-2xl border transition-colors ${
           dragActive
             ? "border-sky-300 bg-[#0f1c33] ring-2 ring-sky-400/60 shadow-[0_14px_40px_rgba(0,0,0,0.9)]"
             : barDragging
@@ -1078,11 +1094,12 @@ export function SessionBar() {
             <div className="text-[11px] text-slate-200">松开鼠标后立即高速直连上传</div>
           </div>
         )}
-        {/* Title bar (draggable in bar mode) */}
+
+        {/* Draggable Top Header */}
         <div
           onPointerDown={floatingMode === "bar" ? startSurfaceDrag : undefined}
           title={floatingMode === "bar" ? "按住标题栏空白处即可自由拖动窗口" : undefined}
-          className={`flex touch-none items-center gap-2 border-b border-slate-700/90 bg-[#131e33] px-3 py-2.5 ${
+          className={`flex touch-none items-center gap-2 border-b border-slate-700/90 bg-[#131e33] px-3 py-2 ${
             floatingMode === "bar" ? (barDragging ? "cursor-grabbing" : "cursor-grab") : ""
           }`}
         >
@@ -1092,24 +1109,23 @@ export function SessionBar() {
             </div>
           )}
           {statusDot}
-          <span className="text-[13px] font-bold text-white">{state.device.name}</span>
-          <span className="rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-slate-100">
+          <span className="truncate text-[13px] font-bold text-white">{state.device.name}</span>
+          <span className="shrink-0 rounded-full border border-slate-600 bg-slate-800 px-2 py-0.5 text-[11px] font-semibold tabular-nums text-slate-100">
             {route}
             {protoTag ? ` · ${protoTag}` : ""} {latency}
             {lossTag}
           </span>
           {state.reconnecting && (
-            <span className="flex items-center gap-1 rounded-full border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[11px] font-semibold text-amber-100">
-              <RefreshCw className="h-3 w-3 animate-spin" /> {state.reconnectStatus || "正在切换画面设置…"}
+            <span className="flex shrink-0 items-center gap-1 rounded-full border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-100">
+              <RefreshCw className="h-3 w-3 animate-spin" /> 重连中
             </span>
           )}
-          <div className="ml-auto flex items-center gap-1.5">
+
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
             <div className="inline-flex items-center rounded-lg border border-slate-600 bg-slate-900 p-0.5 text-[11px] font-semibold">
               <button
                 type="button"
-                onClick={() =>
-                  void bridge.setSessionFloatingMode("bar").then(applySession).catch(reportSessionError)
-                }
+                onClick={() => void bridge.setSessionFloatingMode("bar").then(applySession).catch(reportSessionError)}
                 title="顶部悬浮条"
                 className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
                   floatingMode === "bar" ? "bg-sky-400 text-slate-950 font-bold" : "text-slate-200 hover:text-white"
@@ -1119,9 +1135,7 @@ export function SessionBar() {
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)
-                }
+                onClick={() => void bridge.setSessionFloatingMode("bubble").then(applySession).catch(reportSessionError)}
                 title="贴边悬浮球"
                 className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors ${
                   floatingMode === "bubble" ? "bg-sky-400 text-slate-950 font-bold" : "text-slate-200 hover:text-white"
@@ -1158,8 +1172,17 @@ export function SessionBar() {
             </button>
             <button
               type="button"
+              aria-label="断开连接"
+              title="断开当前远程连接"
+              onClick={() => void bridge.disconnectSession()}
+              className="rounded-lg border border-rose-400/50 bg-rose-500/20 p-1 text-rose-200 hover:bg-rose-500/35 hover:text-white"
+            >
+              <Unplug className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
               aria-label="收起设置"
-              title="收起设置 (Esc)"
+              title="收起面板 (Esc)"
               onClick={toggleExpanded}
               className="rounded-lg border border-slate-600 bg-slate-800 p-1 text-slate-200 hover:bg-slate-700 hover:text-white"
             >
@@ -1168,764 +1191,703 @@ export function SessionBar() {
           </div>
         </div>
 
-        {actionBanner && (
-          <div className="px-3 pt-2">
-            <div
-              className={`rounded-lg border px-2.5 py-1.5 text-[10px] font-medium ${
-                actionBanner.ok
-                  ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-100"
-                  : "border-red-400/35 bg-red-500/15 text-red-100"
-              }`}
-            >
-              {actionBanner.text}
-            </div>
-          </div>
-        )}
+        {/* 5-Tab UU-Remote Navigation Strip */}
+        <div className="flex items-center gap-1.5 border-b border-slate-700/80 bg-[#0d1526] px-3 py-2">
+          {tabs.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.id)}
+                className={`flex flex-1 items-center justify-center gap-1.5 rounded-xl border py-1.5 text-[12px] font-bold transition-colors ${
+                  active
+                    ? "border-sky-400/75 bg-sky-500/20 text-sky-100 shadow-sm"
+                    : "border-transparent bg-slate-800/60 text-slate-300 hover:bg-slate-800 hover:text-white"
+                }`}
+              >
+                <Icon className={`h-3.5 w-3.5 ${active ? "text-sky-300" : "text-slate-400"}`} />
+                <span>{tab.label}</span>
+              </button>
+            );
+          })}
+        </div>
 
-        {netWarn && !state.canUpgradeRoute && (
-          <div className="px-3 pt-2">
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/35 bg-amber-500/10 px-2.5 py-1.5 text-[10px] text-amber-100">
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <Wifi className="h-3 w-3 shrink-0 text-amber-300" />
-                <span className="truncate" title={netWarn.detail}>
-                  <strong className="font-semibold">{netWarn.label}</strong>
-                  {netWarn.detail ? ` · ${netWarn.detail}` : ""}
+        {/* Contextual Banners (Action Feedback / Network Fluctuation / Route Upgrade) */}
+        {(actionBanner || (netWarn && !state.canUpgradeRoute) || state.canUpgradeRoute) && (
+          <div className="space-y-1.5 px-3 pt-2">
+            {actionBanner && (
+              <div
+                className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium ${
+                  actionBanner.ok
+                    ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-100"
+                    : "border-rose-400/45 bg-rose-500/15 text-rose-100"
+                }`}
+              >
+                {actionBanner.text}
+              </div>
+            )}
+            {state.canUpgradeRoute && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-400/50 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] text-emerald-100">
+                <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
+                  <Zap className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                  <span className="truncate">{state.linkHint || "已打通直连路径，可立即升档至满帧画质"}</span>
                 </span>
-              </span>
-              {preset.bitrateMbps > 12 && (
-                <button
-                  type="button"
-                  onClick={() => patchOptions({ bitrateMbps: 12 })}
-                  className="shrink-0 rounded-md border border-amber-400/45 bg-amber-400/20 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-400/30"
-                >
-                  一键稳流 12M
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
-        {(state.canUpgradeRoute || state.linkHint) && (
-          <div className="px-3 pt-2">
-            <div
-              className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[10px] ${
-                state.canUpgradeRoute
-                  ? "border-emerald-400/45 bg-emerald-500/12 text-emerald-100"
-                  : "border-amber-400/40 bg-amber-500/12 text-amber-100"
-              }`}
-            >
-              <span className="inline-flex min-w-0 items-center gap-1.5 font-medium">
-                {state.canUpgradeRoute ? (
-                  <Zap className="h-3 w-3 shrink-0 text-emerald-300" />
-                ) : (
-                  <AlertTriangle className="h-3 w-3 shrink-0 text-amber-300" />
-                )}
-                <span className="truncate" title={state.linkHint}>
-                  {state.linkHint || "已打通更优直连路径，可立即切换至满帧画质"}
-                </span>
-              </span>
-              {state.canUpgradeRoute && (
                 <button
                   type="button"
                   disabled={upgradingRoute}
                   onClick={() => void handleUpgradeRoute()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-400 px-2 py-0.5 text-[10px] font-bold text-slate-950 hover:bg-emerald-300 disabled:opacity-50"
+                  className="shrink-0 rounded-md bg-emerald-400 px-2.5 py-0.5 text-[11px] font-bold text-slate-950 hover:bg-emerald-300 disabled:opacity-50"
                 >
-                  {upgradingRoute ? <Loader2 className="h-2.5 w-2.5 animate-spin" /> : null}
-                  {upgradingRoute ? "切换中…" : "切回满帧"}
+                  {upgradingRoute ? "切换中…" : "一键满帧"}
                 </button>
-              )}
-            </div>
+              </div>
+            )}
+            {netWarn && !state.canUpgradeRoute && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-400/45 bg-amber-500/15 px-2.5 py-1.5 text-[11px] text-amber-100">
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <Wifi className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  <span className="truncate" title={netWarn.detail}>
+                    <strong className="font-bold">{netWarn.label}</strong>
+                    {netWarn.detail ? ` · ${netWarn.detail}` : ""}
+                  </span>
+                </span>
+                {preset.bitrateMbps > 12 && (
+                  <button
+                    type="button"
+                    onClick={() => patchOptions({ bitrateMbps: 12 })}
+                    className="shrink-0 rounded-md border border-amber-400/60 bg-amber-400/20 px-2 py-0.5 text-[10px] font-bold text-amber-100 hover:bg-amber-400/30"
+                  >
+                    稳流 12M
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
-        <div className="flex-1 space-y-3 overflow-y-auto px-3 py-3 text-slate-100">
-          {/* Quick hero controls (1-click frequent actions) */}
-          <div className="grid grid-cols-4 gap-2">
-            <button
-              type="button"
-              onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
-              title={`快捷切换全屏/窗口（${hotkeyLabel}）`}
-              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-2 text-[11px] font-bold transition-colors ${
-                isFullscreen
-                  ? "border-sky-400 bg-sky-500/25 text-white"
-                  : "border-slate-600/80 bg-slate-800/90 text-white hover:border-sky-400/70 hover:bg-slate-700/90"
-              }`}
-            >
-              {isFullscreen ? <Minimize2 className="h-4 w-4 text-sky-300" /> : <Maximize2 className="h-4 w-4 text-sky-300" />}
-              <span>{isFullscreen ? "退出全屏" : "进入全屏"}</span>
-              <span className="font-mono text-[10px] font-medium text-slate-300">{hotkeyLabel}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void bridge.toggleSessionMouseMode().then(applySession).catch(reportSessionError)}
-              title="零断流秒切鼠标模式：桌面绝对 / 极速原生"
-              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-2 text-[11px] font-bold transition-colors ${
-                !preset.absoluteMouse
-                  ? "border-emerald-400 bg-emerald-500/25 text-white"
-                  : "border-slate-600/80 bg-slate-800/90 text-white hover:border-sky-400/70 hover:bg-slate-700/90"
-              }`}
-            >
-              <MousePointer2 className="h-4 w-4 text-emerald-300" />
-              <span>{preset.absoluteMouse ? "桌面绝对" : "极速原生"}</span>
-              <span className="text-[10px] font-medium text-slate-300">点击秒切</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={clipboardBusy || !state.agentConnected}
-              onClick={() => void handleClipboardToggle(!state.clipboardSyncEnabled)}
-              className={`flex flex-col items-center justify-center gap-0.5 rounded-xl border px-2 py-2 text-[11px] font-bold transition-colors disabled:opacity-45 ${
-                state.clipboardSyncEnabled
-                  ? "border-sky-400/80 bg-sky-500/20 text-white"
-                  : "border-slate-600/80 bg-slate-800/90 text-slate-200 hover:text-white"
-              }`}
-            >
-              <ClipboardCopy className="h-4 w-4 text-fuchsia-300" />
-              <span>剪贴板同步</span>
-              <span className="text-[10px] font-medium text-slate-300">{state.clipboardSyncEnabled ? "已开启" : "已暂停"}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void bridge.disconnectSession()}
-              className="flex flex-col items-center justify-center gap-0.5 rounded-xl border border-rose-400/60 bg-rose-500/20 px-2 py-2 text-[11px] font-bold text-rose-100 hover:bg-rose-500/30 hover:text-white"
-            >
-              <Unplug className="h-4 w-4" />
-              <span>断开连接</span>
-              <span className="text-[10px] font-medium text-rose-200">结束会话</span>
-            </button>
-          </div>
-
-          {/* Section 1: display */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <SectionTitle icon={<Monitor className="h-3.5 w-3.5 text-sky-400" />}>画面与窗口</SectionTitle>
-
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
-                  <span>显示模式</span>
-                  <kbd
-                    title={`当前全屏切换快捷键：${hotkeyLabel}`}
-                    className="rounded border border-slate-600 bg-slate-900 px-1.5 font-mono text-[10px] text-slate-200"
-                  >
-                    {hotkeyLabel}
-                  </kbd>
-                </div>
-                <Segmented<DisplayMode>
-                  value={preset.displayMode}
-                  options={[
-                    { value: "windowed", label: "窗口" },
-                    { value: "borderless", label: "无边框全屏" },
-                    { value: "fullscreen", label: "独占全屏" },
-                  ]}
-                  onChange={(displayMode) => {
-                    if (displayMode === preset.displayMode) return;
-                    if (
-                      (displayMode === "borderless" && preset.displayMode === "windowed") ||
-                      (displayMode === "windowed" && preset.displayMode !== "windowed")
-                    ) {
-                      void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError);
-                    } else {
-                      patchOptions({ displayMode });
-                    }
-                  }}
-                />
-              </div>
-              <div>
-                <div className="mb-1 text-[11px] font-medium text-slate-300">屏幕模式</div>
-                <Segmented<StreamAppTarget>
-                  value={preset.streamApp}
-                  options={[
-                    { value: "Virtual Display", label: "扩展虚拟屏" },
-                    { value: "Desktop", label: "物理桌面" },
-                  ]}
-                  onChange={(streamApp) => patchOptions({ streamApp })}
-                />
-              </div>
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
-                <span>全屏切换快捷键</span>
-                <span className="text-slate-300">Ctrl+Alt+B 开关工具箱 · Esc 收起</span>
-              </div>
-              <Segmented<FullscreenHotkeyPreset>
-                value={preset.fullscreenHotkey ?? "ctrl_alt_f"}
-                options={[
-                  { value: "ctrl_alt_f", label: "Ctrl+Alt+F" },
-                  { value: "alt_enter", label: "Alt+Enter" },
-                  { value: "ctrl_shift_f11", label: "Ctrl+Shift+F11" },
-                ]}
-                onChange={(fullscreenHotkey) => patchOptions({ fullscreenHotkey })}
-              />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
-                <span>分辨率策略</span>
-                <span className="font-mono text-slate-200">
-                  当前 {preset.resolution.replace("x", "×")}
-                  {preset.resolutionMode === "follow_client" && state.clientDisplayResolution
-                    ? ` · 本机 ${state.clientDisplayResolution.replace("x", "×")}`
-                    : preset.resolutionMode === "follow_host" && state.hostDisplayResolution
-                      ? ` · 对方 ${state.hostDisplayResolution.replace("x", "×")}`
-                      : ""}
-                </span>
-              </div>
-              <Segmented<ResolutionMode>
-                value={preset.resolutionMode}
-                options={[
-                  { value: "follow_client", label: "跟随主控端" },
-                  { value: "follow_host", label: "跟随被控端" },
-                  { value: "fit_window", label: "适应窗口" },
-                  { value: "fixed", label: "固定" },
-                ]}
-                onChange={(mode) => void bridge.setSessionResolutionMode(mode).then(applySession).catch(reportSessionError)}
-              />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
-                <span>固定分辨率快速选择</span>
-                <button
-                  type="button"
-                  onClick={() => void bridge.fitSessionWindow().then(applySession).catch(reportSessionError)}
-                  className="rounded border border-sky-400/60 bg-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/30"
-                >
-                  自适应当前窗口
-                </button>
-              </div>
-              <div className="flex gap-1.5">
-                {RESOLUTION_PRESETS.map((r) => (
-                  <button
-                    key={r.value}
-                    type="button"
-                    onClick={() => void bridge.setSessionResolutionMode("fixed", r.value).then(applySession).catch(reportSessionError)}
-                    className={`flex-1 rounded-md border px-1.5 py-1 text-[11px] font-semibold ${
-                      preset.resolutionMode === "fixed" && preset.resolution === r.value
-                        ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
-                        : "border-slate-600/80 bg-slate-800/90 text-slate-200 hover:border-slate-400 hover:text-white"
-                    }`}
-                  >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-[1fr_auto] gap-2">
-              <div>
-                <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
-                  <span>刷新率</span>
-                  {state.clientDisplayRefreshHz && (
-                    <span className="font-mono text-sky-300">
-                      本机 {state.clientDisplayRefreshHz}Hz · 推荐{" "}
-                      {state.clientDisplayRefreshHz <= 65
-                        ? 60
-                        : state.clientDisplayRefreshHz >= 138 && state.clientDisplayRefreshHz <= 155
-                          ? 144
-                          : state.clientDisplayRefreshHz >= 115
-                            ? 120
-                            : 60}
-                    </span>
-                  )}
-                </div>
-                <div className="flex gap-1.5">
-                  {FPS_PRESETS.map((fps) => {
-                    const matchedFps = !state.clientDisplayRefreshHz
-                      ? null
-                      : state.clientDisplayRefreshHz <= 65
-                        ? 60
-                        : state.clientDisplayRefreshHz >= 138 && state.clientDisplayRefreshHz <= 155
-                          ? 144
-                          : state.clientDisplayRefreshHz >= 115
-                            ? 120
-                            : 60;
-                    const isMatched = matchedFps === fps;
-                    return (
-                      <button
-                        key={fps}
-                        type="button"
-                        title={isMatched ? "与当前显示器刷新率 1:1 同步，鼠标滑动最顺滑" : undefined}
-                        onClick={() => patchOptions({ fps })}
-                        className={`flex-1 rounded-md border px-1.5 py-1 text-[11px] font-semibold ${
-                          preset.fps === fps
-                            ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
-                            : isMatched
-                              ? "border-sky-400/60 bg-slate-800/90 text-sky-200 hover:text-white"
-                              : "border-slate-600/80 bg-slate-800/90 text-slate-200 hover:text-white"
-                        }`}
-                      >
-                        {fps}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-              <div>
-                <div className="mb-1 text-[11px] font-medium text-slate-300">编码器</div>
-                <select
-                  value={preset.codec}
-                  onChange={(e) => patchOptions({ codec: e.target.value as StreamPreset["codec"] })}
-                  className="h-[30px] rounded-md border border-slate-600 bg-slate-800 px-2 text-[11px] font-semibold text-white"
-                >
-                  <option value="hevc">H.265</option>
-                  <option value="h264">H.264</option>
-                  <option value="av1">AV1</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
-                <span>码率</span>
-                <span className="font-mono font-bold text-white">{draftBitrate ?? preset.bitrateMbps} Mbps</span>
-              </div>
-              <input
-                type="range"
-                min={4}
-                max={80}
-                step={1}
-                value={Math.min(80, Math.max(4, draftBitrate ?? preset.bitrateMbps))}
-                onChange={(e) => setDraftBitrate(Number(e.target.value))}
-                onPointerUp={() => {
-                  if (draftBitrate != null && draftBitrate !== preset.bitrateMbps) {
-                    patchOptions({ bitrateMbps: draftBitrate });
-                  }
-                }}
-                onKeyUp={() => {
-                  if (draftBitrate != null && draftBitrate !== preset.bitrateMbps) {
-                    patchOptions({ bitrateMbps: draftBitrate });
-                  }
-                }}
-                className="w-full accent-sky-400"
-              />
-            </div>
-          </div>
-
-          {/* Section 2: feel & audio */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <SectionTitle icon={<Zap className="h-3.5 w-3.5 text-amber-300" />}>手感与音频</SectionTitle>
-
-            <div className="grid grid-cols-2 gap-2">
-              <Toggle
-                checked={preset.lowLatency}
-                onChange={(lowLatency) => patchOptions({ lowLatency })}
-                label="极速低延迟"
-                hint="直连零排队渲染"
-                title="25ms 内直连或 15ms 内局域网中继启用 --no-vsync --no-frame-pacing 零缓冲；跨网波动或关闭时自动开启 VSync+帧平滑"
-              />
-              <Toggle
-                checked={preset.muteHostAudio}
-                onChange={(muteHostAudio) => patchOptions({ muteHostAudio })}
-                label="被控端静音"
-                hint="仅本地出声"
-              />
-              <Toggle
-                checked={preset.showPerfOverlay}
-                onChange={(showPerfOverlay) => patchOptions({ showPerfOverlay })}
-                label="性能浮层"
-                hint="实时延迟/码率"
-              />
-              <Toggle
-                checked={preset.adaptiveRelayCap}
-                onChange={(adaptiveRelayCap) => patchOptions({ adaptiveRelayCap })}
-                label="原画稳流"
-                hint="不降分辨率，自动稳码率"
-              />
-            </div>
-
-            <Toggle
-              checked={Boolean(preset.yuv444)}
-              onChange={(yuv444) => patchOptions({ yuv444 })}
-              label="原彩文本 4:4:4"
-              hint="代码/文字锐利原彩（需双方硬件支持，中继/丢包自动切回 4:2:0）"
-            />
-
-            <Toggle
-              checked={preset.localCursor === true}
-              disabled={!preset.absoluteMouse}
-              onChange={(localCursor) =>
-                void bridge.toggleSessionLocalCursor(localCursor).then(applySession).catch(reportSessionError)
-              }
-              label="弱网双光标兜底（可能产生拖影）"
-              hint={
-                preset.absoluteMouse
-                  ? "默认关闭以消除鼠标拖影/重影；仅在极端断流画面卡死时开启辅助定位"
-                  : "仅在「桌面绝对」鼠标模式下生效"
-              }
-            />
-
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-300">
-                <span>鼠标模式（零断流秒切）</span>
-                <span className="truncate text-slate-300">
-                  {preset.absoluteMouse
-                    ? "桌面绝对（单光标无拖影，自由移出窗口）"
-                    : "极速原生（Raw Input · Ctrl+Alt+Shift+Z 释放指针）"}
-                </span>
-              </div>
-              <Segmented<"absolute" | "relative">
-                value={preset.absoluteMouse ? "absolute" : "relative"}
-                options={[
-                  { value: "absolute", label: "桌面绝对" },
-                  { value: "relative", label: "极速原生 (高刷/零漂移)" },
-                ]}
-                onChange={(m) =>
-                  void bridge.toggleSessionMouseMode(m === "absolute").then(applySession).catch(reportSessionError)
-                }
-              />
-            </div>
-
-            <div>
-              <div className="mb-1 flex items-center gap-1 text-[11px] font-medium text-slate-300">
-                <Keyboard className="h-3 w-3" /> 系统键捕获
-              </div>
-              <Segmented<SystemKeyCaptureMode>
-                value={preset.captureSystemKeys}
-                options={[
-                  { value: "fullscreen", label: "仅全屏" },
-                  { value: "always", label: "始终" },
-                  { value: "never", label: "关闭" },
-                ]}
-                onChange={(captureSystemKeys) => patchOptions({ captureSystemKeys })}
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={() => void bridge.switchSessionOfficeMode().catch(reportSessionError)}
-              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-400/60 bg-emerald-500/20 px-2.5 py-2 text-[12px] font-bold text-emerald-100 hover:bg-emerald-500/30"
-            >
-              <MousePointer2 className="h-3.5 w-3.5" />
-              切换轻办公模式
-            </button>
-          </div>
-
-          {/* Section 3: quick actions + Stage 2 live controls */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <SectionTitle icon={<Gauge className="h-3.5 w-3.5 text-slate-300" />}>快捷操作</SectionTitle>
-            <div className="flex flex-wrap gap-1.5">
-              <button
-                type="button"
-                onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
-                className="inline-flex items-center gap-1 rounded-md border border-sky-400/60 bg-sky-500/20 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/30"
-                title={`快捷切换全屏/窗口（${hotkeyLabel}）`}
-              >
-                {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-                {isFullscreen ? "退出全屏" : "切换全屏"} ({hotkeyLabel})
-              </button>
-              <button
-                type="button"
-                disabled={busy || !state.agentConnected}
-                onClick={() => void handleSystemAction("repair_ime")}
-                title="已自动禁止本机输入法弹窗左上角漂移；如对方电脑中文输入法卡死，可点此一键重置远端输入法服务"
-                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-700 hover:text-white disabled:opacity-45"
-              >
-                <Keyboard className="h-3.5 w-3.5 text-emerald-300" /> 修复输入法
-              </button>
-              <button
-                type="button"
-                onClick={() => void bridge.sendSessionHotkey("mouse")}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-700 hover:text-white"
-              >
-                <Crosshair className="h-3.5 w-3.5" /> 切换鼠标锁定
-              </button>
-              <button
-                type="button"
-                onClick={() => void bridge.sendSessionHotkey("perf")}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-700 hover:text-white"
-              >
-                <AudioLines className="h-3.5 w-3.5" /> 性能监控
-              </button>
-              <button
-                type="button"
-                onClick={() => void bridge.focusSessionRemote()}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-slate-100 hover:bg-slate-700 hover:text-white"
-              >
-                <Wifi className="h-3.5 w-3.5" /> 回到远程窗口
-              </button>
-              <button
-                type="button"
-                onClick={() => void bridge.disconnectSession()}
-                className="inline-flex items-center gap-1 rounded-md border border-rose-400/60 bg-rose-500/20 px-2.5 py-1 text-[11px] font-semibold text-rose-100 hover:bg-rose-500/30"
-              >
-                <Unplug className="h-3.5 w-3.5" /> 断开
-              </button>
-            </div>
-          </div>
-
-          {/* Section 4: multi-monitor switching */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <div className="flex items-center justify-between">
-              <SectionTitle icon={<Layers className="h-3.5 w-3.5 text-sky-400" />}>屏幕切换</SectionTitle>
-              <button
-                type="button"
-                disabled={busy || !state.agentConnected}
-                onClick={() => void handleRefreshDisplays()}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 hover:text-white disabled:opacity-45"
-              >
-                <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} /> 刷新
-              </button>
-            </div>
-
-            {!state.agentConnected ? (
-              <div className="rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-2.5 py-2 text-[11px] text-slate-300">
-                远控增强服务未就绪，暂不支持切换被控端显示器
-              </div>
-            ) : state.displays.length === 0 ? (
-              <div className="rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-2.5 py-2 text-[11px] text-slate-300">
-                未读取到被控端显示器，请点击刷新
-              </div>
-            ) : (
-              <div className="flex flex-wrap gap-1.5">
-                {state.displays.map((display) => {
-                  const selected = display.id === state.selectedDisplayId;
+        {/* Active Tab Body */}
+        <div className="flex-1 overflow-y-auto px-3 py-3 text-slate-100">
+          {/* TAB 1: 画质 (Quality & Bitrate) */}
+          {activeTab === "quality" && (
+            <div className="space-y-3">
+              {/* 4 UU 1-Click Quality Profile Cards */}
+              <div className="grid grid-cols-4 gap-2">
+                {QUALITY_PROFILES.map((profile) => {
+                  const active = activeProfileId === profile.id;
                   return (
                     <button
-                      key={display.id}
+                      key={profile.id}
                       type="button"
-                      disabled={busy}
-                      onClick={() => void handleSelectDisplay(display.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] transition-colors disabled:opacity-50 ${
-                        selected
-                          ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
-                          : "border-slate-600 bg-slate-800 text-slate-100 hover:border-slate-400 hover:text-white"
+                      onClick={() => applySessionQualityProfile(profile.id)}
+                      title={profile.summary}
+                      className={`rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                        active
+                          ? "border-sky-400 bg-sky-500/25 text-white"
+                          : "border-slate-600/80 bg-[#152033] text-slate-200 hover:border-slate-400 hover:text-white"
                       }`}
                     >
-                      <Monitor className="h-3.5 w-3.5" />
-                      <span className="font-semibold">
-                        {display.isPrimary ? "主屏" : display.isVirtual ? "虚拟屏" : `屏 ${display.index + 1}`}
-                      </span>
-                      <span className={selected ? "text-slate-900" : "text-slate-300"}>
-                        {display.width}x{display.height}
-                      </span>
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[12px] font-bold">{profile.label}</span>
+                      </div>
+                      <div className={`mt-0.5 text-[10px] ${active ? "text-sky-200" : "text-slate-400"}`}>
+                        {profile.badge}
+                      </div>
                     </button>
                   );
                 })}
               </div>
-            )}
-          </div>
 
-          {/* Section 5: hardware privacy & audio */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <SectionTitle icon={<Lock className="h-3.5 w-3.5 text-emerald-300" />}>硬件隐私与声音</SectionTitle>
-            <div className="grid grid-cols-2 gap-2">
+              {/* Resolution Strategy + Fixed Quick Picks */}
+              <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-300">
+                  <span>分辨率策略</span>
+                  <span className="font-mono text-sky-200">
+                    当前 {preset.resolution.replace("x", "×")}
+                    {preset.resolutionMode === "follow_client" && state.clientDisplayResolution
+                      ? ` · 本机 ${state.clientDisplayResolution.replace("x", "×")}`
+                      : preset.resolutionMode === "follow_host" && state.hostDisplayResolution
+                        ? ` · 对方 ${state.hostDisplayResolution.replace("x", "×")}`
+                        : ""}
+                  </span>
+                </div>
+                <Segmented<ResolutionMode>
+                  value={preset.resolutionMode}
+                  options={[
+                    { value: "follow_client", label: "跟随主控端" },
+                    { value: "follow_host", label: "跟随被控端" },
+                    { value: "fit_window", label: "适应窗口" },
+                    { value: "fixed", label: "固定" },
+                  ]}
+                  onChange={(mode) => void bridge.setSessionResolutionMode(mode).then(applySession).catch(reportSessionError)}
+                />
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  {RESOLUTION_PRESETS.map((r) => (
+                    <button
+                      key={r.value}
+                      type="button"
+                      onClick={() =>
+                        void bridge.setSessionResolutionMode("fixed", r.value).then(applySession).catch(reportSessionError)
+                      }
+                      className={`flex-1 rounded-md border px-2 py-1 text-[11px] font-semibold ${
+                        preset.resolutionMode === "fixed" && preset.resolution === r.value
+                          ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
+                          : "border-slate-600/80 bg-slate-800/90 text-slate-200 hover:border-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => void bridge.fitSessionWindow().then(applySession).catch(reportSessionError)}
+                    className="rounded-md border border-sky-400/60 bg-sky-500/20 px-2.5 py-1 text-[11px] font-semibold text-sky-100 hover:bg-sky-500/30"
+                  >
+                    匹配窗口
+                  </button>
+                </div>
+              </div>
+
+              {/* FPS + Codec + Bitrate Slider */}
+              <div className="space-y-2.5 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                <div className="grid grid-cols-[1fr_auto] gap-2.5">
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
+                      <span>帧率上限</span>
+                      {state.clientDisplayRefreshHz && recommendedFps && (
+                        <span className="font-mono text-sky-300">
+                          本机 {state.clientDisplayRefreshHz}Hz · 推荐 {recommendedFps}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex gap-1.5">
+                      {FPS_PRESETS.map((fps) => {
+                        const isMatched = recommendedFps === fps;
+                        return (
+                          <button
+                            key={fps}
+                            type="button"
+                            title={isMatched ? "与当前显示器刷新率 1:1 匹配，鼠标最丝滑" : undefined}
+                            onClick={() => patchOptions({ fps })}
+                            className={`flex-1 rounded-md border px-1.5 py-1 font-mono text-[11px] font-semibold ${
+                              preset.fps === fps
+                                ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
+                                : isMatched
+                                  ? "border-sky-400/65 bg-slate-800 text-sky-200 hover:text-white"
+                                  : "border-slate-600/80 bg-slate-800 text-slate-200 hover:text-white"
+                            }`}
+                          >
+                            {fps}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="mb-1 text-[11px] font-medium text-slate-300">编码器</div>
+                    <select
+                      aria-label="编码器"
+                      value={preset.codec}
+                      onChange={(e) => patchOptions({ codec: e.target.value as StreamPreset["codec"] })}
+                      className="h-[30px] rounded-md border border-slate-600 bg-slate-800 px-2.5 text-[11px] font-semibold text-white"
+                    >
+                      <option value="hevc">H.265</option>
+                      <option value="av1">AV1</option>
+                      <option value="h264">H.264</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
+                    <span>视频码率</span>
+                    <span className="font-mono font-bold text-white tabular-nums">
+                      {draftBitrate ?? preset.bitrateMbps} Mbps
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={4}
+                    max={80}
+                    step={1}
+                    aria-label="视频码率"
+                    value={Math.min(80, Math.max(4, draftBitrate ?? preset.bitrateMbps))}
+                    onChange={(e) => setDraftBitrate(Number(e.target.value))}
+                    onPointerUp={() => {
+                      if (draftBitrate != null && draftBitrate !== preset.bitrateMbps) {
+                        patchOptions({ bitrateMbps: draftBitrate });
+                      }
+                    }}
+                    onKeyUp={() => {
+                      if (draftBitrate != null && draftBitrate !== preset.bitrateMbps) {
+                        patchOptions({ bitrateMbps: draftBitrate });
+                      }
+                    }}
+                    className="w-full accent-sky-400"
+                  />
+                </div>
+              </div>
+
+              {/* Crisp 2-col Quality Switches */}
+              <div className="grid grid-cols-2 gap-2">
+                <Toggle
+                  checked={Boolean(preset.yuv444)}
+                  onChange={(yuv444) => patchOptions({ yuv444 })}
+                  label="真彩文字 4:4:4"
+                  hint="无色度压缩，代码/设计更锐利"
+                />
+                <Toggle
+                  checked={preset.adaptiveRelayCap}
+                  onChange={(adaptiveRelayCap) => patchOptions({ adaptiveRelayCap })}
+                  label="原画稳流保护"
+                  hint="不降分辨率，中继自动稳码率"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* TAB 2: 显示 (Display Mode, Multi-Monitor, Privacy, Audio) */}
+          {activeTab === "display" && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] font-medium text-slate-300">
+                    <span>窗口与全屏</span>
+                    <kbd className="rounded border border-slate-600 bg-slate-900 px-1.5 font-mono text-[10px] text-sky-200">
+                      {hotkeyLabel}
+                    </kbd>
+                  </div>
+                  <Segmented<DisplayMode>
+                    value={preset.displayMode}
+                    options={[
+                      { value: "windowed", label: "窗口" },
+                      { value: "borderless", label: "无边框全屏" },
+                      { value: "fullscreen", label: "独占全屏" },
+                    ]}
+                    onChange={(displayMode) => {
+                      if (displayMode === preset.displayMode) return;
+                      if (
+                        (displayMode === "borderless" && preset.displayMode === "windowed") ||
+                        (displayMode === "windowed" && preset.displayMode !== "windowed")
+                      ) {
+                        void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError);
+                      } else {
+                        patchOptions({ displayMode });
+                      }
+                    }}
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 text-[11px] font-medium text-slate-300">远端画面源</div>
+                  <Segmented<StreamAppTarget>
+                    value={preset.streamApp}
+                    options={[
+                      { value: "Virtual Display", label: "隐私扩展屏" },
+                      { value: "Desktop", label: "物理桌面" },
+                    ]}
+                    onChange={(streamApp) => patchOptions({ streamApp })}
+                  />
+                </div>
+              </div>
+
+              {/* Multi-monitor switcher */}
+              <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-200">
+                    <Layers className="h-3.5 w-3.5 text-sky-400" />
+                    多显示器一键切换
+                  </div>
+                  <button
+                    type="button"
+                    disabled={busy || !state.agentConnected}
+                    onClick={() => void handleRefreshDisplays()}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-slate-700 hover:text-white disabled:opacity-45"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} /> 刷新屏幕
+                  </button>
+                </div>
+
+                {!state.agentConnected ? (
+                  <div className="rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300">
+                    远控增强服务未就绪，暂不支持切换被控端显示器
+                  </div>
+                ) : state.displays.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-3 py-2 text-[11px] text-slate-300">
+                    未检测到显示器列表，请点击右上角「刷新屏幕」
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
+                    {state.displays.map((display) => {
+                      const selected = display.id === state.selectedDisplayId;
+                      return (
+                        <button
+                          key={display.id}
+                          type="button"
+                          disabled={busy}
+                          title={display.friendlyName || display.deviceName}
+                          onClick={() => void handleSelectDisplay(display.id)}
+                          className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left transition-colors disabled:opacity-50 ${
+                            selected
+                              ? "border-sky-400 bg-sky-400 text-slate-950 font-bold"
+                              : "border-slate-600 bg-slate-800/90 text-slate-100 hover:border-slate-400 hover:text-white"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Monitor className="h-4 w-4 shrink-0" />
+                            <span className="min-w-0">
+                              <span className="block truncate text-[12px] leading-tight">
+                                {display.isPrimary ? "主屏" : display.isVirtual ? "虚拟屏" : `屏幕 ${display.index + 1}`}
+                              </span>
+                              {display.friendlyName && (
+                                <span
+                                  className={`block truncate text-[10px] leading-tight ${
+                                    selected ? "text-slate-900/80" : "text-slate-400"
+                                  }`}
+                                >
+                                  {display.friendlyName}
+                                </span>
+                              )}
+                            </span>
+                          </span>
+                          <span className={`shrink-0 font-mono text-[11px] ${selected ? "text-slate-900" : "text-slate-300"}`}>
+                            {display.width}×{display.height}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Fullscreen hotkey preset */}
+              <div className="rounded-xl border border-slate-700/90 bg-[#152033] p-2.5 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-medium text-slate-300">
+                  <span>全屏切换快捷键</span>
+                  <span className="text-[10px] text-slate-400">Ctrl+Alt+B 开关悬浮栏 · Esc 收起</span>
+                </div>
+                <Segmented<FullscreenHotkeyPreset>
+                  value={preset.fullscreenHotkey ?? "ctrl_alt_f"}
+                  options={[
+                    { value: "ctrl_alt_f", label: "Ctrl+Alt+F" },
+                    { value: "alt_enter", label: "Alt+Enter" },
+                    { value: "ctrl_shift_f11", label: "Ctrl+Shift+F11" },
+                  ]}
+                  onChange={(fullscreenHotkey) => patchOptions({ fullscreenHotkey })}
+                />
+              </div>
+
+              {/* Privacy Screen & Host Audio Mute */}
+              <div className="grid grid-cols-2 gap-2">
+                <Toggle
+                  checked={state.privacyActive}
+                  onChange={(next) => void handlePrivacy(next)}
+                  disabled={!state.agentConnected || !state.privacySupported}
+                  title="被控端物理屏全黑，仅远程可见；被控端按 Ctrl+Alt+Shift+P 可随时恢复"
+                  label="防窥隐私屏"
+                  hint={
+                    !state.agentConnected
+                      ? "需要增强服务就绪"
+                      : state.privacySupported
+                        ? "对方黑屏防偷窥"
+                        : "仅 Windows 被控端支持"
+                  }
+                />
+                <Toggle
+                  checked={state.hostMuted}
+                  onChange={(next) => void handleHostMute(next)}
+                  label="被控端静音"
+                  hint="仅本机出声，对方扬声器静音"
+                />
+              </div>
+            </div>
+          )}
+
+          {/* TAB 3: 键鼠 (Mouse Feel, Low-Latency, System Keys, IME) */}
+          {activeTab === "input" && (
+            <div className="space-y-3">
+              <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-300">
+                  <span>鼠标模式（零断流秒切）</span>
+                  <span className="truncate text-[10px] text-sky-200">
+                    {preset.absoluteMouse ? "单光标无拖影，自由移出窗口" : "Raw Input 极速原生 · Ctrl+Alt+Shift+Z 释放"}
+                  </span>
+                </div>
+                <Segmented<"absolute" | "relative">
+                  value={preset.absoluteMouse ? "absolute" : "relative"}
+                  options={[
+                    { value: "absolute", label: "桌面绝对（日常办公）" },
+                    { value: "relative", label: "极速原生（3D/高刷）" },
+                  ]}
+                  onChange={(m) =>
+                    void bridge.toggleSessionMouseMode(m === "absolute").then(applySession).catch(reportSessionError)
+                  }
+                />
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-300">
+                  <Keyboard className="h-3.5 w-3.5 text-sky-400" /> 系统快捷键捕获（Alt+Tab / Win 键）
+                </div>
+                <Segmented<SystemKeyCaptureMode>
+                  value={preset.captureSystemKeys}
+                  options={[
+                    { value: "fullscreen", label: "仅全屏捕获" },
+                    { value: "always", label: "始终捕获" },
+                    { value: "never", label: "不捕获" },
+                  ]}
+                  onChange={(captureSystemKeys) => patchOptions({ captureSystemKeys })}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <Toggle
+                  checked={preset.lowLatency}
+                  onChange={(lowLatency) => patchOptions({ lowLatency })}
+                  label="极速低延迟直出"
+                  hint="直连零缓冲，跟手度拉满"
+                />
+                <Toggle
+                  checked={preset.showPerfOverlay}
+                  onChange={(showPerfOverlay) => patchOptions({ showPerfOverlay })}
+                  label="实时性能浮层"
+                  hint="画面左上角显示帧率/解码/丢包"
+                />
+              </div>
+
               <Toggle
-                checked={state.hostMuted}
-                onChange={(next) => void handleHostMute(next)}
-                label="被控静音"
-                hint={state.agentConnected ? "被控端扬声器主静音" : "本机静音（增强服务未就绪）"}
-              />
-              <Toggle
-                checked={state.privacyActive}
-                onChange={(next) => void handlePrivacy(next)}
-                disabled={!state.agentConnected || !state.privacySupported}
-                title="被控端物理屏全黑，仅远程可见真实桌面；在被控端按 Ctrl+Alt+Shift+P 可立即恢复显示"
-                label="防窥隐私屏"
+                checked={preset.localCursor === true}
+                disabled={!preset.absoluteMouse}
+                onChange={(localCursor) =>
+                  void bridge.toggleSessionLocalCursor(localCursor).then(applySession).catch(reportSessionError)
+                }
+                label="弱网双光标兜底（可能产生拖影）"
                 hint={
-                  !state.agentConnected
-                    ? "需要被控端增强服务就绪"
-                    : state.privacySupported
-                      ? "对方物理屏黑屏，本机 Ctrl+Alt+Shift+P 可救援"
-                      : "仅支持 Windows 被控端"
+                  preset.absoluteMouse
+                    ? "默认关闭以彻底杜绝拖影；仅极端弱网画面卡住时临时应急开启"
+                    : "仅在「桌面绝对」鼠标模式下可用"
                 }
               />
+
+              <div className="grid grid-cols-3 gap-2">
+                <button
+                  type="button"
+                  onClick={() => void bridge.sendSessionHotkey("mouse")}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-600 bg-slate-800 px-2.5 py-2 text-[11px] font-semibold text-slate-100 hover:bg-slate-700 hover:text-white"
+                >
+                  <Crosshair className="h-3.5 w-3.5 text-sky-300" /> 鼠标锁定
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void bridge.sendSessionHotkey("perf")}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-600 bg-slate-800 px-2.5 py-2 text-[11px] font-semibold text-slate-100 hover:bg-slate-700 hover:text-white"
+                >
+                  <AudioLines className="h-3.5 w-3.5 text-amber-300" /> 性能监控
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void bridge.switchSessionOfficeMode().catch(reportSessionError)}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-emerald-400/55 bg-emerald-500/20 px-2.5 py-2 text-[11px] font-bold text-emerald-100 hover:bg-emerald-500/30"
+                >
+                  <MousePointer2 className="h-3.5 w-3.5" /> 轻办公模式
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* TAB 4: 快捷键 & 系统操作 (UU-Remote Signature Shortcut Grid) */}
+          {activeTab === "actions" && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { action: "sas" as SystemActionType, label: "Ctrl+Alt+Del", desc: "安全选项 / 解锁", icon: Terminal, tone: "text-sky-300" },
+                    { action: "lock" as SystemActionType, label: "锁定电脑", desc: "Win+L 立即锁屏", icon: Lock, tone: "text-amber-300" },
+                    { action: "show_desktop" as SystemActionType, label: "显示桌面", desc: "Win+D 最小化窗口", icon: Monitor, tone: "text-emerald-300" },
+                    { action: "taskmgr" as SystemActionType, label: "任务管理器", desc: "查看进程与资源", icon: Cpu, tone: "text-indigo-300" },
+                    { action: "repair_ime" as SystemActionType, label: "修复输入法", desc: "解决远端打字异常", icon: Keyboard, tone: "text-teal-300" },
+                  ] as const
+                ).map((item) => {
+                  const Icon = item.icon;
+                  return (
+                    <button
+                      key={item.action}
+                      type="button"
+                      disabled={busy || !state.agentConnected}
+                      onClick={() => void handleSystemAction(item.action)}
+                      className="flex flex-col items-start gap-1 rounded-xl border border-slate-600/85 bg-[#152033] px-3 py-2.5 text-left transition-colors hover:border-sky-400/70 hover:bg-slate-800 disabled:opacity-45"
+                    >
+                      <div className="flex items-center gap-1.5 text-[12px] font-bold text-white">
+                        <Icon className={`h-4 w-4 ${item.tone}`} />
+                        <span>{item.label}</span>
+                      </div>
+                      <span className="text-[10px] text-slate-400">{item.desc}</span>
+                    </button>
+                  );
+                })}
+
+                <button
+                  type="button"
+                  onClick={() => void bridge.toggleSessionFullscreen().then(applySession).catch(reportSessionError)}
+                  className="flex flex-col items-start gap-1 rounded-xl border border-sky-400/60 bg-sky-500/15 px-3 py-2.5 text-left transition-colors hover:bg-sky-500/25"
+                >
+                  <div className="flex items-center gap-1.5 text-[12px] font-bold text-sky-100">
+                    {isFullscreen ? <Minimize2 className="h-4 w-4 text-sky-300" /> : <Maximize2 className="h-4 w-4 text-sky-300" />}
+                    <span>{isFullscreen ? "退出全屏" : "切换全屏"}</span>
+                  </div>
+                  <span className="font-mono text-[10px] text-sky-200/80">{hotkeyLabel}</span>
+                </button>
+              </div>
+
               <Toggle
                 checked={state.autoLockOnDisconnect}
                 onChange={(next) => void handleAutoLock(next)}
-                label="断开后自动锁屏"
-                hint="会话结束时锁定被控端"
+                label="断开远程后自动锁定被控端"
+                hint="离开工位或退出远程时自动保护桌面隐私"
               />
-            </div>
-          </div>
 
-          {/* Section 6: remote system actions */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <SectionTitle icon={<Power className="h-3.5 w-3.5 text-amber-300" />}>远程系统操作</SectionTitle>
-            <div className="flex flex-wrap gap-1.5">
-              {SYSTEM_ACTION_ORDER.map((action) => {
-                const guarded = action === "reboot" || action === "shutdown";
-                const armed = pendingConfirm === action;
-                const disabled = busy || !state.agentConnected;
-                return (
-                  <button
-                    key={action}
-                    type="button"
-                    disabled={disabled}
-                    onClick={() => void handleSystemAction(action)}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-45 ${
-                      armed
-                        ? "border-rose-400 bg-rose-500/35 text-white"
-                        : guarded
-                          ? "border-rose-400/60 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30"
-                          : "border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700 hover:text-white"
-                    }`}
-                  >
-                    {guarded ? <Power className="h-3.5 w-3.5" /> : action === "lock" ? <Lock className="h-3.5 w-3.5" /> : <Monitor className="h-3.5 w-3.5" />}
-                    {armed ? `确认${SYSTEM_ACTION_LABELS[action]}?` : SYSTEM_ACTION_LABELS[action]}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+              {/* Guarded Power Actions + Disconnect */}
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                {(["reboot", "shutdown"] as const).map((action) => {
+                  const armed = pendingConfirm === action;
+                  const label = action === "reboot" ? "重启主机" : "关闭主机";
+                  return (
+                    <button
+                      key={action}
+                      type="button"
+                      disabled={busy || !state.agentConnected}
+                      onClick={() => void handleSystemAction(action)}
+                      className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2 text-[11px] font-bold transition-colors disabled:opacity-45 ${
+                        armed
+                          ? "border-rose-400 bg-rose-500/40 text-white"
+                          : "border-rose-400/50 bg-rose-500/15 text-rose-100 hover:bg-rose-500/25"
+                      }`}
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {armed ? `再次点击确认${label}` : label}
+                    </button>
+                  );
+                })}
 
-          {/* Stage 3: clipboard sync + file transfer */}
-          <div className="space-y-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
-            <div className="flex items-center justify-between">
-              <SectionTitle icon={<ClipboardCopy className="h-3.5 w-3.5 text-fuchsia-300" />}>
-                剪贴板与文件快传
-              </SectionTitle>
-              <span
-                className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${clipboardStatusBadge(state).className}`}
-                title={state.clipboardError || undefined}
-              >
-                {clipboardStatusBadge(state).text}
-              </span>
-            </div>
-
-            {!state.agentConnected ? (
-              <div className="rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-2.5 py-2 text-[11px] text-slate-300">
-                远控增强服务未就绪，暂不支持文件与剪贴板通道
+                <button
+                  type="button"
+                  onClick={() => void bridge.disconnectSession()}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-400/75 bg-rose-500/30 px-3 py-2 text-[11px] font-bold text-white hover:bg-rose-500/45"
+                >
+                  <Unplug className="h-3.5 w-3.5" />
+                  断开当前远程
+                </button>
               </div>
-            ) : (
-              <>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={clipboardBusy}
-                    onClick={() => void handleClipboardToggle(!state.clipboardSyncEnabled)}
-                    className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold transition-colors disabled:opacity-50 ${
-                      state.clipboardSyncEnabled
-                        ? "border-sky-400/70 bg-sky-500/20 text-sky-100"
-                        : "border-slate-600 bg-slate-800 text-slate-200 hover:text-white"
-                    }`}
-                  >
-                    <ClipboardCheck className="h-3.5 w-3.5" />
-                    双向剪贴板同步 (Ctrl+C/V)
-                  </button>
-                  <button
-                    type="button"
-                    disabled={clipboardBusy || !state.clipboardSyncEnabled}
-                    onClick={() => void handleClipboardSyncNow()}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-100 hover:bg-slate-700 hover:text-white disabled:opacity-45"
-                  >
-                    {clipboardBusy ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    )}
-                    立即同步
-                  </button>
-                </div>
+            </div>
+          )}
 
-                {state.clipboardError && (
-                  <div className="rounded-lg border border-amber-400/50 bg-amber-500/15 px-2.5 py-1.5 text-[11px] text-amber-100">
-                    {state.clipboardError}
+          {/* TAB 5: 文件 & 剪贴板 (Files & Bidirectional Clipboard) */}
+          {activeTab === "files" && (
+            <div className="space-y-2.5">
+              {!state.agentConnected ? (
+                <div className="rounded-xl border border-dashed border-slate-600 bg-slate-900/70 px-4 py-8 text-center text-[12px] text-slate-300">
+                  远控增强服务未就绪，暂不支持双向剪贴板与文件快传
+                </div>
+              ) : (
+                <>
+                  {/* Bidirectional Clipboard Bar */}
+                  <div className="flex items-center gap-2 rounded-xl border border-slate-700/90 bg-[#152033] p-2">
+                    <button
+                      type="button"
+                      disabled={clipboardBusy}
+                      onClick={() => void handleClipboardToggle(!state.clipboardSyncEnabled)}
+                      className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] font-bold transition-colors disabled:opacity-50 ${
+                        state.clipboardSyncEnabled
+                          ? "border-sky-400/75 bg-sky-500/20 text-sky-100"
+                          : "border-slate-600 bg-slate-800 text-slate-200 hover:text-white"
+                      }`}
+                    >
+                      <ClipboardCheck className="h-3.5 w-3.5" />
+                      双向剪贴板同步 (Ctrl+C/V)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={clipboardBusy || !state.clipboardSyncEnabled}
+                      onClick={() => void handleClipboardSyncNow()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-[11px] font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-45"
+                    >
+                      {clipboardBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : <ClipboardCopy className="h-3 w-3" />}
+                      立即同步
+                    </button>
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${clipboardStatusBadge(state).className}`}
+                      title={state.clipboardError || undefined}
+                    >
+                      {clipboardStatusBadge(state).text}
+                    </span>
                   </div>
-                )}
 
-                {state.transfers.length > 0 && (
-                  <div className="max-h-32 space-y-1.5 overflow-y-auto">
-                    {state.transfers.map((task) => (
-                      <TransferRow key={task.id} task={task} />
-                    ))}
+                  {/* Direct Embedded Remote File Browser */}
+                  <div className="rounded-xl border border-slate-700/90 bg-[#152033] p-2.5">
+                    <FileBrowser bridge={bridge} notifyError={(msg) => showBanner(false, msg)} />
                   </div>
-                )}
 
-                <div className="flex flex-wrap gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void bridge
-                        .pickAndUploadSessionFiles()
-                        .then((tasks) => {
-                          if (tasks.length > 0) showBanner(true, `已上传 ${tasks.length} 个文件`);
-                        })
-                        .catch((err) => showBanner(false, err instanceof Error ? err.message : String(err)))
-                    }
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-slate-100 hover:bg-slate-700 hover:text-white"
-                  >
-                    <Upload className="h-3.5 w-3.5" /> 选择文件上传
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFileDrawerOpen((open) => !open)}
-                    className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-semibold ${
-                      fileDrawerOpen
-                        ? "border-sky-400/70 bg-sky-500/20 text-sky-100"
-                        : "border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700 hover:text-white"
-                    }`}
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    {fileDrawerOpen ? "收起文件管理" : "展开文件管理"}
-                  </button>
-                </div>
+                  {state.transfers.length > 0 && (
+                    <div className="max-h-24 space-y-1.5 overflow-y-auto">
+                      {state.transfers.map((task) => (
+                        <TransferRow key={task.id} task={task} />
+                      ))}
+                    </div>
+                  )}
 
-                {fileDrawerOpen && <FileBrowser bridge={bridge} notifyError={(msg) => showBanner(false, msg)} />}
-
-                <div className="rounded-lg border border-dashed border-slate-600 bg-slate-900/70 px-2.5 py-1.5 text-[11px] text-slate-300">
-                  直接拖放文件到悬浮条即可上传；超过 50 MiB 的剪贴板文件请使用上方文件管理。
-                </div>
-              </>
-            )}
-          </div>
+                  <div className="rounded-lg border border-dashed border-slate-600/80 bg-slate-900/70 px-2.5 py-1.5 text-[10px] text-slate-300">
+                    提示：直接将本机文件拖放到悬浮栏任意位置即可高速秒传到被控端 SilkWarpRecv 目录。
+                  </div>
+                </>
+              )}
+            </div>
+          )}
         </div>
 
-        {state.liveMetrics && (
-          <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-700/90 bg-[#131e33] px-3 py-1.5 text-[11px]">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold ${
-                  state.liveMetrics.softwareDecoder
-                    ? "border-rose-400/60 bg-rose-500/20 text-rose-100"
-                    : "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
-                }`}
-                title={
-                  state.liveMetrics.softwareDecoder
-                    ? "当前解码回退到了 CPU 软解，建议在上方切换为 H.265 或 H.264 编码器以恢复 GPU 硬件解码"
-                    : "已启用 GPU 硬件加速解码"
-                }
-              >
-                <Cpu className="h-3 w-3" />
-                {state.liveMetrics.decoderName || (state.liveMetrics.softwareDecoder ? "软件解码" : "硬件解码")}
-              </span>
-              {state.liveMetrics.activeCodec && (
-                <span className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-slate-100">
-                  {state.liveMetrics.activeCodec}
+        {/* Compact Bottom Live Telemetry Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-700/90 bg-[#0c1322] px-3 py-1.5 text-[10px] text-slate-300">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {state.liveMetrics ? (
+              <>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold ${
+                    state.liveMetrics.softwareDecoder
+                      ? "border-rose-400/60 bg-rose-500/20 text-rose-100"
+                      : "border-emerald-400/50 bg-emerald-500/20 text-emerald-100"
+                  }`}
+                >
+                  <Cpu className="h-3 w-3" />
+                  {state.liveMetrics.decoderName || (state.liveMetrics.softwareDecoder ? "软解" : "硬解")}
                 </span>
-              )}
-              {state.liveMetrics.packetSize ? (
-                <span className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 font-mono text-slate-200">
-                  MTU {state.liveMetrics.packetSize}B
+                {state.liveMetrics.packetSize ? (
+                  <span className="rounded border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 font-mono text-slate-200">
+                    MTU {state.liveMetrics.packetSize}B
+                  </span>
+                ) : null}
+                <span className="rounded border border-slate-700 bg-slate-800/90 px-1.5 py-0.5 text-slate-200">
+                  {state.liveMetrics.vsyncPacing ? "VSync平滑" : "零排队直出"}
                 </span>
-              ) : null}
-              <span className="rounded border border-slate-600 bg-slate-800 px-1.5 py-0.5 text-slate-200">
-                {state.liveMetrics.vsyncPacing ? "VSync 平滑" : "低延迟直出"}
-              </span>
-            </div>
-            {state.liveMetrics.networkWarnings > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/60 bg-amber-500/20 px-2 py-0.5 font-semibold text-amber-100">
-                <AlertTriangle className="h-3 w-3" />
-                链路抖动 ×{state.liveMetrics.networkWarnings}
+                {state.liveMetrics.networkWarnings > 0 && (
+                  <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-400/60 bg-amber-500/20 px-1.5 py-0.5 font-semibold text-amber-100">
+                    <AlertTriangle className="h-2.5 w-2.5" /> ×{state.liveMetrics.networkWarnings}
+                  </span>
+                )}
+              </>
+            ) : (
+              <span className="inline-flex items-center gap-1 font-semibold text-slate-300">
+                {preset.lowLatency ? <Zap className="h-3 w-3 text-amber-300" /> : <MonitorOff className="h-3 w-3" />}
+                {preset.lowLatency ? "低延迟直出" : "平滑缓冲"}
               </span>
             )}
           </div>
-        )}
-
-        <div className="flex items-center justify-between border-t border-slate-700/90 bg-[#0d1525] px-3 py-1.5 text-[11px] text-slate-300">
-          <span className="inline-flex items-center gap-1 font-mono text-slate-200">
+          <span className="inline-flex items-center gap-1 font-mono text-slate-200 tabular-nums">
             <Radio className="h-3 w-3 text-sky-400" />
-            {state.resolvedApp === "Virtual Display" ? "扩展虚拟屏" : "物理桌面"} ·{" "}
+            {state.resolvedApp === "Virtual Display" ? "虚拟屏" : "物理屏"} ·{" "}
             {state.effectivePreset.resolution.replace("x", "×")} · {state.effectivePreset.fps}FPS ·{" "}
             {state.effectivePreset.bitrateMbps}M · {state.effectivePreset.codec.toUpperCase()}
             {state.effectivePreset.yuv444 ? " 4:4:4" : ""}
-          </span>
-          <span className="inline-flex items-center gap-1 font-semibold text-slate-200">
-            {preset.lowLatency ? <Zap className="h-3 w-3 text-amber-300" /> : <MonitorOff className="h-3 w-3" />}
-            {preset.lowLatency ? "低延迟开" : "低延迟关"}
           </span>
         </div>
       </div>

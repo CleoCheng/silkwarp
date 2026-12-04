@@ -217,6 +217,21 @@ export class StreamSessionManager {
     return this.active;
   }
 
+  getLocalDisplayRefreshHz(): number | null {
+    return this.getClientDisplayRefreshHz(this.active?.windowRect ?? null);
+  }
+
+  recallFloatingBar(): void {
+    if (!this.active) return;
+    const bar = this.ensureFloatingBar();
+    if (bar.getMode() === "hidden") {
+      bar.setMode("bar");
+      this.active.floatingMode = "bar";
+    }
+    bar.ensureVisibleOnTop();
+    this.broadcast();
+  }
+
   private runLifecycle<T>(task: () => Promise<T>): Promise<T> {
     const run = this.lifecycle.then(task, task);
     this.lifecycle = run.then(
@@ -1031,28 +1046,6 @@ export class StreamSessionManager {
     }
 
     const basePreset = normalizeStreamPreset(this.store.get().preset);
-    let appEntries: ApolloAppEntry[] = options?.prefetchedAppEntries ?? [];
-    if (appEntries.length > 0) {
-      this.availableAppEntriesCache.set(device.mesh_ip, {
-        entries: appEntries,
-        expiresAt: Date.now() + APPLIST_CACHE_TTL_MS,
-      });
-    } else if (options?.prefetchedApps && options.prefetchedApps.length > 0) {
-      appEntries = options.prefetchedApps.map((title) => ({ title, id: 0 }));
-    } else {
-      appEntries = await this.getOrFetchAvailableAppEntries(device.mesh_ip, device.apollo_port || 47984);
-    }
-    const availableApps = appEntries.map((entry) => entry.title);
-    if (generation !== this.generation) {
-      throw new Error("连接请求已被更新的会话取代。");
-    }
-
-    const tunnelProto =
-      options?.linkQuality?.tunnel && options.linkQuality.tunnel !== "-" ? options.linkQuality.tunnel : "";
-    const lossPercent = options?.linkQuality?.lossPercent ?? null;
-
-    let effectiveRouteType = routeType;
-    let effectiveLatencyMs = latencyMs;
     const candidateLanIps =
       Array.isArray(agentContext?.lanIps) && agentContext.lanIps.length > 0
         ? agentContext.lanIps
@@ -1069,39 +1062,65 @@ export class StreamSessionManager {
     }
 
     const prefetchedDirect = options?.prefetchedDirectTarget;
-    if (
+    const canUsePrefetchedDirect = Boolean(
       prefetchedDirect &&
-      prefetchedDirect.ip &&
-      !(prefetchedDirect.routeType === "ipv6_direct" && options?.antiUdpQos)
-    ) {
+        prefetchedDirect.ip &&
+        !(prefetchedDirect.routeType === "ipv6_direct" && options?.antiUdpQos),
+    );
+    const shouldProbeDirect =
+      !canUsePrefetchedDirect &&
+      (candidateLanIps.length > 0 || (!options?.antiUdpQos && candidateIpv6Ips.length > 0));
+
+    let prefetchedEntries: ApolloAppEntry[] = options?.prefetchedAppEntries ?? [];
+    if (prefetchedEntries.length > 0) {
+      this.availableAppEntriesCache.set(device.mesh_ip, {
+        entries: prefetchedEntries,
+        expiresAt: Date.now() + APPLIST_CACHE_TTL_MS,
+      });
+    } else if (options?.prefetchedApps && options.prefetchedApps.length > 0) {
+      prefetchedEntries = options.prefetchedApps.map((title) => ({ title, id: 0 }));
+    }
+
+    // Run Apollo app-list discovery and direct LAN/IPv6 bypass probing in parallel
+    // so cold connects never pay both network round-trips sequentially.
+    const [appEntries, directLan, directV6] = await Promise.all([
+      prefetchedEntries.length > 0
+        ? Promise.resolve(prefetchedEntries)
+        : this.getOrFetchAvailableAppEntries(device.mesh_ip, device.apollo_port || 47984),
+      shouldProbeDirect && candidateLanIps.length > 0
+        ? this.probeDirectLanIp(
+            candidateLanIps,
+            device.apollo_port || 47984,
+            options?.meshCidr || "10.144.0.0/24",
+          )
+        : Promise.resolve(null),
+      shouldProbeDirect && !options?.antiUdpQos && candidateIpv6Ips.length > 0
+        ? this.probeDirectIpv6(candidateIpv6Ips, device.apollo_port || 47984)
+        : Promise.resolve(null),
+    ]);
+    const availableApps = appEntries.map((entry) => entry.title);
+    if (generation !== this.generation) {
+      throw new Error("连接请求已被更新的会话取代。");
+    }
+
+    const tunnelProto =
+      options?.linkQuality?.tunnel && options.linkQuality.tunnel !== "-" ? options.linkQuality.tunnel : "";
+    const lossPercent = options?.linkQuality?.lossPercent ?? null;
+
+    let effectiveRouteType = routeType;
+    let effectiveLatencyMs = latencyMs;
+    if (canUsePrefetchedDirect && prefetchedDirect) {
       this.streamHostIp = prefetchedDirect.ip;
       effectiveRouteType = prefetchedDirect.routeType;
       effectiveLatencyMs = prefetchedDirect.latencyMs;
-    } else if (candidateLanIps.length > 0 || (!options?.antiUdpQos && candidateIpv6Ips.length > 0)) {
-      const [directLan, directV6] = await Promise.all([
-        candidateLanIps.length > 0
-          ? this.probeDirectLanIp(
-              candidateLanIps,
-              device.apollo_port || 47984,
-              options?.meshCidr || "10.144.0.0/24",
-            )
-          : Promise.resolve(null),
-        !options?.antiUdpQos && candidateIpv6Ips.length > 0
-          ? this.probeDirectIpv6(candidateIpv6Ips, device.apollo_port || 47984)
-          : Promise.resolve(null),
-      ]);
-      if (generation !== this.generation) {
-        throw new Error("连接请求已被更新的会话取代。");
-      }
-      if (directLan) {
-        this.streamHostIp = directLan.ip;
-        effectiveRouteType = "lan_direct";
-        effectiveLatencyMs = directLan.latencyMs;
-      } else if (directV6) {
-        this.streamHostIp = directV6.ip;
-        effectiveRouteType = "ipv6_direct";
-        effectiveLatencyMs = directV6.latencyMs;
-      }
+    } else if (directLan) {
+      this.streamHostIp = directLan.ip;
+      effectiveRouteType = "lan_direct";
+      effectiveLatencyMs = directLan.latencyMs;
+    } else if (directV6) {
+      this.streamHostIp = directV6.ip;
+      effectiveRouteType = "ipv6_direct";
+      effectiveLatencyMs = directV6.latencyMs;
     }
 
     const clientSize = this.getClientDisplaySize(null);

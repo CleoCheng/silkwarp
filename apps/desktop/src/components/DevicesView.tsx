@@ -19,7 +19,10 @@ import {
   MousePointer2,
   Power,
   RefreshCw,
+  Search,
   SlidersHorizontal,
+  Sparkles,
+  Star,
   Trash2,
   Upload,
   Wifi,
@@ -27,6 +30,12 @@ import {
   X,
 } from "lucide-react";
 import { getBridge } from "../bridge";
+import {
+  QUALITY_PROFILES,
+  applyQualityProfile,
+  detectQualityProfile,
+  type QualityProfileId,
+} from "../../electron/services/streamOptions";
 import type {
   ConnectDeviceResult,
   ConnectProgressEvent,
@@ -118,13 +127,26 @@ interface DevicesViewProps {
   notify: (msg: string) => void;
 }
 
-const QUICK_PRESETS: Array<{ label: string; preset: Pick<StreamPreset, "resolution" | "fps" | "bitrateMbps"> }> = [
-  { label: "流畅 · 1080P60", preset: { resolution: "1920x1080", fps: 60, bitrateMbps: 15 } },
-  { label: "均衡 · 2K60", preset: { resolution: "2560x1440", fps: 60, bitrateMbps: 20 } },
-  { label: "高刷 · 2K120", preset: { resolution: "2560x1440", fps: 120, bitrateMbps: 35 } },
-  { label: "丝滑 · 2K144", preset: { resolution: "2560x1440", fps: 144, bitrateMbps: 40 } },
-  { label: "原画 · 4K60", preset: { resolution: "3840x2160", fps: 60, bitrateMbps: 60 } },
-];
+const PINNED_STORAGE_KEY = "silkwarp.pinnedDevices.v1";
+
+function loadPinnedIds(): string[] {
+  try {
+    const raw = window.localStorage.getItem(PINNED_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+function savePinnedIds(ids: string[]): void {
+  try {
+    window.localStorage.setItem(PINNED_STORAGE_KEY, JSON.stringify(ids));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 /**
  * `dragenter`/`dragover` expose the payload only through `types`; `files` is
@@ -167,7 +189,12 @@ export function DevicesView({
 
   const bridge = useMemo(() => getBridge(), []);
   const [localDisplayRes, setLocalDisplayRes] = useState("");
+  const [localDisplayRefreshHz, setLocalDisplayRefreshHz] = useState<number | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [pinnedIds, setPinnedIds] = useState<string[]>(() => loadPinnedIds());
   const [connectProgress, setConnectProgress] = useState<ConnectProgressEvent | null>(null);
+  const [connectStartedAt, setConnectStartedAt] = useState<number>(0);
+  const [connectElapsedMs, setConnectElapsedMs] = useState<number>(0);
   const [connectOverlayHidden, setConnectOverlayHidden] = useState(false);
   const [transferDevice, setTransferDevice] = useState<DeviceInfo | null>(null);
   const [transferToken, setTransferToken] = useState("");
@@ -256,13 +283,37 @@ export function DevicesView({
 
   useEffect(() => {
     void bridge.getLocalDisplayResolution().then(setLocalDisplayRes).catch(() => {});
+    void bridge.getLocalDisplayRefreshHz().then(setLocalDisplayRefreshHz).catch(() => {});
     return bridge.onConnectProgress((ev) => {
       if (ev && ev.step <= 1) {
         setConnectOverlayHidden(false);
+        setConnectStartedAt(Date.now());
+        setConnectElapsedMs(0);
+      } else if (!ev) {
+        setConnectStartedAt(0);
+        setConnectElapsedMs(0);
       }
       setConnectProgress(ev);
     });
   }, [bridge]);
+
+  useEffect(() => {
+    if (!connectProgress || !connectStartedAt) return;
+    const timer = window.setInterval(() => {
+      setConnectElapsedMs(Math.max(0, Date.now() - connectStartedAt));
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [connectProgress, connectStartedAt]);
+
+  function togglePinDevice(deviceId: string) {
+    setPinnedIds((prev) => {
+      const next = prev.includes(deviceId)
+        ? prev.filter((id) => id !== deviceId)
+        : [deviceId, ...prev];
+      savePinnedIds(next);
+      return next;
+    });
+  }
 
   useEffect(() => {
     return () => {
@@ -339,6 +390,8 @@ export function DevicesView({
     setConnectingId(d.id);
     if (mode === "connect" || mode === "stream") {
       setConnectOverlayHidden(false);
+      setConnectStartedAt(Date.now());
+      setConnectElapsedMs(0);
       setConnectProgress({
         deviceId: d.id,
         deviceName: d.name,
@@ -633,62 +686,108 @@ export function DevicesView({
   }
 
   const onlineCount = useMemo(() => devices.filter((d) => d.online).length, [devices]);
+  const activeQualityProfile = useMemo(() => detectQualityProfile(preset), [preset]);
+  const activeQualityMeta = useMemo(
+    () => QUALITY_PROFILES.find((p) => p.id === activeQualityProfile) ?? null,
+    [activeQualityProfile],
+  );
+
+  const visibleDevices = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? devices.filter((d) =>
+          [d.name, d.owner_username, d.mesh_ip, d.gpu]
+            .filter(Boolean)
+            .some((field) => field.toLowerCase().includes(q)),
+        )
+      : devices;
+
+    const pinnedSet = new Set(pinnedIds);
+    return [...filtered].sort((a, b) => {
+      const aSelf = a.id === selfDeviceId ? 1 : 0;
+      const bSelf = b.id === selfDeviceId ? 1 : 0;
+      if (aSelf !== bSelf) return aSelf - bSelf;
+      const aPin = pinnedSet.has(a.id) ? 0 : 1;
+      const bPin = pinnedSet.has(b.id) ? 0 : 1;
+      if (aPin !== bPin) return aPin - bPin;
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.name.localeCompare(b.name, "zh-CN");
+    });
+  }, [devices, searchQuery, pinnedIds, selfDeviceId]);
+
   const presetSummaryLabel = useMemo(() => {
-    const resLabel =
-      preset.resolutionMode === "follow_client"
-        ? "跟随主控"
-        : preset.resolutionMode === "follow_host"
-          ? "跟随被控"
-          : preset.resolution === "3840x2160"
-            ? "4K"
-            : preset.resolution === "2560x1440"
-              ? "2K"
-              : preset.resolution === "1920x1080"
-                ? "1080P"
-                : preset.resolution.replace("x", "×");
+    const profileName = activeQualityMeta ? activeQualityMeta.label : "自定义画质";
     const modeLabel =
       preset.displayMode === "windowed"
         ? "窗口"
         : preset.displayMode === "borderless"
           ? "无边框全屏"
           : "独占全屏";
-    return `${resLabel} · ${preset.fps}FPS · ${modeLabel}`;
-  }, [preset.resolutionMode, preset.resolution, preset.fps, preset.displayMode]);
+    return `${profileName} · ${preset.fps}Hz · ${modeLabel}`;
+  }, [activeQualityMeta, preset.fps, preset.displayMode]);
+
+  function applyProfile(profileId: QualityProfileId) {
+    updatePresetSafe(applyQualityProfile(preset, profileId, localDisplayRefreshHz));
+  }
 
   function shortRouteTag(d: DeviceInfo): { text: string; tone: string } {
-    if (!d.online) return { text: "离线", tone: "bg-slate-900/80 text-slate-400 border-white/10" };
+    if (!d.online) return { text: "离线", tone: "bg-slate-900/85 text-slate-400 border-white/10" };
     const r = (d.route_type || "").toLowerCase();
     const lat = d.latency_ms != null ? ` ${Math.round(d.latency_ms)}ms` : "";
-    if (r === "lan_direct") return { text: `局域网${lat}`, tone: "bg-emerald-500/20 text-emerald-200 border-emerald-400/40" };
-    if (r === "ipv6_direct") return { text: `IPv6${lat}`, tone: "bg-sky-500/20 text-sky-200 border-sky-400/40" };
-    if (r === "p2p") return { text: `直连${lat}`, tone: "bg-emerald-500/20 text-emerald-200 border-emerald-400/40" };
-    if (r.startsWith("relay")) return { text: `中继${lat}`, tone: "bg-amber-500/20 text-amber-200 border-amber-400/40" };
+    if (r === "lan_direct") return { text: `局域网直连${lat}`, tone: "bg-emerald-500/20 text-emerald-200 border-emerald-400/45" };
+    if (r === "ipv6_direct") return { text: `IPv6 直连${lat}`, tone: "bg-sky-500/20 text-sky-200 border-sky-400/45" };
+    if (r === "p2p") return { text: `极速直连${lat}`, tone: "bg-emerald-500/20 text-emerald-200 border-emerald-400/45" };
+    if (r.startsWith("relay")) return { text: `私有中继${lat}`, tone: "bg-amber-500/20 text-amber-200 border-amber-400/45" };
     return { text: d.apollo_ready ? `在线${lat}` : "准备中", tone: "bg-sky-500/15 text-sky-200 border-sky-400/35" };
   }
 
   return (
     <div className="space-y-4">
-      {/* Minimal UU-style Header + Collapsible Preferences */}
-      <div className="rounded-2xl border border-edge bg-panel px-4 py-3 space-y-3">
+      {/* UU-Remote-Style Clean Header + 1-Click Quality Profile Drawer */}
+      <div className="rounded-2xl border border-edge/90 bg-panel px-4 py-3.5 space-y-3.5 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <h2 className="text-base font-bold text-slate-50">我的设备</h2>
-            <span className="rounded-full border border-edge bg-obsidian/70 px-2.5 py-0.5 text-[11px] font-medium text-slate-300">
+            <h2 className="text-base font-bold text-slate-50 tracking-tight">我的设备</h2>
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300 tabular-nums">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
               {onlineCount} / {devices.length} 台在线
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {devices.length >= 3 && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索设备名 / IP..."
+                  className="w-44 rounded-xl border border-edge bg-obsidian/80 pl-8 pr-7 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/60"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    aria-label="清空搜索"
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               aria-expanded={showPresetDrawer}
               onClick={() => setShowPresetDrawer((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60 ${
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors ${
                 showPresetDrawer
-                  ? "border-sky-500/50 bg-sky-500/15 text-sky-200"
-                  : "border-edge bg-panelHover text-slate-200 hover:border-sky-500/40"
+                  ? "border-sky-400/60 bg-sky-500/15 text-sky-200"
+                  : "border-edge bg-panelHover text-slate-200 hover:border-sky-500/45"
               }`}
-              title="展开/收起画质、分辨率、显示模式与光标偏好"
+              title="展开/收起画质档位、分辨率、帧率、显示模式与键鼠偏好"
             >
               <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
               <span>{presetSummaryLabel}</span>
@@ -697,7 +796,7 @@ export function DevicesView({
             <button
               type="button"
               onClick={() => void onRefresh().catch((err) => notify(err instanceof Error ? err.message : String(err)))}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-edge bg-panelHover px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 transition-colors shrink-0 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-edge bg-panelHover px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-sky-500/50 transition-colors shrink-0 whitespace-nowrap"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               刷新
@@ -706,86 +805,66 @@ export function DevicesView({
         </div>
 
         {showPresetDrawer && (
-          <div className="space-y-3 pt-3 border-t border-edge/60">
-            <div className="flex flex-wrap items-center gap-2">
-              {QUICK_PRESETS.map((q) => {
-                const active =
-                  preset.resolutionMode === "fixed" &&
-                  preset.resolution === q.preset.resolution &&
-                  preset.fps === q.preset.fps &&
-                  preset.bitrateMbps === q.preset.bitrateMbps;
-                return (
-                  <button
-                    key={q.label}
-                    type="button"
-                    onClick={() => updatePresetSafe({ ...preset, ...q.preset, resolutionMode: "fixed" })}
-                    className={`rounded-xl px-3 py-1.5 text-xs font-semibold border transition-colors ${
-                      active
-                        ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
-                        : "border-edge bg-panelHover text-slate-300 hover:text-white"
-                    }`}
-                  >
-                    {q.label}
-                  </button>
-                );
-              })}
-
-              <select
-                aria-label="编码器"
-                value={preset.codec}
-                onChange={(e) => updatePresetSafe({ ...preset, codec: e.target.value as StreamPreset["codec"] })}
-                className="rounded-xl border border-edge bg-panelHover px-2.5 py-1.5 text-xs text-slate-200"
-              >
-                <option value="hevc">H.265 (推荐)</option>
-                <option value="av1">AV1 (新显卡)</option>
-                <option value="h264">H.264 (兼容)</option>
-              </select>
-
-              <label className="inline-flex items-center gap-1.5 ml-1 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={preset.muteHostAudio}
-                  onChange={(e) => updatePresetSafe({ ...preset, muteHostAudio: e.target.checked })}
-                  className="rounded border-edge bg-panelHover text-sky-400"
-                />
-                被控端静音
-              </label>
-
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer whitespace-nowrap">
-                <input
-                  type="checkbox"
-                  checked={preset.lowLatency}
-                  onChange={(e) => updatePresetSafe({ ...preset, lowLatency: e.target.checked })}
-                  className="rounded border-edge bg-panelHover text-sky-400"
-                />
-                极速低延迟
-              </label>
-
-              <label
-                className="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer whitespace-nowrap"
-                title="开启后远程时显示本地硬件光标，网络波动丢包时鼠标依然顺滑移动不卡死"
-              >
-                <input
-                  type="checkbox"
-                  checked={preset.localCursor !== false}
-                  onChange={(e) => updatePresetSafe({ ...preset, localCursor: e.target.checked })}
-                  className="rounded border-edge bg-panelHover text-sky-400"
-                />
-                本地光标防卡顿
-              </label>
+          <div className="space-y-3.5 pt-3.5 border-t border-edge/70">
+            {/* 4 UU-Style 1-Click Quality Profile Cards */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="inline-flex items-center gap-1 font-semibold text-slate-300">
+                  <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                  一键画质档位
+                </span>
+                <span className="text-slate-500">
+                  {localDisplayRes ? `本机屏幕 ${localDisplayRes.replace("x", "×")}` : "自动匹配本机屏幕"}
+                  {localDisplayRefreshHz ? ` · ${localDisplayRefreshHz}Hz` : ""}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                {QUALITY_PROFILES.map((profile) => {
+                  const active = activeQualityProfile === profile.id;
+                  return (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      onClick={() => applyProfile(profile.id)}
+                      className={`text-left rounded-xl border px-3 py-2.5 transition-all duration-150 ${
+                        active
+                          ? "border-sky-400/70 bg-sky-500/15 shadow-sm shadow-sky-500/10"
+                          : "border-edge bg-obsidian/65 hover:border-slate-500 hover:bg-panelHover/80"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className={`text-xs font-bold ${active ? "text-sky-200" : "text-slate-100"}`}>
+                          {profile.label}
+                        </span>
+                        <span
+                          className={`rounded-full px-1.5 py-px text-[9px] font-semibold ${
+                            active
+                              ? "bg-sky-400/25 text-sky-200"
+                              : "bg-slate-800 text-slate-400"
+                          }`}
+                        >
+                          {profile.badge}
+                        </span>
+                      </div>
+                      <div className="mt-1 text-[10px] font-mono text-slate-400 truncate">{profile.subtitle}</div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px]">
+            {/* Fine-Tuning Controls */}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2.5 text-[11px] pt-1">
               <div className="flex items-center gap-1.5">
                 <span className="text-slate-500">分辨率策略</span>
-                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                <div className="flex rounded-lg border border-edge bg-obsidian/75 p-0.5">
                   {([
                     {
                       value: "follow_client" as ResolutionMode,
-                      label: localDisplayRes ? `跟随主控端 (${localDisplayRes.replace("x", "×")})` : "跟随主控端",
+                      label: localDisplayRes ? `跟随主控 (${localDisplayRes.replace("x", "×")})` : "跟随主控",
                     },
-                    { value: "follow_host" as ResolutionMode, label: "跟随被控端" },
-                    { value: "fixed" as ResolutionMode, label: "固定分辨率" },
+                    { value: "follow_host" as ResolutionMode, label: "跟随被控" },
+                    { value: "fixed" as ResolutionMode, label: "固定" },
                   ]).map((m) => {
                     const selected =
                       m.value === "fixed"
@@ -814,7 +893,7 @@ export function DevicesView({
                         }}
                         className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
                           selected
-                            ? "bg-sky-500/20 text-sky-300"
+                            ? "bg-sky-500/20 text-sky-200"
                             : "text-slate-400 hover:text-slate-100"
                         }`}
                       >
@@ -826,8 +905,43 @@ export function DevicesView({
               </div>
 
               <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">帧率</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/75 p-0.5">
+                  {([60, 120, 144] as const).map((fpsVal) => (
+                    <button
+                      key={fpsVal}
+                      type="button"
+                      onClick={() => updatePresetSafe({ ...preset, fps: fpsVal })}
+                      className={`rounded-md px-2 py-0.5 font-mono font-semibold transition-colors ${
+                        preset.fps === fpsVal
+                          ? "bg-sky-500/20 text-sky-200"
+                          : "text-slate-400 hover:text-slate-100"
+                      }`}
+                    >
+                      {fpsVal}Hz
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-slate-500">码率</span>
+                <input
+                  type="range"
+                  min={4}
+                  max={80}
+                  step={1}
+                  aria-label="目标码率"
+                  value={preset.bitrateMbps}
+                  onChange={(e) => updatePresetSafe({ ...preset, bitrateMbps: Number(e.target.value) })}
+                  className="w-24 accent-sky-400 cursor-pointer"
+                />
+                <span className="font-mono font-semibold text-sky-200 w-10 tabular-nums">{preset.bitrateMbps}M</span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
                 <span className="text-slate-500">显示模式</span>
-                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                <div className="flex rounded-lg border border-edge bg-obsidian/75 p-0.5">
                   {([
                     { value: "windowed", label: "窗口" },
                     { value: "borderless", label: "无边框全屏" },
@@ -839,7 +953,7 @@ export function DevicesView({
                       onClick={() => updatePresetSafe({ ...preset, displayMode: m.value })}
                       className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
                         preset.displayMode === m.value
-                          ? "bg-sky-500/20 text-sky-300"
+                          ? "bg-sky-500/20 text-sky-200"
                           : "text-slate-400 hover:text-slate-100"
                       }`}
                     >
@@ -850,8 +964,8 @@ export function DevicesView({
               </div>
 
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-500">屏幕模式</span>
-                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                <span className="text-slate-500">屏幕</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/75 p-0.5">
                   {([
                     { value: "Virtual Display", label: "隐私扩展屏" },
                     { value: "Desktop", label: "同步物理屏" },
@@ -862,7 +976,7 @@ export function DevicesView({
                       onClick={() => updatePresetSafe({ ...preset, streamApp: m.value })}
                       className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
                         preset.streamApp === m.value
-                          ? "bg-sky-500/20 text-sky-300"
+                          ? "bg-sky-500/20 text-sky-200"
                           : "text-slate-400 hover:text-slate-100"
                       }`}
                     >
@@ -873,8 +987,8 @@ export function DevicesView({
               </div>
 
               <div className="flex items-center gap-1.5">
-                <span className="text-slate-500">鼠标模式</span>
-                <div className="flex rounded-lg border border-edge bg-obsidian/70 p-0.5">
+                <span className="text-slate-500">鼠标</span>
+                <div className="flex rounded-lg border border-edge bg-obsidian/75 p-0.5">
                   {([
                     { value: true, label: "桌面绝对" },
                     { value: false, label: "极速原生" },
@@ -885,7 +999,7 @@ export function DevicesView({
                       onClick={() => updatePresetSafe({ ...preset, absoluteMouse: m.value })}
                       className={`rounded-md px-2 py-0.5 font-semibold transition-colors ${
                         preset.absoluteMouse === m.value
-                          ? "bg-sky-500/20 text-sky-300"
+                          ? "bg-sky-500/20 text-sky-200"
                           : "text-slate-400 hover:text-slate-100"
                       }`}
                     >
@@ -894,49 +1008,139 @@ export function DevicesView({
                   ))}
                 </div>
               </div>
+
+              <select
+                aria-label="视频编码器"
+                value={preset.codec}
+                onChange={(e) => updatePresetSafe({ ...preset, codec: e.target.value as StreamPreset["codec"] })}
+                className="rounded-lg border border-edge bg-obsidian/75 px-2 py-1 text-[11px] font-medium text-slate-200"
+              >
+                <option value="hevc">H.265 (推荐)</option>
+                <option value="av1">AV1 (新显卡)</option>
+                <option value="h264">H.264 (兼容)</option>
+              </select>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-2 border-t border-edge/50 text-[11px] text-slate-300">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={preset.muteHostAudio}
+                  onChange={(e) => updatePresetSafe({ ...preset, muteHostAudio: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                被控端静音
+              </label>
+
+              <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={preset.lowLatency}
+                  onChange={(e) => updatePresetSafe({ ...preset, lowLatency: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                极速低延迟直出
+              </label>
+
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                title="关闭色度压缩，代码、文档与设计稿文字更锐利（需被控端显卡支持）"
+              >
+                <input
+                  type="checkbox"
+                  checked={preset.yuv444 === true}
+                  onChange={(e) => updatePresetSafe({ ...preset, yuv444: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                真彩 4:4:4
+              </label>
+
+              <label
+                className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap text-slate-400"
+                title="默认关闭以彻底消除鼠标双光标拖影；仅在极差弱网环境下临时应急开启"
+              >
+                <input
+                  type="checkbox"
+                  checked={preset.localCursor === true}
+                  onChange={(e) => updatePresetSafe({ ...preset, localCursor: e.target.checked })}
+                  className="rounded border-edge bg-panelHover text-sky-400"
+                />
+                弱网双光标兜底（可能产生拖影）
+              </label>
             </div>
           </div>
         )}
       </div>
 
-      {/* Minimalist UU-style Device Grid */}
-      {devices.length === 0 ? (
+      {/* Refined UU-Remote Device Grid */}
+      {visibleDevices.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-edge bg-panel/60 p-12 text-center text-sm text-slate-400">
-          暂无可见设备。在另一台电脑安装 SilkWarp 并登录同一个账号，即可自动出现在此处。
+          {searchQuery
+            ? `未找到匹配「${searchQuery}」的设备。`
+            : "暂无可见设备。在另一台电脑安装 SilkWarp 并登录同一个账号，即可自动出现在此处。"}
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 2xl:grid-cols-3 gap-4">
-          {devices.map((d) => {
+          {visibleDevices.map((d) => {
             const isSelf = d.id === selfDeviceId;
+            const isPinned = pinnedIds.includes(d.id);
             const isBusy = connectingId === d.id;
             const routeTag = shortRouteTag(d);
             const thumb = thumbnails[d.id];
+            const lastQuality = streamQuality?.[d.id];
 
             return (
               <article
                 key={d.id}
-                className="min-w-0 rounded-2xl border border-edge bg-panel overflow-hidden flex flex-col justify-between hover:border-slate-600 transition-colors"
+                onMouseEnter={() => {
+                  if (!isSelf && d.online && d.apollo_ready) {
+                    void bridge.prewarmDevice(d).catch(() => {});
+                  }
+                }}
+                className={`min-w-0 rounded-2xl border bg-panel overflow-hidden flex flex-col justify-between transition-all duration-150 ${
+                  isPinned && !isSelf
+                    ? "border-sky-500/40 shadow-sm shadow-sky-500/10 hover:border-sky-400/60"
+                    : "border-edge/90 hover:border-slate-500/80"
+                }`}
               >
-                {/* Clean Desktop Preview Canvas */}
+                {/* Crisp 16:9 Desktop Preview Hero */}
                 {isSelf ? (
-                  <div className="relative h-32 w-full bg-gradient-to-br from-slate-900 via-obsidian to-slate-900/80 border-b border-edge/60 flex flex-col items-center justify-center gap-1 px-3">
-                    <Monitor className="w-6 h-6 text-sky-400/75" />
-                    <span className="text-xs font-semibold text-slate-300">当前本机</span>
+                  <div className="relative h-36 w-full bg-gradient-to-br from-[#0e1729] via-obsidian to-[#0b1220] border-b border-edge/60 flex flex-col items-center justify-center gap-1.5 px-3">
+                    <div className="h-9 w-9 rounded-xl border border-sky-500/25 bg-sky-500/10 flex items-center justify-center">
+                      <Monitor className="w-5 h-5 text-sky-400" />
+                    </div>
+                    <span className="text-xs font-semibold text-slate-200">当前本机</span>
                     <span className="text-[10px] text-slate-500">
                       {d.apollo_ready ? "受控高清通道已就绪" : "可在「本机受控」查看状态"}
                     </span>
                   </div>
                 ) : !d.online ? (
-                  <div className="relative h-32 w-full bg-obsidian/75 border-b border-edge/50 flex flex-col items-center justify-center gap-1 px-3">
+                  <div className="relative h-36 w-full bg-obsidian/80 border-b border-edge/50 flex flex-col items-center justify-center gap-1.5 px-3">
+                    <button
+                      type="button"
+                      aria-label={isPinned ? "取消置顶" : "置顶设备"}
+                      title={isPinned ? "取消置顶" : "置顶常用设备"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePinDevice(d.id);
+                      }}
+                      className={`absolute top-2.5 left-2.5 rounded-lg border p-1 transition-colors ${
+                        isPinned
+                          ? "border-amber-400/45 bg-amber-500/15 text-amber-300"
+                          : "border-white/10 bg-black/40 text-slate-500 hover:text-slate-200"
+                      }`}
+                    >
+                      <Star className={`w-3 h-3 ${isPinned ? "fill-amber-300" : ""}`} />
+                    </button>
                     <WifiOff className="w-5 h-5 text-slate-600" />
                     <span className="text-xs font-medium text-slate-400">主机离线</span>
                     <span className="text-[10px] text-slate-500">
-                      {d.mac_address ? "支持远程开机唤醒" : "等待设备上线"}
+                      {d.mac_address ? "支持局域网远程开机唤醒" : "等待设备上线"}
                     </span>
                   </div>
                 ) : (
                   <div
-                    className="group relative h-32 w-full bg-obsidian/90 border-b border-edge/60 cursor-pointer overflow-hidden"
+                    className="group relative h-36 w-full bg-obsidian/90 border-b border-edge/60 cursor-pointer overflow-hidden"
                     onDoubleClick={() => void handleConnect(d)}
                     title="双击预览图立即远程连接"
                   >
@@ -945,9 +1149,9 @@ export function DevicesView({
                         <img
                           src={thumb.dataUrl}
                           alt={`${d.name} 桌面预览`}
-                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.02] motion-reduce:transition-none"
+                          className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-[1.03] motion-reduce:transition-none"
                         />
-                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/75 to-transparent" />
+                        <div className="pointer-events-none absolute inset-x-0 bottom-0 h-14 bg-gradient-to-t from-black/80 via-black/35 to-transparent" />
                       </>
                     ) : thumb?.status === "loading" ? (
                       <div className="flex h-full w-full items-center justify-center gap-1.5 text-[11px] text-slate-400">
@@ -962,7 +1166,7 @@ export function DevicesView({
                     ) : thumb?.error === "password_required" ? (
                       <div className="flex h-full w-full flex-col items-center justify-center gap-1 px-3 text-center">
                         <Lock className="w-4 h-4 text-amber-300/90" />
-                        <span className="text-[11px] font-medium text-slate-300">已启用访问密码</span>
+                        <span className="text-[11px] font-medium text-slate-300">已启用访问密码保护</span>
                       </div>
                     ) : (
                       <button
@@ -971,20 +1175,48 @@ export function DevicesView({
                           e.stopPropagation();
                           void refreshThumbnail(d, true);
                         }}
-                        className="flex h-full w-full flex-col items-center justify-center gap-1 text-slate-400 hover:text-sky-200 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                        className="flex h-full w-full flex-col items-center justify-center gap-1.5 text-slate-400 hover:text-sky-200 transition-colors"
                       >
-                        <MonitorPlay className="w-5 h-5 text-sky-400/75" />
-                        <span className="text-[11px]">双击连接 · 点击预览</span>
+                        <MonitorPlay className="w-5 h-5 text-sky-400/80" />
+                        <span className="text-[11px]">双击连接 · 点击加载预览</span>
                       </button>
                     )}
 
+                    {/* Hover quick-connect hint */}
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-150 bg-slate-950/35">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-400/50 bg-slate-950/85 px-3 py-1 text-[11px] font-semibold text-sky-200 shadow-lg">
+                        <MonitorPlay className="w-3.5 h-3.5 text-sky-400" />
+                        双击极速远程
+                      </span>
+                    </div>
+
+                    {/* Top-left Pin toggle */}
+                    <button
+                      type="button"
+                      aria-label={isPinned ? `取消置顶 ${d.name}` : `置顶 ${d.name}`}
+                      title={isPinned ? "取消置顶" : "置顶常用设备"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        togglePinDevice(d.id);
+                      }}
+                      className={`absolute top-2.5 left-2.5 rounded-lg border p-1 transition-all ${
+                        isPinned
+                          ? "border-amber-400/55 bg-slate-950/80 text-amber-300"
+                          : "border-white/15 bg-black/55 text-slate-300 opacity-0 group-hover:opacity-100 hover:text-amber-300"
+                      }`}
+                    >
+                      <Star className={`w-3 h-3 ${isPinned ? "fill-amber-300" : ""}`} />
+                    </button>
+
+                    {/* Bottom-left live route pill */}
                     <span
-                      className={`pointer-events-none absolute bottom-2 left-2.5 inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${routeTag.tone}`}
+                      className={`pointer-events-none absolute bottom-2.5 left-2.5 inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold tabular-nums backdrop-blur-sm ${routeTag.tone}`}
                     >
                       <Wifi className="w-2.5 h-2.5" />
                       {routeTag.text}
                     </span>
 
+                    {/* Top-right snapshot refresh */}
                     <button
                       type="button"
                       aria-label={`刷新 ${d.name} 桌面预览`}
@@ -994,40 +1226,56 @@ export function DevicesView({
                         e.stopPropagation();
                         void refreshThumbnail(d, true);
                       }}
-                      className="absolute top-2 right-2 rounded-lg border border-white/15 bg-black/55 p-1 text-slate-200 hover:bg-black/80 hover:text-white transition-colors disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                      className="absolute top-2.5 right-2.5 rounded-lg border border-white/15 bg-black/60 p-1 text-slate-200 hover:bg-black/85 hover:text-white transition-colors disabled:opacity-40"
                     >
                       <RefreshCw className={`w-3 h-3 ${thumb?.status === "loading" ? "animate-spin" : ""}`} />
                     </button>
                   </div>
                 )}
 
-                {/* Minimal Card Footer: Name + Primary Action + Transfer/Detail */}
+                {/* Crisp Card Footer */}
                 <div className="p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`h-2 w-2 rounded-full shrink-0 ${
-                          !d.online ? "bg-slate-600" : d.apollo_ready ? "bg-emerald-400" : "bg-amber-400"
-                        }`}
-                      />
-                      <h3 className="font-bold text-sm text-slate-50 truncate">{d.name}</h3>
-                      {isSelf && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-edge shrink-0">
-                          本机
-                        </span>
-                      )}
-                      {d.has_access_password && (
-                        <span title="需要访问密码" className="text-amber-300/90 shrink-0">
-                          <Lock className="w-3 h-3" />
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span
+                          className={`h-2 w-2 rounded-full shrink-0 ${
+                            !d.online ? "bg-slate-600" : d.apollo_ready ? "bg-emerald-400" : "bg-amber-400"
+                          }`}
+                        />
+                        <h3 className="font-bold text-sm text-slate-50 truncate">{d.name}</h3>
+                        {isSelf && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-edge shrink-0">
+                            本机
+                          </span>
+                        )}
+                        {d.has_access_password && (
+                          <span title="需要访问密码" className="text-amber-300/90 shrink-0">
+                            <Lock className="w-3 h-3" />
+                          </span>
+                        )}
+                      </div>
+
+                      {(!d.online || isSelf) && (
+                        <span className={`text-[10px] px-2 py-0.5 rounded-full border shrink-0 ${routeTag.tone}`}>
+                          {routeTag.text}
                         </span>
                       )}
                     </div>
 
-                    {(!d.online || isSelf) && (
-                      <span className={`text-[10px] px-2 py-0.5 rounded-full border shrink-0 ${routeTag.tone}`}>
-                        {routeTag.text}
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 min-h-[16px]">
+                      <span className="truncate font-mono">
+                        {d.gpu ? d.gpu.replace(/^NVIDIA GeForce\s+/i, "").replace(/^AMD Radeon\s+/i, "") : d.mesh_ip}
                       </span>
-                    )}
+                      {lastQuality && !isSelf && (
+                        <span
+                          className={`shrink-0 font-semibold ${QUALITY_BADGES[lastQuality.level].className}`}
+                          title={formatQualityDetail(lastQuality)}
+                        >
+                          上次{QUALITY_BADGES[lastQuality.level].label}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -1044,7 +1292,7 @@ export function DevicesView({
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleConnect(d)}
-                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-3 py-2 text-xs font-bold text-slate-950 hover:opacity-95 transition-opacity disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300"
+                        className="flex-1 inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-blue-500 px-3 py-2 text-xs font-bold text-slate-950 shadow-md shadow-sky-500/20 hover:brightness-105 transition-all disabled:opacity-40"
                       >
                         {isBusy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <MonitorPlay className="w-3.5 h-3.5" />}
                         {isBusy ? "连接中..." : "立即远程"}
@@ -1090,7 +1338,7 @@ export function DevicesView({
                       aria-label={`查看 ${d.name} 详情`}
                       title="设备详情、硬件参数与更多操作"
                       onClick={() => setDetailTarget(d)}
-                      className="inline-flex items-center gap-1 rounded-xl border border-edge bg-panelHover px-2.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-500 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400/60"
+                      className="inline-flex items-center gap-1 rounded-xl border border-edge bg-panelHover px-2.5 py-2 text-xs font-medium text-slate-300 hover:border-slate-500 hover:text-white transition-colors"
                     >
                       <Info className="w-3.5 h-3.5" />
                       <span>详情</span>
@@ -1103,7 +1351,7 @@ export function DevicesView({
         </div>
       )}
 
-      {/* Friendly Connecting Progress Overlay */}
+      {/* Sleek Connecting Progress Overlay with Live Elapsed Timer */}
       {connectProgress && !connectOverlayHidden && (
         <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-md rounded-2xl border border-edge bg-panel/95 p-6 shadow-2xl space-y-5">
@@ -1118,12 +1366,19 @@ export function DevicesView({
                       {connectProgress.deviceName}
                     </span>
                     {formatConnectRoute(connectProgress.routeType, connectProgress.latencyMs) && (
-                      <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                      <span className="rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200 tabular-nums">
                         {formatConnectRoute(connectProgress.routeType, connectProgress.latencyMs)}
                       </span>
                     )}
                   </div>
-                  <div className="text-[11px] text-slate-400 mt-0.5">SilkWarp 极速远控通道</div>
+                  <div className="flex items-center gap-2 text-[11px] text-slate-400 mt-0.5">
+                    <span>SilkWarp 极速远控通道</span>
+                    {connectElapsedMs > 0 && (
+                      <span className="font-mono text-sky-300 tabular-nums">
+                        {(connectElapsedMs / 1000).toFixed(1)}s
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
               <button

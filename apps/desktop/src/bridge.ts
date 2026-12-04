@@ -105,6 +105,30 @@ const PREVIEW_DEVICES: DeviceInfo[] = [
     has_access_password: false,
     agent_port: 19580,
   },
+  {
+    id: "preview-local",
+    owner_user_id: "u1",
+    owner_username: "admin",
+    name: "SILKWARP-PC",
+    os: "win32",
+    mesh_ip: "10.144.0.12",
+    mac_address: "00:11:22:33:44:55",
+    broadcast_ip: "255.255.255.255",
+    cpu: "Intel Core Ultra 5 225H",
+    gpu: "Intel Arc 130T GPU (16GB)",
+    rustdesk_id: "391820411",
+    apollo_ready: true,
+    apollo_port: 47984,
+    route_type: "local",
+    latency_ms: 0.4,
+    is_host: true,
+    visibility: "team",
+    online: true,
+    last_seen: new Date().toISOString(),
+    created_at: new Date().toISOString(),
+    has_access_password: true,
+    agent_port: 19580,
+  },
 ];
 
 let previewAuthed = false;
@@ -261,7 +285,7 @@ function previewPasswordGate(
 }
 
 let previewState: AppRuntimeState = {
-  appVersion: "3.12.0",
+  appVersion: "4.0.0",
   authenticated: false,
   user: null,
   bootstrap: null,
@@ -528,6 +552,7 @@ const previewFallback: SilkWarpBridge = {
     emitPreviewProgress(null);
     return { ok: true, stage: "connected", message: `已连接「${device.name}」` };
   },
+  prewarmDevice: async () => {},
   retryProvision: async () => previewState,
   streamDevice: async (device, opts) => {
     const denied = previewPasswordGate(device, opts);
@@ -594,6 +619,7 @@ const previewFallback: SilkWarpBridge = {
     return previewState;
   },
   getLocalDisplayResolution: async () => "2560x1440",
+  getLocalDisplayRefreshHz: async () => 144,
   getSessionState: async (): Promise<ActiveSessionState | null> => {
     if (!previewSessionState && typeof window !== "undefined" && window.location.hash === "#session-bar") {
       previewSessionState = buildPreviewSession(PREVIEW_DEVICES[0]);

@@ -48,6 +48,149 @@ export function formatFullscreenHotkeyLabel(preset?: FullscreenHotkeyPreset): st
   return (preset && FULLSCREEN_HOTKEY_LABELS[preset]) || FULLSCREEN_HOTKEY_LABELS.ctrl_alt_f;
 }
 
+export type QualityProfileId = "smooth" | "balanced" | "ultra" | "truecolor";
+
+export interface QualityProfileSpec {
+  id: QualityProfileId;
+  label: string;
+  badge: string;
+  subtitle: string;
+  summary: string;
+}
+
+export const QUALITY_PROFILES: readonly QualityProfileSpec[] = [
+  {
+    id: "smooth",
+    label: "流畅省流",
+    badge: "弱网推荐",
+    subtitle: "1080P · 60Hz · 10M · 平滑防抖",
+    summary: "适合热点、差旅或跨省波动网络，自动开启平滑帧步调",
+  },
+  {
+    id: "balanced",
+    label: "高清均衡",
+    badge: "日常办公",
+    subtitle: "跟随主控 · 60Hz · 20M · 低延迟",
+    summary: "清晰度与带宽均衡，文字清晰、响应轻快",
+  },
+  {
+    id: "ultra",
+    label: "超清高刷",
+    badge: "旗舰推荐",
+    subtitle: "跟随主控 · 自动匹配高刷 · 35M",
+    summary: "自动贴合本机 120/144Hz 刷新率，丝滑零拖影",
+  },
+  {
+    id: "truecolor",
+    label: "真彩原画",
+    badge: "4:4:4 锐利",
+    subtitle: "跟随主控 · 高刷 · 50M · YUV 4:4:4",
+    summary: "无色度压缩，代码/设计/表格细字如原生屏幕般锐利",
+  },
+] as const;
+
+/**
+ * Applies a UU-Remote-style 1-click quality profile onto an existing preset
+ * while preserving window mode, mouse mode, audio mute, and hotkey preferences.
+ */
+export function applyQualityProfile(
+  current: StreamPreset,
+  profileId: QualityProfileId,
+  clientRefreshHz?: number | null,
+): StreamPreset {
+  const highFps = pickOptimalFpsForDisplay(clientRefreshHz, 120);
+  if (profileId === "smooth") {
+    return normalizeStreamPreset({
+      ...current,
+      resolutionMode: "fixed",
+      resolution: "1920x1080",
+      fps: 60,
+      bitrateMbps: 10,
+      codec: "hevc",
+      yuv444: false,
+      lowLatency: false,
+      adaptiveRelayCap: true,
+    });
+  }
+  if (profileId === "balanced") {
+    return normalizeStreamPreset({
+      ...current,
+      resolutionMode: "follow_client",
+      fps: 60,
+      bitrateMbps: 20,
+      codec: "hevc",
+      yuv444: false,
+      lowLatency: true,
+      adaptiveRelayCap: true,
+    });
+  }
+  if (profileId === "truecolor") {
+    return normalizeStreamPreset({
+      ...current,
+      resolutionMode: "follow_client",
+      fps: highFps,
+      bitrateMbps: 50,
+      codec: "hevc",
+      yuv444: true,
+      lowLatency: true,
+      adaptiveRelayCap: true,
+    });
+  }
+  // "ultra"
+  return normalizeStreamPreset({
+    ...current,
+    resolutionMode: "follow_client",
+    fps: highFps,
+    bitrateMbps: 35,
+    codec: "hevc",
+    yuv444: false,
+    lowLatency: true,
+    adaptiveRelayCap: true,
+  });
+}
+
+/**
+ * Detects which 1-click quality profile best matches the current preset, or
+ * returns `"custom"` when the user tuned individual sliders manually.
+ */
+export function detectQualityProfile(preset: StreamPreset): QualityProfileId | "custom" {
+  if (
+    preset.resolutionMode === "fixed" &&
+    preset.resolution === "1920x1080" &&
+    preset.fps <= 60 &&
+    preset.bitrateMbps <= 12 &&
+    !preset.yuv444
+  ) {
+    return "smooth";
+  }
+  if (
+    preset.resolutionMode === "follow_client" &&
+    preset.fps === 60 &&
+    preset.bitrateMbps >= 16 &&
+    preset.bitrateMbps <= 24 &&
+    !preset.yuv444
+  ) {
+    return "balanced";
+  }
+  if (
+    preset.resolutionMode === "follow_client" &&
+    preset.yuv444 === true &&
+    preset.bitrateMbps >= 40
+  ) {
+    return "truecolor";
+  }
+  if (
+    preset.resolutionMode === "follow_client" &&
+    preset.fps >= 120 &&
+    preset.bitrateMbps >= 28 &&
+    preset.bitrateMbps <= 45 &&
+    !preset.yuv444
+  ) {
+    return "ultra";
+  }
+  return "custom";
+}
+
 /**
  * Picks the cadence-matched FPS tier for a client display refresh rate so
  * presentation avoids fractional pulldown judder (e.g. 144Hz -> 144fps).

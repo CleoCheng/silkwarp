@@ -73,6 +73,7 @@ const api = {
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke("app:openExternal", url),
   connectDevice: (device: DeviceInfo, opts?: ConnectOptions): Promise<ConnectDeviceResult> =>
     ipcRenderer.invoke("device:connect", device, opts),
+  prewarmDevice: (device: DeviceInfo): Promise<void> => ipcRenderer.invoke("device:prewarm", device),
   retryProvision: (): Promise<AppRuntimeState> => ipcRenderer.invoke("host:retryProvision"),
   streamDevice: (device: DeviceInfo, opts?: ConnectOptions): Promise<ConnectDeviceResult> =>
     ipcRenderer.invoke("device:stream", device, opts),
@@ -110,6 +111,7 @@ const api = {
   redeemInvite: (args: { text: string; password: string }): Promise<AppRuntimeState> =>
     ipcRenderer.invoke("auth:redeemInvite", args),
   getLocalDisplayResolution: (): Promise<string> => ipcRenderer.invoke("app:getLocalDisplayResolution"),
+  getLocalDisplayRefreshHz: (): Promise<number | null> => ipcRenderer.invoke("app:getLocalDisplayRefreshHz"),
   getSessionState: (): Promise<ActiveSessionState | null> => ipcRenderer.invoke("session:getState"),
   updateSessionOptions: (patch: Partial<StreamPreset>): Promise<ActiveSessionState | null> =>
     ipcRenderer.invoke("session:updateOptions", patch),

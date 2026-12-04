@@ -4,10 +4,10 @@ export default {
   theme: {
     extend: {
       colors: {
-        obsidian: "#0b0d13",
-        panel: "#131722",
-        panelHover: "#1a2030",
-        edge: "#273046"
+        obsidian: "#080c14",
+        panel: "#111827",
+        panelHover: "#182235",
+        edge: "#243047"
       }
     }
   },

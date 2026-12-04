@@ -279,6 +279,72 @@ export function HostModeView({
           ))}
         </div>
 
+        {/* UU-style Quick Access Identity & Temp Code Strip */}
+        {settings.isHost && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div className="rounded-xl border border-edge/80 bg-obsidian/80 px-4 py-3 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-[10px] font-medium text-slate-500">本机名称 / 虚拟内网地址</div>
+                <div className="mt-0.5 flex items-center gap-2 text-xs">
+                  <span className="font-bold text-slate-100 truncate">{host.hostname || "本机"}</span>
+                  <span className="font-mono text-sky-300 tabular-nums shrink-0">{hostMeshIp || "等待组网"}</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={!hostMeshIp}
+                onClick={() => void handleCopyValue(hostMeshIp, "虚拟内网 IP")}
+                className="shrink-0 inline-flex items-center gap-1 rounded-lg border border-edge bg-panelHover px-2.5 py-1.5 text-[11px] font-medium text-slate-200 hover:border-sky-500/50 hover:text-white disabled:opacity-40"
+              >
+                <Copy className="w-3 h-3 text-sky-400" />
+                复制 IP
+              </button>
+            </div>
+
+            <div className="rounded-xl border border-amber-500/25 bg-obsidian/80 px-4 py-3 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5 text-[10px] font-medium text-slate-500">
+                  <span>临时访问密码</span>
+                  {settings.requireAccessPassword && tempPasswordRemainingMin > 0 && (
+                    <span className="text-amber-300/90 tabular-nums">· 约 {tempPasswordRemainingMin} 分钟有效</span>
+                  )}
+                </div>
+                <div className="mt-0.5 font-mono text-base font-bold tracking-[0.2em] text-amber-200 tabular-nums">
+                  {settings.requireAccessPassword && settings.tempAccessPassword
+                    ? showTempPassword
+                      ? settings.tempAccessPassword
+                      : "••••••"
+                    : settings.requireAccessPassword
+                      ? "------"
+                      : "免密直连"}
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {settings.requireAccessPassword && settings.tempAccessPassword && (
+                  <>
+                    <button
+                      type="button"
+                      aria-label={showTempPassword ? "隐藏临时码" : "显示临时码"}
+                      onClick={() => setShowTempPassword((v) => !v)}
+                      className="rounded-lg border border-edge bg-panelHover p-1.5 text-slate-300 hover:text-white"
+                    >
+                      {showTempPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyTempPassword()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-500/25"
+                    >
+                      <Copy className="w-3 h-3" />
+                      复制
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         {settings.isHost && host.provisionStage !== "ready" && (
           <div className="rounded-xl border border-sky-500/35 bg-sky-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-sky-100">
             <div className="flex items-center gap-2">

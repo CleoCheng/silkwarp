@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronUp, Lock, Server, ShieldCheck, Ticket, User } from "lucide-react";
 import type { InvitePreview } from "../../electron/types";
 import { InviteJoinForm } from "./InviteJoinForm";
+import { BrandLogo } from "./BrandLogo";
 
 interface LoginViewProps {
   initialApiUrl: string;
@@ -45,11 +46,9 @@ export function LoginView({ initialApiUrl, onLogin, onInspectInvite, onRedeemInv
 
   return (
     <div className="min-h-screen flex items-center justify-center p-6 bg-[radial-gradient(circle_at_15%_15%,rgba(56,189,248,0.12),transparent_42%),radial-gradient(circle_at_85%_80%,rgba(59,130,246,0.10),transparent_40%),#0b0d13]">
-      <div className="w-full max-w-md rounded-2xl border border-edge bg-panel/95 p-8 shadow-2xl shadow-black/50 backdrop-blur">
+      <div className="w-full max-w-md rounded-2xl border border-edge/90 bg-panel/95 p-8 shadow-2xl shadow-black/60 backdrop-blur">
         <div className="flex items-center gap-3.5 mb-6">
-          <div className="h-11 w-11 rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center text-slate-950 font-black text-lg shadow-lg shadow-sky-500/20">
-            SW
-          </div>
+          <BrandLogo size={46} className="shadow-lg shadow-sky-500/20 rounded-2xl" />
           <div>
             <h1 className="text-xl font-bold text-slate-50 tracking-tight">SilkWarp 远程桌面</h1>
             <p className="text-xs text-slate-400">高刷低延迟 · 零配置自动组网 · 隐私虚拟屏</p>

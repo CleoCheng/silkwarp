@@ -10,8 +10,8 @@ import type { BubbleDockEdge, FloatingBarMode, FloatingBubbleAnchor, WindowRect 
  */
 
 export const BUBBLE_SIZE = { width: 68, height: 68 } as const;
-export const BAR_SIZE = { width: 616, height: 54 } as const;
-export const PANEL_MAX_SIZE = { width: 644, height: 616 } as const;
+export const BAR_SIZE = { width: 644, height: 54 } as const;
+export const PANEL_MAX_SIZE = { width: 656, height: 592 } as const;
 export const EDGE_MARGIN = 6;
 
 export interface Rect {

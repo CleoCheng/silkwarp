@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, nativeTheme, powerMonitor, shell, Tray } from "electron";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -7,7 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { checkForUpdates, downloadUpdate, launchDownloadedInstaller } from "./services/appUpdater";
 import { createElectronClipboardAdapter } from "./services/clipboardSyncManager";
-import { ConnectPrewarmCache, selectPrewarmCandidates } from "./services/connectPrewarm";
+import { ConnectPrewarmCache, HOVER_PREWARM_COOLDOWN_MS, selectPrewarmCandidates } from "./services/connectPrewarm";
 import { ControlClient, type LoginResult, type PairRequestItem, type ServerInvite } from "./services/controlClient";
 import { encodeInviteCode, formatInviteMessage, parseInviteCode } from "./services/inviteCode";
 import { EasyTierManager } from "./services/easytierManager";
@@ -196,20 +196,42 @@ function resolveLivePeerLink(device: DeviceInfo): {
 }
 
 const prewarmCache = new ConnectPrewarmCache();
-let lastActiveSessionDeviceId = "";
+let lastActiveSessionDevice: DeviceInfo | null = null;
+let postDisconnectPrewarmTimer: NodeJS.Timeout | null = null;
+let resumeRecoverTimer: NodeJS.Timeout | null = null;
 let prewarmRunning = false;
+const hoverPrewarmInFlight = new Set<string>();
+let lastTraySignature = "";
 
 const sessionManager = new StreamSessionManager(
   store,
   (sessionState: ActiveSessionState | null) => {
     if (sessionState?.device?.id) {
-      lastActiveSessionDeviceId = sessionState.device.id;
-    } else if (lastActiveSessionDeviceId) {
-      prewarmCache.invalidatePermission(lastActiveSessionDeviceId);
-      lastActiveSessionDeviceId = "";
+      lastActiveSessionDevice = sessionState.device;
+      if (postDisconnectPrewarmTimer) {
+        clearTimeout(postDisconnectPrewarmTimer);
+        postDisconnectPrewarmTimer = null;
+      }
+    } else if (lastActiveSessionDevice) {
+      const endedDevice = lastActiveSessionDevice;
+      lastActiveSessionDevice = null;
+      prewarmCache.invalidatePermission(endedDevice.id);
+      // Quietly re-warm the just-ended host 1.8s later so rapid reconnects
+      // hit a hot permission/direct-route cache with 0-RTT startup.
+      if (!isQuitting && endedDevice.online && endedDevice.apollo_ready) {
+        if (postDisconnectPrewarmTimer) clearTimeout(postDisconnectPrewarmTimer);
+        postDisconnectPrewarmTimer = setTimeout(() => {
+          postDisconnectPrewarmTimer = null;
+          if (!isQuitting && sessionManager.getState() === null && easyTier.getStatus().running) {
+            void prewarmSingleDevice(endedDevice).catch(() => {});
+          }
+        }, 1800);
+        postDisconnectPrewarmTimer.unref?.();
+      }
     }
     syncSessionGlobalShortcuts(Boolean(sessionState));
     syncSessionTelemetryLoop(Boolean(sessionState));
+    refreshTrayMenu();
     if (sessionState) {
       scheduleMainWindowMemoryReclaim();
     } else {
@@ -712,6 +734,7 @@ function buildRuntimeState(): AppRuntimeState {
 }
 
 function emitState(force = false): void {
+  refreshTrayMenu();
   if (!mainWindow || mainWindow.isDestroyed()) return;
   // Avoid redundant React/Chromium repaints in the hidden background main window
   // while streaming on the same GPU; restoring/showing the window flushes immediately.
@@ -1304,27 +1327,130 @@ function createWindow(): void {
   win.on("minimize", onVisibilityChange);
 }
 
+function refreshTrayMenu(force = false): void {
+  if (!tray || tray.isDestroyed()) return;
+  const s = store.get();
+  const active = sessionManager.getState();
+  const quickHosts = devicesCache
+    .filter((d) => d.online && d.apollo_ready && d.id !== s.deviceId)
+    .sort((a, b) => {
+      const aLat = typeof a.latency_ms === "number" ? a.latency_ms : 9999;
+      const bLat = typeof b.latency_ms === "number" ? b.latency_ms : 9999;
+      return aLat - bLat;
+    })
+    .slice(0, 6);
+
+  const signature = [
+    active ? `${active.sessionId}:${active.device.name}:${active.floatingMode}` : "idle",
+    ...quickHosts.map((d) => `${d.id}:${d.name}:${Math.round(d.latency_ms ?? -1)}`),
+  ].join("|");
+  if (!force && signature === lastTraySignature) return;
+  lastTraySignature = signature;
+
+  const template: Electron.MenuItemConstructorOptions[] = [
+    { label: "打开 SilkWarp 主界面", click: () => { ensureMainWindow(true); } },
+  ];
+
+  if (active) {
+    template.push(
+      { type: "separator" },
+      { label: `● 远程中：${active.device.name}`, enabled: false },
+      {
+        label: "呼出悬浮工具栏",
+        click: () => {
+          sessionManager.recallFloatingBar();
+        },
+      },
+      {
+        label: "断开当前远程",
+        click: () => {
+          void sessionManager.disconnect().catch(() => {});
+        },
+      },
+    );
+  } else if (quickHosts.length > 0 && easyTier.getStatus().running) {
+    template.push(
+      { type: "separator" },
+      { label: "快捷远程连接", enabled: false },
+      ...quickHosts.map((d) => ({
+        label: `⚡ ${d.name}${typeof d.latency_ms === "number" ? ` (${Math.round(d.latency_ms)}ms)` : ""}`,
+        click: () => {
+          void connectDeviceFlow(d)
+            .then((res) => {
+              if (!res.ok) {
+                ensureMainWindow(true);
+              }
+            })
+            .catch(() => {
+              ensureMainWindow(true);
+            });
+        },
+      })),
+    );
+  }
+
+  template.push(
+    { type: "separator" },
+    {
+      label: "立即刷新设备",
+      click: () => {
+        void syncAll({ force: true }).catch(() => {});
+      },
+    },
+    {
+      label: "彻底退出",
+      click: () => {
+        isQuitting = true;
+        easyTier.stop();
+        app.quit();
+      },
+    },
+  );
+
+  tray.setToolTip(
+    active
+      ? `SilkWarp · 正在远程 ${active.device.name}`
+      : `SilkWarp · ${quickHosts.length > 0 ? `${quickHosts.length} 台设备可一键远程` : "极速远程桌面"}`,
+  );
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
 function setupTray(): void {
   const icon = nativeImage.createFromPath(getIconPath()).resize({ width: 16, height: 16 });
   tray = new Tray(icon);
-  tray.setToolTip("SilkWarp 远程桌面与低延迟串流");
-  tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: "打开 SilkWarp", click: () => { ensureMainWindow(true); } },
-      { type: "separator" },
-      {
-        label: "彻底退出",
-        click: () => {
-          isQuitting = true;
-          easyTier.stop();
-          app.quit();
-        },
-      },
-    ]),
-  );
+  refreshTrayMenu(true);
   tray.on("double-click", () => {
     ensureMainWindow(true);
   });
+}
+
+function setupPowerMonitor(): void {
+  const scheduleResumeRecovery = () => {
+    if (isQuitting) return;
+    // Immediately drop stale direct-route & Apollo permission caches after sleep/lock.
+    prewarmCache.invalidateOnNetworkChange();
+    if (resumeRecoverTimer) clearTimeout(resumeRecoverTimer);
+    resumeRecoverTimer = setTimeout(() => {
+      resumeRecoverTimer = null;
+      if (isQuitting) return;
+      const curSession = sessionManager.getState();
+      if (curSession) {
+        void easyTier
+          .refreshPeers()
+          .then((peers) => {
+            sessionManager.updateTelemetry(peers);
+          })
+          .catch(() => {});
+      }
+      if (store.get().token) {
+        void syncAll({ force: true }).catch(() => {});
+      }
+    }, 1500);
+    resumeRecoverTimer.unref?.();
+  };
+
+  powerMonitor.on("resume", scheduleResumeRecovery);
+  powerMonitor.on("unlock-screen", scheduleResumeRecovery);
 }
 
 async function acquireSingleInstanceLockWithRetry(): Promise<boolean> {
@@ -1354,6 +1480,7 @@ app.whenReady().then(async () => {
 
   createWindow();
   setupTray();
+  setupPowerMonitor();
   await syncAll({ force: true, forceFirewallCheck: true });
   startHeartbeatLoop();
   startPairFastPoll();
@@ -1365,6 +1492,14 @@ app.on("before-quit", (e) => {
   isQuitting = true;
   cancelMainWindowReclaim();
   if (heartbeatTimer) clearInterval(heartbeatTimer);
+  if (postDisconnectPrewarmTimer) {
+    clearTimeout(postDisconnectPrewarmTimer);
+    postDisconnectPrewarmTimer = null;
+  }
+  if (resumeRecoverTimer) {
+    clearTimeout(resumeRecoverTimer);
+    resumeRecoverTimer = null;
+  }
   pairPollStopped = true;
   stopPairPoll();
   syncSessionTelemetryLoop(false);
@@ -1504,6 +1639,19 @@ ipcMain.handle("settings:updatePreset", async (_evt, preset: StreamPreset) => {
 
 // --- Session IPC ---
 ipcMain.handle("app:getLocalDisplayResolution", async () => sessionManager.getLocalDisplayResolution());
+ipcMain.handle("app:getLocalDisplayRefreshHz", async () => sessionManager.getLocalDisplayRefreshHz());
+ipcMain.handle("device:prewarm", async (_evt, device: DeviceInfo) => {
+  if (!device?.id || !device.online || !device.apollo_ready || !device.mesh_ip) return;
+  if (isQuitting || sessionManager.getState() !== null || !easyTier.getStatus().running) return;
+  if (hoverPrewarmInFlight.has(device.id)) return;
+  if (!prewarmCache.shouldPrewarm(device.id, HOVER_PREWARM_COOLDOWN_MS)) return;
+  hoverPrewarmInFlight.add(device.id);
+  void prewarmSingleDevice(device)
+    .catch(() => {})
+    .finally(() => {
+      hoverPrewarmInFlight.delete(device.id);
+    });
+});
 ipcMain.handle("session:getState", async () => sessionManager.getState());
 ipcMain.handle("session:updateOptions", async (_evt, patch: Partial<StreamPreset>) =>
   sessionManager.updateOptions(patch),
@@ -2053,6 +2201,14 @@ ipcMain.handle("app:relaunchAdmin", async () => {
 
   isQuitting = true;
   if (heartbeatTimer) clearInterval(heartbeatTimer);
+  if (postDisconnectPrewarmTimer) {
+    clearTimeout(postDisconnectPrewarmTimer);
+    postDisconnectPrewarmTimer = null;
+  }
+  if (resumeRecoverTimer) {
+    clearTimeout(resumeRecoverTimer);
+    resumeRecoverTimer = null;
+  }
   pairPollStopped = true;
   stopPairPoll();
   syncSessionTelemetryLoop(false);
@@ -2391,27 +2547,28 @@ ipcMain.handle(
   },
 );
 
-ipcMain.handle(
-  "device:connect",
-  async (_evt, device: DeviceInfo, opts?: { password?: string; rememberPassword?: boolean }) => {
-    if (!easyTier.getStatus().running) {
-      throw new Error("本机高速传输通道尚未就绪，请先点击顶部【一键授权启用】。");
-    }
+async function connectDeviceFlow(
+  device: DeviceInfo,
+  opts?: { password?: string; rememberPassword?: boolean },
+): Promise<ConnectDeviceResult> {
+  if (!easyTier.getStatus().running) {
+    throw new Error("本机高速传输通道尚未就绪，请先点击顶部【一键授权启用】。");
+  }
 
-    const liveLink = resolveLivePeerLink(device);
-    emitConnectProgress({
-      deviceId: device.id,
-      deviceName: device.name,
-      stage: "connecting",
-      step: 1,
-      totalSteps: 3,
-      title: `正在连接 ${device.name}`,
-      detail: "正在并行建立高速加密通道与安全验证…",
-      routeType: liveLink.routeType,
-      latencyMs: liveLink.latencyMs,
-    });
+  const liveLink = resolveLivePeerLink(device);
+  emitConnectProgress({
+    deviceId: device.id,
+    deviceName: device.name,
+    stage: "connecting",
+    step: 1,
+    totalSteps: 3,
+    title: `正在连接 ${device.name}`,
+    detail: "正在并行建立高速加密通道与安全验证…",
+    routeType: liveLink.routeType,
+    latencyMs: liveLink.latencyMs,
+  });
 
-    try {
+  try {
       const primaryPort = device.apollo_port || 47984;
       const { permInfo, appEntries, settledAgent, agentPromise } = await prepareConnectPreflight(device, opts);
 
@@ -2690,7 +2847,12 @@ ipcMain.handle(
       emitConnectProgress(null);
       throw err;
     }
-  },
+}
+
+ipcMain.handle(
+  "device:connect",
+  async (_evt, device: DeviceInfo, opts?: { password?: string; rememberPassword?: boolean }) =>
+    connectDeviceFlow(device, opts),
 );
 
 ipcMain.handle(

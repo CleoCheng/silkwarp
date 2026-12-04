@@ -9,6 +9,7 @@ const {
   ConnectPrewarmCache,
   DEFAULT_PREWARM_COOLDOWN_MS,
   DIRECT_TARGET_TTL_MS,
+  HOVER_PREWARM_COOLDOWN_MS,
   PERM_TTL_MS,
   selectPrewarmCandidates,
 } = require("../dist-electron/services/connectPrewarm.js");
@@ -133,4 +134,30 @@ test("ConnectPrewarmCache: caches direct LAN/IPv6 target with TTL, meshIp scopin
 
   now += DIRECT_TARGET_TTL_MS + 1;
   assert.equal(cache.getFreshDirectTarget("dev-2", "10.144.0.12", 47984), null, "direct target must expire after TTL");
+});
+
+test("ConnectPrewarmCache: invalidateOnNetworkChange drops volatile routes/perms while keeping appLists and supports hover cooldown", () => {
+  let now = 3_000_000;
+  const cache = new ConnectPrewarmCache(() => now);
+
+  cache.setAppEntries("dev-1", "10.144.0.11", 47984, [{ title: "Virtual Display", id: 100 }]);
+  cache.setPermission("dev-1", "10.144.0.11", 47984, {
+    paired: true,
+    permission: 255,
+    hasInput: true,
+    currentGameId: 0,
+  });
+  cache.setDirectTarget("dev-1", "10.144.0.11", 47984, {
+    ip: "192.168.1.50",
+    routeType: "lan_direct",
+    latencyMs: 1,
+  });
+  cache.markPrewarmAttempt("dev-1");
+  assert.equal(cache.shouldPrewarm("dev-1", HOVER_PREWARM_COOLDOWN_MS), false);
+
+  cache.invalidateOnNetworkChange();
+  assert.equal(cache.getFreshPermission("dev-1", "10.144.0.11", 47984), null);
+  assert.equal(cache.getFreshDirectTarget("dev-1", "10.144.0.11", 47984), null);
+  assert.equal(cache.shouldPrewarm("dev-1", HOVER_PREWARM_COOLDOWN_MS), true, "cooldown cleared on wake/resume");
+  assert.ok(cache.getFreshAppEntries("dev-1", "10.144.0.11", 47984), "long-lived app list preserved");
 });

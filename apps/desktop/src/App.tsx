@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDownToLine, ExternalLink, Laptop, LogOut, Monitor, Network, RefreshCw, ShieldAlert } from "lucide-react";
 import { getBridge } from "./bridge";
 import { AdminView } from "./components/AdminView";
+import { BrandLogo } from "./components/BrandLogo";
 import { DevicesView } from "./components/DevicesView";
 import { HostModeView } from "./components/HostModeView";
 import { LoginView } from "./components/LoginView";
@@ -152,65 +153,88 @@ export default function App() {
   return (
     <div className="h-screen w-full overflow-hidden flex bg-obsidian text-slate-100">
       {/* Sidebar */}
-      <aside className="w-60 shrink-0 border-r border-edge bg-panel/80 flex flex-col justify-between p-4 overflow-y-auto">
+      <aside className="w-[232px] shrink-0 border-r border-edge/80 bg-[#0c1220] flex flex-col justify-between p-4 overflow-y-auto">
         <div className="space-y-6">
-          <div className="flex items-center gap-3 px-2 pt-1">
-            <div className="h-9 w-9 rounded-xl bg-gradient-to-br from-sky-400 to-blue-600 flex items-center justify-center text-slate-950 font-black text-sm">
-              SW
-            </div>
-            <div>
-              <div className="font-bold text-sm tracking-tight text-slate-50">SilkWarp</div>
-              <div className="text-[11px] text-slate-400">零配置极速远控</div>
+          <div className="flex items-center gap-3 px-1.5 pt-1">
+            <BrandLogo size={38} className="shadow-lg shadow-sky-500/15 rounded-xl" />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="font-bold text-[15px] tracking-tight text-slate-50">SilkWarp</span>
+                <span className="rounded-md bg-sky-500/15 border border-sky-400/30 px-1.5 py-px text-[9px] font-bold text-sky-300 tracking-wide">
+                  PRO
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-400">高刷低延迟极速远控</div>
             </div>
           </div>
 
-          <nav className="space-y-1">
-            <button
-              type="button"
-              onClick={() => setTab("devices")}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
-                tab === "devices" ? "bg-sky-500/15 text-sky-300 border border-sky-500/35" : "text-slate-300 hover:bg-panelHover"
-              }`}
-            >
-              <Monitor className="w-4 h-4" />
-              我的设备
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("host")}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
-                tab === "host" ? "bg-sky-500/15 text-sky-300 border border-sky-500/35" : "text-slate-300 hover:bg-panelHover"
-              }`}
-            >
-              <Laptop className="w-4 h-4" />
-              本机受控
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab("admin")}
-              className={`w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-colors ${
-                tab === "admin" ? "bg-sky-500/15 text-sky-300 border border-sky-500/35" : "text-slate-300 hover:bg-panelHover"
-              }`}
-            >
-              <Network className="w-4 h-4" />
-              网络与账号
-            </button>
+          <nav className="space-y-1.5">
+            {(
+              [
+                { id: "devices" as const, label: "我的设备", icon: Monitor, badge: state.devices.filter((d) => d.online).length || undefined },
+                { id: "host" as const, label: "本机受控", icon: Laptop, dot: state.settings.isHost ? (state.host.provisionStage === "ready" ? "bg-emerald-400" : "bg-amber-400") : undefined },
+                { id: "admin" as const, label: "网络与账号", icon: Network },
+              ] as Array<{ id: TabId; label: string; icon: typeof Monitor; badge?: number; dot?: string }>
+            ).map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setTab(item.id)}
+                  className={`relative w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-xs font-semibold transition-all duration-150 ${
+                    active
+                      ? "bg-sky-500/15 text-sky-200 border border-sky-400/35 shadow-sm shadow-sky-500/10"
+                      : "border border-transparent text-slate-300 hover:bg-panelHover/80 hover:text-slate-100"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className={`w-4 h-4 shrink-0 ${active ? "text-sky-300" : "text-slate-400"}`} />
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {item.badge !== undefined && (
+                    <span
+                      className={`rounded-full px-1.5 py-px text-[10px] font-bold tabular-nums ${
+                        active ? "bg-sky-400/20 text-sky-200" : "bg-slate-800 text-slate-400"
+                      }`}
+                    >
+                      {item.badge}
+                    </span>
+                  )}
+                  {item.dot && <span className={`h-2 w-2 rounded-full shrink-0 ${item.dot}`} />}
+                </button>
+              );
+            })}
           </nav>
         </div>
 
-        <div className="space-y-3 pt-4 border-t border-edge">
-          <div className="rounded-xl bg-obsidian border border-edge p-3 text-[11px] space-y-1">
-            <div className="flex items-center justify-between">
+        <div className="space-y-3 pt-4 border-t border-edge/80">
+          <div className="rounded-xl bg-obsidian/90 border border-edge/80 p-3 text-[11px] space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
               <span className="text-slate-400">当前账号</span>
-              <span className="font-bold text-slate-200">{state.user.display_name}</span>
+              <span className="font-semibold text-slate-100 truncate">{state.user.display_name}</span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">本机虚拟 IP</span>
-              <span className="font-mono text-sky-300">{state.easytier.meshIp || state.bootstrap?.mesh_ip || "-"}</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">虚拟内网</span>
+              <span className="font-mono text-sky-300 tabular-nums">{state.easytier.meshIp || state.bootstrap?.mesh_ip || "-"}</span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-400">受控服务</span>
-              <span className={state.host.provisionStage === "ready" ? "text-emerald-300" : "text-amber-300"}>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">受控状态</span>
+              <span
+                className={`inline-flex items-center gap-1.5 font-medium ${
+                  state.host.provisionStage === "ready" ? "text-emerald-300" : "text-amber-300"
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    !state.settings.isHost
+                      ? "bg-slate-500"
+                      : state.host.provisionStage === "ready"
+                        ? "bg-emerald-400"
+                        : "bg-amber-400"
+                  }`}
+                />
                 {!state.settings.isHost
                   ? "未开启"
                   : state.host.provisionStage === "ready"
@@ -296,7 +320,7 @@ export default function App() {
           )}
 
           <div className="flex items-center justify-between px-1 text-[11px] text-slate-400">
-            <span className="font-mono">v{state.appVersion || "3.12.0"}</span>
+            <span className="font-mono">v{state.appVersion || "4.0.0"}</span>
             <button
               type="button"
               disabled={checkingUpdate}

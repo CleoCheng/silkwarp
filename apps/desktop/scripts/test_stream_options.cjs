@@ -5,9 +5,12 @@ const assert = require("node:assert/strict");
 
 const {
   DEFAULT_STREAM_PRESET,
+  QUALITY_PROFILES,
+  applyQualityProfile,
   buildMoonlightSpawnEnv,
   buildMoonlightStreamArgs,
   computeEffectivePreset,
+  detectQualityProfile,
   formatFullscreenHotkeyLabel,
   isDegradedLink,
   isGlobalUnicastIpv6,
@@ -633,4 +636,50 @@ test("IPv6 direct bypass helpers: isGlobalUnicastIpv6, pickDirectIpv6Candidates,
     resolvePacketSize("auto", "ipv6_direct", { tunnel: "ipv6", latencyMs: 75, lossPercent: 2 }),
     1024,
   );
+});
+
+test("UU-style 1-click quality profiles: applyQualityProfile matches display Hz and detectQualityProfile round-trips", () => {
+  assert.equal(QUALITY_PROFILES.length, 4);
+  const base = normalizeStreamPreset({
+    displayMode: "borderless",
+    absoluteMouse: false,
+    muteHostAudio: false,
+    fullscreenHotkey: "alt_enter",
+  });
+
+  const smooth = applyQualityProfile(base, "smooth", 144);
+  assert.equal(smooth.resolutionMode, "fixed");
+  assert.equal(smooth.resolution, "1920x1080");
+  assert.equal(smooth.fps, 60);
+  assert.equal(smooth.bitrateMbps, 10);
+  assert.equal(smooth.lowLatency, false);
+  assert.equal(smooth.displayMode, "borderless", "must preserve window mode");
+  assert.equal(smooth.absoluteMouse, false, "must preserve mouse mode");
+  assert.equal(smooth.fullscreenHotkey, "alt_enter", "must preserve hotkey");
+  assert.equal(detectQualityProfile(smooth), "smooth");
+
+  const balanced = applyQualityProfile(base, "balanced", 144);
+  assert.equal(balanced.resolutionMode, "follow_client");
+  assert.equal(balanced.fps, 60);
+  assert.equal(balanced.bitrateMbps, 20);
+  assert.equal(balanced.lowLatency, true);
+  assert.equal(detectQualityProfile(balanced), "balanced");
+
+  const ultra144 = applyQualityProfile(base, "ultra", 144);
+  assert.equal(ultra144.fps, 144, "144Hz client monitor should auto-match 144fps");
+  assert.equal(ultra144.bitrateMbps, 35);
+  assert.equal(ultra144.yuv444, false);
+  assert.equal(detectQualityProfile(ultra144), "ultra");
+
+  const ultra60 = applyQualityProfile(base, "ultra", 60);
+  assert.equal(ultra60.fps, 60, "60Hz client monitor should cap ultra profile to 60fps");
+
+  const truecolor = applyQualityProfile(base, "truecolor", 120);
+  assert.equal(truecolor.fps, 120);
+  assert.equal(truecolor.bitrateMbps, 50);
+  assert.equal(truecolor.yuv444, true);
+  assert.equal(detectQualityProfile(truecolor), "truecolor");
+
+  const custom = normalizeStreamPreset({ ...ultra144, bitrateMbps: 70 });
+  assert.equal(detectQualityProfile(custom), "custom");
 });

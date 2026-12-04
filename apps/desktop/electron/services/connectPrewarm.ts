@@ -9,11 +9,12 @@ import type { DeviceInfo, PeerStatus } from "../types";
 import type { ApolloAppEntry } from "./apolloPermissions";
 
 export const APPLIST_TTL_MS = 5 * 60_000;
-export const PERM_TTL_MS = 60_000;
-export const DIRECT_TARGET_TTL_MS = 60_000;
+export const PERM_TTL_MS = 120_000;
+export const DIRECT_TARGET_TTL_MS = 120_000;
 export const AGENT_TOKEN_SAFETY_MARGIN_MS = 60_000;
 export const AGENT_TOKEN_MAX_AGE_MS = 10 * 60_000;
 export const DEFAULT_PREWARM_COOLDOWN_MS = 30_000;
+export const HOVER_PREWARM_COOLDOWN_MS = 15_000;
 
 export interface DirectTargetSnapshot {
   ip: string;
@@ -234,6 +235,16 @@ export class ConnectPrewarmCache {
     this.agentTokens.delete(deviceId);
     this.directTargets.delete(deviceId);
     this.lastAttempts.delete(deviceId);
+  }
+
+  /**
+   * Evicts route- and reachability-sensitive entries after OS sleep/resume or
+   * network switches so the next connect re-discovers LAN/IPv6/mesh state fresh.
+   */
+  invalidateOnNetworkChange(): void {
+    this.permissions.clear();
+    this.directTargets.clear();
+    this.lastAttempts.clear();
   }
 
   clear(): void {
