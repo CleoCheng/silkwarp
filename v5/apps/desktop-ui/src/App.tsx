@@ -16,11 +16,15 @@ import {
   LogOut,
   Globe,
   LogIn,
+  Download,
+  Trash2,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ActiveSessionTarget, SessionOverlay } from './components/SessionOverlay';
 import {
+  checkAppUpdate,
   ControlPlaneDevice,
+  downloadAndInstallUpdate,
   fetchControlPlaneDevices,
   getRuntimeInfo,
   isTauriRuntime,
@@ -30,8 +34,22 @@ import {
   NativeRuntimeInfo,
   sendControlPlaneHeartbeat,
   startNativeHost,
+  stopLegacyApollo,
   stopNativeHost,
+  UpdateCheckResult,
 } from './lib/bridge';
+
+function normalizeControlPlaneUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const u = new URL(trimmed);
+    const cleanPath = u.pathname.replace(/\/index\.html$/i, '').replace(/\/+$/, '');
+    return `${u.origin}${cleanPath}`;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
 
 type TabKey = 'devices' | 'platforms' | 'host';
 
@@ -109,6 +127,9 @@ export default function App() {
   const [bannerMsg, setBannerMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<ActiveSessionTarget | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState('');
 
   const loggedIn = Boolean(runtime?.session?.token);
 
@@ -127,6 +148,50 @@ export default function App() {
     }
   }, [runtime?.session]);
 
+  const runUpdateCheck = useCallback(async (overrideUrl?: string, silent = false) => {
+    setUpdateBusy(true);
+    if (!silent) setUpdateStatus('正在向自建国内镜像检查更新...');
+    try {
+      const res = await checkAppUpdate(overrideUrl);
+      setUpdateInfo(res);
+      if (res.hasUpdate) {
+        setUpdateStatus(`发现新版本 v${res.latestVersion}（${res.source}）`);
+      } else if (!silent) {
+        setUpdateStatus(`已是最新版本 v${res.currentVersion}`);
+      } else {
+        setUpdateStatus('');
+      }
+    } catch (err) {
+      if (!silent) setUpdateStatus(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUpdateBusy(false);
+    }
+  }, []);
+
+  const handleInstallUpdate = async () => {
+    if (!updateInfo) return;
+    setUpdateBusy(true);
+    setUpdateStatus('正在从自建高带宽镜像下载并校验 SHA-256...');
+    try {
+      const msg = await downloadAndInstallUpdate(updateInfo);
+      setUpdateStatus(msg);
+    } catch (err) {
+      setUpdateStatus(err instanceof Error ? err.message : String(err));
+      setUpdateBusy(false);
+    }
+  };
+
+  const handleStopLegacyApollo = async () => {
+    try {
+      const msg = await stopLegacyApollo();
+      setBannerMsg(msg);
+      const refreshed = await getRuntimeInfo();
+      setRuntime(refreshed);
+    } catch (err) {
+      setBannerMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   useEffect(() => {
     getRuntimeInfo()
       .then((info) => {
@@ -137,9 +202,10 @@ export default function App() {
         if (info.session.username) {
           setLoginUser(info.session.username);
         }
+        runUpdateCheck(info.suggestedApiUrl || undefined, true);
       })
       .catch(() => {});
-  }, []);
+  }, [runUpdateCheck]);
 
   useEffect(() => {
     if (!loggedIn) return;
@@ -157,8 +223,10 @@ export default function App() {
     setLoginError('');
     setLoginLoading(true);
     try {
+      const cleanUrl = normalizeControlPlaneUrl(loginApiUrl);
+      setLoginApiUrl(cleanUrl);
       const sess = await loginControlPlane({
-        apiUrl: loginApiUrl.trim(),
+        apiUrl: cleanUrl,
         username: loginUser.trim(),
         password: loginPass,
       });
@@ -167,6 +235,7 @@ export default function App() {
       setLoginPass('');
       setGuestMode(false);
       setBannerMsg(`已登录 ${sess.displayName} · 自动接入 ${sess.relayEndpoints.length} 个公网中继节点`);
+      runUpdateCheck(sess.apiUrl, true);
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -285,7 +354,12 @@ export default function App() {
 
           <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 14 }}>
             <label className="sw-field">
-              <span>控制中心地址（公网 HTTPS）</span>
+              <span style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <span>控制中心地址（支持直接粘贴团队邀请链接）</span>
+                {runtime?.suggestedApiUrl && loginApiUrl === runtime.suggestedApiUrl && (
+                  <span style={{ color: '#6ee7b7', fontSize: 11 }}>已自动识别本机配置</span>
+                )}
+              </span>
               <input
                 className="sw-input sw-mono"
                 type="url"
@@ -293,6 +367,7 @@ export default function App() {
                 placeholder="https://your-server.example.com/silkwarp"
                 value={loginApiUrl}
                 onChange={(e) => setLoginApiUrl(e.target.value)}
+                onBlur={() => setLoginApiUrl((v) => normalizeControlPlaneUrl(v))}
               />
             </label>
             <label className="sw-field">
@@ -331,7 +406,7 @@ export default function App() {
           </form>
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)' }}>
-            <span style={{ fontSize: 11.5, color: '#64748b' }}>v5.0.0-beta.1 · 1-RTT AEAD + 公网中继</span>
+            <span style={{ fontSize: 11.5, color: '#64748b' }}>v{runtime?.appVersion || '5.0.0-beta.2'} · 1-RTT AEAD + 公网中继</span>
             <button
               type="button"
               style={{ background: 'transparent', border: 'none', color: '#7dd3fc', fontSize: 12, cursor: 'pointer' }}
@@ -409,6 +484,46 @@ export default function App() {
                 {runtime?.hostRunning ? '运行中' : '未启动'}
               </span>
             </div>
+          </div>
+
+          <div className="sw-status-card" style={{ gap: 8 }}>
+            <div className="sw-status-row">
+              <span className="sw-mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
+                v{runtime?.appVersion || '5.0.0-beta.2'}
+              </span>
+              <button
+                type="button"
+                disabled={updateBusy}
+                onClick={() => runUpdateCheck(sess?.apiUrl || undefined, false)}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#38bdf8',
+                  fontSize: 11.5,
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                {updateBusy ? '检查中...' : '检查更新'}
+              </button>
+            </div>
+            {updateInfo?.hasUpdate && (
+              <button
+                type="button"
+                className="sw-btn-primary"
+                disabled={updateBusy}
+                onClick={handleInstallUpdate}
+                style={{ padding: '7px 10px', fontSize: 12 }}
+              >
+                <Download size={13} />
+                极速升级 v{updateInfo.latestVersion}
+              </button>
+            )}
+            {updateStatus && (
+              <div style={{ fontSize: 11, color: updateInfo?.hasUpdate ? '#7dd3fc' : '#94a3b8', lineHeight: 1.4 }}>
+                {updateStatus}
+              </div>
+            )}
           </div>
 
           {loggedIn ? (
@@ -705,7 +820,7 @@ export default function App() {
               <div>
                 <h1 className="sw-page-title">本机受控服务与公网中继注册</h1>
                 <p className="sw-page-sub">
-                  启动原生 Rust sw-host（1.93 MB）后自动注册至公网 sw-relay（UDP 19851），外网手机/Mac/电脑随时直连本机
+                  静默无窗托管原生 Rust sw-host（1.93 MB），零多余托盘图标；关闭主窗口自动缩进唯一 SilkWarp 蓝标托盘
                 </p>
               </div>
               <button type="button" className="sw-btn-primary" onClick={handleToggleHost}>
@@ -713,6 +828,25 @@ export default function App() {
                 {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
               </button>
             </header>
+
+            {runtime?.legacyApolloRunning && (
+              <div
+                className="sw-quick-bar"
+                style={{
+                  borderColor: 'rgba(245, 158, 11, 0.35)',
+                  background: 'rgba(245, 158, 11, 0.08)',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span style={{ fontSize: 12.5, color: '#fde68a' }}>
+                  检测到旧版 v4 残留的 Apollo 托盘进程正在运行 — SilkWarp v5 已内置自研受控内核，停止后托盘将仅保留唯一 SilkWarp 蓝标。
+                </span>
+                <button type="button" className="sw-btn-ghost" onClick={handleStopLegacyApollo}>
+                  <Trash2 size={14} />
+                  停止旧版 Apollo 托盘
+                </button>
+              </div>
+            )}
 
             <section className="sw-grid-2">
               <div className="sw-card">

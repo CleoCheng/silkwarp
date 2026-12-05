@@ -39,13 +39,14 @@ mod win_impl {
             UI::{
                 Input::KeyboardAndMouse::{VK_F5, VK_F6, VK_F7, VK_F8, VK_F9},
                 WindowsAndMessaging::{
-                    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
-                    PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowTextW, ShowWindow,
-                    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HTCLIENT, MSG,
+                    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
+                    GetClientRect, PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
+                    SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+                    CW_USEDEFAULT, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG,
                     PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
                     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
                     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-                    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                    WM_SETICON, WNDCLASSW, WS_OVERLAPPEDWINDOW,
                 },
             },
         },
@@ -199,6 +200,48 @@ mod win_impl {
         closed: bool,
     }
 
+    const BRAND_ICON_ICO: &[u8] =
+        include_bytes!("../../../apps/desktop-tauri/src-tauri/icons/icon.ico");
+
+    /// Loads a crisp native Win32 `HICON` from the embedded multi-DPI SilkWarp brand `.ico`.
+    pub(crate) fn load_brand_hicon(desired_px: i32) -> Option<HICON> {
+        if BRAND_ICON_ICO.len() < 6 {
+            return None;
+        }
+        let count = u16::from_le_bytes([BRAND_ICON_ICO[4], BRAND_ICON_ICO[5]]) as usize;
+        if count == 0 || BRAND_ICON_ICO.len() < 6 + count * 16 {
+            return None;
+        }
+        let mut best: Option<(i32, usize, usize)> = None;
+        for idx in 0..count {
+            let off = 6 + idx * 16;
+            let w_raw = BRAND_ICON_ICO[off];
+            let w = if w_raw == 0 { 256 } else { i32::from(w_raw) };
+            let bytes_len = u32::from_le_bytes(BRAND_ICON_ICO[off + 8..off + 12].try_into().ok()?) as usize;
+            let data_off = u32::from_le_bytes(BRAND_ICON_ICO[off + 12..off + 16].try_into().ok()?) as usize;
+            if data_off + bytes_len > BRAND_ICON_ICO.len() || bytes_len == 0 {
+                continue;
+            }
+            let diff = (w - desired_px).abs();
+            if best.is_none_or(|(bdiff, _, _)| diff < bdiff) {
+                best = Some((diff, data_off, bytes_len));
+            }
+        }
+        let (_, data_off, bytes_len) = best?;
+        let slice = &BRAND_ICON_ICO[data_off..data_off + bytes_len];
+        unsafe {
+            CreateIconFromResourceEx(
+                slice,
+                true,
+                0x00030000,
+                desired_px,
+                desired_px,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+        }
+    }
+
     impl NativeViewerWindow {
         pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
             let (tx, rx) = mpsc::channel();
@@ -237,7 +280,7 @@ mod win_impl {
                 )
                 .context("CreateWindowExW failed")?;
 
-                // Match SilkWarp dark titlebar
+                // Match SilkWarp dark titlebar & crisp brand blue icon (no default white icon!)
                 let dark: u32 = 1;
                 let _ = DwmSetWindowAttribute(
                     hwnd,
@@ -245,6 +288,12 @@ mod win_impl {
                     (&dark as *const u32).cast(),
                     std::mem::size_of::<u32>() as u32,
                 );
+                if let Some(ico_sm) = load_brand_hicon(16) {
+                    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(ico_sm.0 as isize));
+                }
+                if let Some(ico_big) = load_brand_hicon(32) {
+                    let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(ico_big.0 as isize));
+                }
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 hwnd
             };
@@ -418,6 +467,23 @@ mod win_impl {
                 let _ = self.swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
             }
             Ok(())
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+        #[test]
+        fn embedded_brand_icon_loads_for_titlebar_and_taskbar() {
+            let sm = load_brand_hicon(16).expect("16px brand HICON must load");
+            let big = load_brand_hicon(32).expect("32px brand HICON must load");
+            assert!(!sm.is_invalid());
+            assert!(!big.is_invalid());
+            unsafe {
+                let _ = DestroyIcon(sm);
+                let _ = DestroyIcon(big);
+            }
         }
     }
 }

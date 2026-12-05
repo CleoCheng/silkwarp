@@ -13,13 +13,28 @@ export interface PersistedSession {
 
 export interface NativeRuntimeInfo {
   isTauri: boolean;
+  appVersion: string;
   os: string;
   arch: string;
   hostRunning: boolean;
   hostBind: string;
   nativeBinariesReady: boolean;
   suggestedApiUrl: string;
+  legacyApolloRunning: boolean;
   session: PersistedSession;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  source: string;
+  notes: string;
+  fileName: string;
+  size: number;
+  sha256: string;
+  downloadUrls: string[];
+  releasePageUrl: string;
 }
 
 export interface ControlPlaneDevice {
@@ -98,12 +113,14 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : EMPTY_SESSION;
   return {
     isTauri: false,
+    appVersion: '5.0.0-beta.2',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
     hostBind: '0.0.0.0:19850',
     nativeBinariesReady: true,
     suggestedApiUrl: session.apiUrl,
+    legacyApolloRunning: false,
     session,
   };
 }
@@ -221,4 +238,44 @@ export async function stopNativeHost(): Promise<string> {
     return window.__TAURI_INTERNALS__!.invoke<string>('v5_stop_host');
   }
   return '受控内核已停止';
+}
+
+export async function stopLegacyApollo(): Promise<string> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<string>('v5_stop_legacy_apollo');
+  }
+  return '已停止旧版 Apollo 进程';
+}
+
+export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateCheckResult> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<UpdateCheckResult>('v5_check_update', {
+      apiUrlOverride: apiUrlOverride || null,
+    });
+  }
+  return {
+    currentVersion: '5.0.0-beta.2',
+    latestVersion: '5.0.0-beta.2',
+    hasUpdate: false,
+    source: '自建高带宽国内镜像',
+    notes: '',
+    fileName: '',
+    size: 0,
+    sha256: '',
+    downloadUrls: [],
+    releasePageUrl: '',
+  };
+}
+
+export async function downloadAndInstallUpdate(update: UpdateCheckResult): Promise<string> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<string>('v5_download_and_install_update', {
+      params: {
+        fileName: update.fileName,
+        sha256: update.sha256,
+        downloadUrls: update.downloadUrls,
+      },
+    });
+  }
+  return 'Web 预览模式跳过安装';
 }
