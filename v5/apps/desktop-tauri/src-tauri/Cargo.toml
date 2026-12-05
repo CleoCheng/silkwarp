@@ -1,0 +1,18 @@
+[package]
+name = "silkwarp-v5-tauri"
+version = "5.0.0-alpha.1"
+edition = "2021"
+license = "MIT"
+description = "Lightweight Tauri v2 desktop launcher driving SilkWarp v5 native Rust host/client kernels"
+
+[lib]
+name = "silkwarp_v5_tauri_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

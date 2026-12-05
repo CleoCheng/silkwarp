@@ -37,7 +37,7 @@ mod win_impl {
             },
             System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
             UI::{
-                Input::KeyboardAndMouse::{VK_F6, VK_F7, VK_F8},
+                Input::KeyboardAndMouse::{VK_F5, VK_F6, VK_F7, VK_F8, VK_F9},
                 WindowsAndMessaging::{
                     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
                     PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowTextW, ShowWindow,
@@ -56,6 +56,10 @@ mod win_impl {
         Input(InputEvent),
         /// Live no-restart bitrate switch triggered by F6/F7/F8.
         LiveBitrateKbps(u32),
+        /// Toggle host speaker mute (F5).
+        ToggleHostMute,
+        /// Switch next remote monitor (F9).
+        SwitchNextMonitor,
         Closed,
     }
 
@@ -130,6 +134,10 @@ mod win_impl {
             WM_KEYDOWN | WM_KEYUP => {
                 let down = msg == WM_KEYDOWN;
                 let vk = wparam.0 as u16;
+                if down && vk == VK_F5.0 {
+                    emit_event(ViewerEvent::ToggleHostMute);
+                    return LRESULT(0);
+                }
                 if down && vk == VK_F6.0 {
                     emit_event(ViewerEvent::LiveBitrateKbps(10_000));
                     return LRESULT(0);
@@ -140,6 +148,10 @@ mod win_impl {
                 }
                 if down && vk == VK_F8.0 {
                     emit_event(ViewerEvent::LiveBitrateKbps(35_000));
+                    return LRESULT(0);
+                }
+                if down && vk == VK_F9.0 {
+                    emit_event(ViewerEvent::SwitchNextMonitor);
                     return LRESULT(0);
                 }
                 let scancode = ((lparam.0 >> 16) & 0xFF) as u16;

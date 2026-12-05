@@ -33,10 +33,17 @@ tmp/
 # Build outputs & dependencies
 dist/
 build/
+.build/
+.gradle/
+.hvigor/
+oh_modules/
 target/
 node_modules/
 __pycache__/
 *.pyc
+*.tsbuildinfo
+v5/platforms/android/app/src/main/jniLibs/
+v5/platforms/harmonyos/entry/libs/
 apps/desktop/resources/
 apps/desktop/release/
 apps/desktop/dist/

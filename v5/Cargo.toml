@@ -3,9 +3,11 @@ resolver = "2"
 members = [
     "crates/sw-proto",
     "crates/sw-transport",
+    "crates/sw-audio-win",
     "crates/sw-capture-win",
     "crates/sw-codec-win",
     "crates/sw-render-win",
+    "crates/sw-ffi",
     "crates/sw-host",
     "crates/sw-client",
 ]

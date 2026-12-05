@@ -5,6 +5,7 @@
 //! identically across Windows, macOS, Linux, and mobile targets.
 
 pub mod abr;
+pub mod audio;
 pub mod cursor;
 pub mod fec;
 
@@ -65,11 +66,16 @@ pub enum PacketKind {
     HandshakeHello = 1,
     HandshakeAck = 2,
     VideoShard = 10,
+    AudioFrame = 15,
     CursorShape = 20,
     CursorState = 21,
     InputEvent = 30,
+    TouchEvent = 31,
     ControlReconfig = 40,
     FeedbackReport = 41,
+    DisplayList = 42,
+    ClipboardText = 43,
+    SystemAction = 44,
     Ping = 50,
     Pong = 51,
 }
@@ -80,11 +86,16 @@ impl PacketKind {
             1 => Ok(Self::HandshakeHello),
             2 => Ok(Self::HandshakeAck),
             10 => Ok(Self::VideoShard),
+            15 => Ok(Self::AudioFrame),
             20 => Ok(Self::CursorShape),
             21 => Ok(Self::CursorState),
             30 => Ok(Self::InputEvent),
+            31 => Ok(Self::TouchEvent),
             40 => Ok(Self::ControlReconfig),
             41 => Ok(Self::FeedbackReport),
+            42 => Ok(Self::DisplayList),
+            43 => Ok(Self::ClipboardText),
+            44 => Ok(Self::SystemAction),
             50 => Ok(Self::Ping),
             51 => Ok(Self::Pong),
             other => Err(ProtoError::UnknownKind(other)),
@@ -283,20 +294,26 @@ pub struct ControlReconfig {
     pub force_keyframe: bool,
     /// Request re-transmission of the active cursor bitmap.
     pub request_cursor_shape: bool,
+    /// Optional monitor switch (`0xFF` = unchanged, `0..N` = target output index).
+    pub monitor_index: u8,
+    /// Audio mute control (`0` = unchanged, `1` = unmute stream, `2` = mute host speakers).
+    pub host_mute_mode: u8,
 }
 
 impl ControlReconfig {
-    pub const ENCODED_LEN: usize = 8;
+    pub const ENCODED_LEN: usize = 10;
 
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
         out.extend_from_slice(&self.target_fps.to_le_bytes());
         out.push(u8::from(self.force_keyframe));
         out.push(u8::from(self.request_cursor_shape));
+        out.push(self.monitor_index);
+        out.push(self.host_mute_mode);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
-        if buf.len() < Self::ENCODED_LEN {
+        if buf.len() < 8 {
             return Err(ProtoError::TooShort(buf.len()));
         }
         Ok(Self {
@@ -304,7 +321,199 @@ impl ControlReconfig {
             target_fps: u16::from_le_bytes([buf[4], buf[5]]),
             force_keyframe: buf[6] != 0,
             request_cursor_shape: buf[7] != 0,
+            monitor_index: buf.get(8).copied().unwrap_or(0xFF),
+            host_mute_mode: buf.get(9).copied().unwrap_or(0),
         })
+    }
+}
+
+/// Host monitor descriptor shared for live multi-monitor switching across Win/macOS/Android/HarmonyOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayInfo {
+    pub index: u8,
+    pub width: u16,
+    pub height: u16,
+    pub refresh_hz: u16,
+    pub primary: bool,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayListPacket {
+    pub active_index: u8,
+    pub displays: Vec<DisplayInfo>,
+}
+
+impl DisplayListPacket {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.active_index);
+        out.push(self.displays.len().min(32) as u8);
+        for d in self.displays.iter().take(32) {
+            out.push(d.index);
+            out.extend_from_slice(&d.width.to_le_bytes());
+            out.extend_from_slice(&d.height.to_le_bytes());
+            out.extend_from_slice(&d.refresh_hz.to_le_bytes());
+            out.push(u8::from(d.primary));
+            let name_bytes = d.name.as_bytes();
+            let nlen = name_bytes.len().min(64);
+            out.push(nlen as u8);
+            out.extend_from_slice(&name_bytes[..nlen]);
+        }
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < 2 {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        let active_index = buf[0];
+        let count = usize::from(buf[1]);
+        let mut off = 2usize;
+        let mut displays = Vec::with_capacity(count);
+        for _ in 0..count {
+            if off + 9 > buf.len() {
+                return Err(ProtoError::TooShort(buf.len()));
+            }
+            let index = buf[off];
+            let width = u16::from_le_bytes([buf[off + 1], buf[off + 2]]);
+            let height = u16::from_le_bytes([buf[off + 3], buf[off + 4]]);
+            let refresh_hz = u16::from_le_bytes([buf[off + 5], buf[off + 6]]);
+            let primary = buf[off + 7] != 0;
+            let nlen = usize::from(buf[off + 8]);
+            off += 9;
+            if off + nlen > buf.len() {
+                return Err(ProtoError::TooShort(buf.len()));
+            }
+            let name = String::from_utf8_lossy(&buf[off..off + nlen]).into_owned();
+            off += nlen;
+            displays.push(DisplayInfo {
+                index,
+                width,
+                height,
+                refresh_hz,
+                primary,
+                name,
+            });
+        }
+        Ok(Self {
+            active_index,
+            displays,
+        })
+    }
+}
+
+/// Multi-touch / mobile gesture event for Android & HarmonyOS NEXT touchscreens.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down = 1,
+    Move = 2,
+    Up = 3,
+    Cancel = 4,
+}
+
+impl TouchPhase {
+    pub fn from_u8(v: u8) -> Result<Self, ProtoError> {
+        match v {
+            1 => Ok(Self::Down),
+            2 => Ok(Self::Move),
+            3 => Ok(Self::Up),
+            4 => Ok(Self::Cancel),
+            _ => Err(ProtoError::Corrupted("invalid touch phase")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchEvent {
+    pub pointer_id: u8,
+    pub phase: TouchPhase,
+    /// Normalized coordinates `0..=65535` across the remote display.
+    pub x: u16,
+    pub y: u16,
+    /// Normalized contact pressure `0..=65535` (supports stylus / tablet pen).
+    pub pressure: u16,
+}
+
+impl TouchEvent {
+    pub const ENCODED_LEN: usize = 8;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.push(self.pointer_id);
+        out.push(self.phase as u8);
+        out.extend_from_slice(&self.x.to_le_bytes());
+        out.extend_from_slice(&self.y.to_le_bytes());
+        out.extend_from_slice(&self.pressure.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        Ok(Self {
+            pointer_id: buf[0],
+            phase: TouchPhase::from_u8(buf[1])?,
+            x: u16::from_le_bytes([buf[2], buf[3]]),
+            y: u16::from_le_bytes([buf[4], buf[5]]),
+            pressure: u16::from_le_bytes([buf[6], buf[7]]),
+        })
+    }
+}
+
+/// Cross-platform remote system action sent from any Win/macOS/Android/HarmonyOS client.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSystemAction {
+    LockScreen = 1,
+    ShowDesktop = 2,
+    TaskManager = 3,
+    CtrlAltDel = 4,
+    ToggleHostMute = 5,
+    SwitchNextMonitor = 6,
+}
+
+impl RemoteSystemAction {
+    pub fn from_u8(v: u8) -> Result<Self, ProtoError> {
+        match v {
+            1 => Ok(Self::LockScreen),
+            2 => Ok(Self::ShowDesktop),
+            3 => Ok(Self::TaskManager),
+            4 => Ok(Self::CtrlAltDel),
+            5 => Ok(Self::ToggleHostMute),
+            6 => Ok(Self::SwitchNextMonitor),
+            _ => Err(ProtoError::Corrupted("unknown system action")),
+        }
+    }
+}
+
+/// Bidirectional UTF-8 clipboard sync message (bounded to 48 KiB per UDP message).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardTextPacket {
+    pub seq: u32,
+    pub text: String,
+}
+
+impl ClipboardTextPacket {
+    pub const MAX_BYTES: usize = 48 * 1024;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let bytes = self.text.as_bytes();
+        let len = bytes.len().min(Self::MAX_BYTES);
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&(len as u32).to_le_bytes());
+        out.extend_from_slice(&bytes[..len]);
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < 8 {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        let seq = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let len = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        if len > Self::MAX_BYTES || buf.len() < 8 + len {
+            return Err(ProtoError::Corrupted("invalid clipboard payload length"));
+        }
+        let text = String::from_utf8_lossy(&buf[8..8 + len]).into_owned();
+        Ok(Self { seq, text })
     }
 }
 
@@ -505,10 +714,56 @@ mod tests {
             target_fps: 120,
             force_keyframe: true,
             request_cursor_shape: false,
+            monitor_index: 1,
+            host_mute_mode: 2,
         };
         buf.clear();
         rc.encode(&mut buf);
         assert_eq!(ControlReconfig::decode(&buf).unwrap(), rc);
+
+        let dl = DisplayListPacket {
+            active_index: 0,
+            displays: vec![
+                DisplayInfo {
+                    index: 0,
+                    width: 2560,
+                    height: 1440,
+                    refresh_hz: 144,
+                    primary: true,
+                    name: "Primary Monitor".into(),
+                },
+                DisplayInfo {
+                    index: 1,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    primary: false,
+                    name: "Virtual Display".into(),
+                },
+            ],
+        };
+        buf.clear();
+        dl.encode(&mut buf);
+        assert_eq!(DisplayListPacket::decode(&buf).unwrap(), dl);
+
+        let touch = TouchEvent {
+            pointer_id: 1,
+            phase: TouchPhase::Move,
+            x: 12345,
+            y: 54321,
+            pressure: 32000,
+        };
+        buf.clear();
+        touch.encode(&mut buf);
+        assert_eq!(TouchEvent::decode(&buf).unwrap(), touch);
+
+        let clip = ClipboardTextPacket {
+            seq: 7,
+            text: "Hello SilkWarp v5 鸿蒙/安卓/macOS!".into(),
+        };
+        buf.clear();
+        clip.encode(&mut buf);
+        assert_eq!(ClipboardTextPacket::decode(&buf).unwrap(), clip);
 
         let fb = FeedbackReport {
             acked_frame_id: 998,

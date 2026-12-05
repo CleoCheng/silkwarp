@@ -4,14 +4,17 @@
   "version": "5.0.0-alpha.1",
   "identifier": "com.silkwarp.native",
   "build": {
-    "frontendDist": "../../../apps/desktop/dist"
+    "devUrl": "http://127.0.0.1:5175",
+    "frontendDist": "../desktop-ui/dist"
   },
   "app": {
     "windows": [
       {
-        "title": "SilkWarp v5 Native",
-        "width": 1220,
-        "height": 780,
+        "title": "SilkWarp v5 · 原生极速远控",
+        "width": 1200,
+        "height": 760,
+        "minWidth": 980,
+        "minHeight": 640,
         "resizable": true,
         "decorations": true
       }
@@ -22,6 +25,6 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"]
+    "targets": ["nsis", "dmg"]
   }
 }

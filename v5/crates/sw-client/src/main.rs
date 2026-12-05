@@ -1,22 +1,24 @@
 //! SilkWarp v5 Native Single-Process Client (`sw-client`).
+#![allow(clippy::single_match, clippy::collapsible_match)]
 //!
-//! Modes:
-//! 1. Interactive single-process D3D11 Flip-Model viewer with true 0ms native
-//!    Win32 `HCURSOR` (zero double-cursor ghosting!) and live no-restart bitrate
-//!    hotkeys (`F6`=10M, `F7`=20M, `F8`=35M).
-//! 2. Headless hardware loopback benchmark (`--bench-seconds N`) verifying real
-//!    DXGI -> MF HW Encode -> AEAD UDP+FEC -> MF HW Decode -> live bitrate
-//!    reconfiguration with zero restart, outputting quantitative metrics.
+//! Full end-to-end native streaming viewer:
+//!   - Video: AEAD UDP -> Striped FEC recovery -> MF Hardware Decoder -> D3D11 Flip-Model Waitable SwapChain
+//!   - Audio: 48kHz stereo IMA-ADPCM -> WASAPI low-latency playback
+//!   - Cursor: True 0ms zero-ghosting native Win32 `HCURSOR`
+//!   - Live Controls: `F5` host mute, `F6/F7/F8` live 10M/20M/35M bitrate (zero restart!), `F9` switch remote monitor
 
 use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
+use sw_audio_win::WasapiAudioPlayer;
 use sw_codec_win::{create_hardware_d3d11_device, MfHardwareDecoder};
 use sw_proto::{
+    audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
     fec::FecFrameAssembler,
-    frame_flags, ControlReconfig, PacketKind, VideoCodec, VideoShardHeader,
+    frame_flags, ControlReconfig, DisplayListPacket, PacketKind, RemoteSystemAction, VideoCodec,
+    VideoShardHeader,
 };
 use sw_render_win::{NativeViewerWindow, ViewerEvent};
 use sw_transport::{connect_client, now_us, ReceiverTelemetry};
@@ -36,6 +38,9 @@ struct Args {
     /// Initial target bitrate in kbps
     #[arg(long, default_value_t = 20_000)]
     bitrate_kbps: u32,
+    /// Disable local audio playback
+    #[arg(long, default_value_t = false)]
+    no_audio: bool,
     /// Headless real-hardware end-to-end benchmark duration in seconds (0 = open GUI viewer)
     #[arg(long, default_value_t = 0)]
     bench_seconds: u64,
@@ -52,8 +57,8 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let codec = match args.codec.to_ascii_lowercase().as_str() {
-        "hevc" | "h265" | "h.265" => VideoCodec::Hevc,
-        _ => VideoCodec::H264,
+        "h264" | "avc" => VideoCodec::H264,
+        _ => VideoCodec::Hevc,
     };
 
     let t0 = Instant::now();
@@ -83,7 +88,7 @@ async fn main() -> Result<()> {
     let mut viewer = if args.bench_seconds == 0 {
         Some(NativeViewerWindow::new(
             &format!(
-                "SilkWarp v5 Native | {}x{} {} | F6:10M F7:20M F8:35M",
+                "SilkWarp v5 Native | {}x{} {} | F5:静音 F6/F7/F8:画质 F9:切屏",
                 neg.max_width,
                 neg.max_height,
                 neg.preferred_codec.name()
@@ -91,6 +96,12 @@ async fn main() -> Result<()> {
             u32::from(neg.max_width).min(1600),
             u32::from(neg.max_height).min(900),
         )?)
+    } else {
+        None
+    };
+
+    let mut audio_player = if args.bench_seconds == 0 && !args.no_audio {
+        WasapiAudioPlayer::new().ok()
     } else {
         None
     };
@@ -106,11 +117,6 @@ async fn main() -> Result<()> {
         u32::from(neg.max_width),
         u32::from(neg.max_height),
     )?;
-    tracing::info!(
-        hardware_decoder = decoder.is_hardware,
-        codec = decoder.codec.name(),
-        "Media Foundation decoder initialized"
-    );
 
     let mut assembler = FecFrameAssembler::new(4);
     let mut telemetry = ReceiverTelemetry::new();
@@ -123,6 +129,8 @@ async fn main() -> Result<()> {
     let mut acked_frame_id: u32 = 0;
     let mut pending_pli = false;
     let mut decoded_frames: u64 = 0;
+    let mut audio_frames_rx: u64 = 0;
+    let mut display_count: usize = 0;
     let mut cursor_separated_frames: u64 = 0;
     let mut cursor_shapes_received: u64 = 0;
     let mut cursor_states_received: u64 = 0;
@@ -134,13 +142,17 @@ async fn main() -> Result<()> {
     loop {
         if args.bench_seconds > 0 {
             let elapsed = started.elapsed();
-            if !mid_bench_reconfig_sent && elapsed >= Duration::from_secs(args.bench_seconds / 2).max(Duration::from_secs(1)) {
+            if !mid_bench_reconfig_sent
+                && elapsed >= Duration::from_secs(args.bench_seconds / 2).max(Duration::from_secs(1))
+            {
                 mid_bench_reconfig_sent = true;
                 let rc = ControlReconfig {
                     target_bitrate_kbps: (args.bitrate_kbps / 2).max(6_000),
                     target_fps: 0,
                     force_keyframe: true,
                     request_cursor_shape: true,
+                    monitor_index: 0xFF,
+                    host_mute_mode: 0,
                 };
                 let mut buf = Vec::new();
                 rc.encode(&mut buf);
@@ -169,10 +181,22 @@ async fn main() -> Result<()> {
                             target_fps: 0,
                             force_keyframe: false,
                             request_cursor_shape: false,
+                            monitor_index: 0xFF,
+                            host_mute_mode: 0,
                         };
                         let mut buf = Vec::new();
                         rc.encode(&mut buf);
                         let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                    }
+                    ViewerEvent::ToggleHostMute => {
+                        let _ = session
+                            .send_packet(PacketKind::SystemAction, 0, &[RemoteSystemAction::ToggleHostMute as u8])
+                            .await;
+                    }
+                    ViewerEvent::SwitchNextMonitor => {
+                        let _ = session
+                            .send_packet(PacketKind::SystemAction, 0, &[RemoteSystemAction::SwitchNextMonitor as u8])
+                            .await;
                     }
                     ViewerEvent::Closed => return Ok(()),
                 }
@@ -203,7 +227,7 @@ async fn main() -> Result<()> {
                 let fps_avg = decoded_frames as f64 / started.elapsed().as_secs_f64().max(0.1);
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
                 v.set_title(&format!(
-                    "SilkWarp v5 Native | {}x{} | {:.1} FPS | {:.1} Mbps | RTT {:.1}ms | 0ms 硬件光标 | F6:10M F7:20M F8:35M",
+                    "SilkWarp v5 Native | {}x{} | {:.1} FPS | {:.1} Mbps | RTT {:.1}ms | 0ms 硬件光标 | F5静音 F6/F7/F8码率 F9切屏",
                     neg.max_width,
                     neg.max_height,
                     fps_avg,
@@ -244,6 +268,31 @@ async fn main() -> Result<()> {
                             if assembler.dropped_frames > prev_drops {
                                 pending_pli = true;
                             }
+                        }
+                    }
+                    PacketKind::AudioFrame => {
+                        if let Ok(apkt) = AudioFramePacket::decode(&body) {
+                            audio_frames_rx += 1;
+                            if let Some(player) = audio_player.as_mut() {
+                                let _ = player.play_packet(&apkt);
+                            } else if apkt.codec == AudioCodec::ImaAdpcm {
+                                // Validate audio decode even in headless benchmark mode
+                                let _ = decode_ima_adpcm(
+                                    &apkt.payload,
+                                    apkt.channels,
+                                    apkt.samples_per_channel,
+                                );
+                            }
+                        }
+                    }
+                    PacketKind::DisplayList => {
+                        if let Ok(dl) = DisplayListPacket::decode(&body) {
+                            display_count = dl.displays.len();
+                            tracing::info!(
+                                active = dl.active_index,
+                                displays = display_count,
+                                "Received host multi-monitor display list"
+                            );
                         }
                     }
                     PacketKind::CursorShape => {
@@ -295,7 +344,9 @@ async fn main() -> Result<()> {
         println!("HANDSHAKE_MS={handshake_ms:.2}");
         println!("RESOLUTION={}x{}", neg.max_width, neg.max_height);
         println!("CODEC={}", neg.preferred_codec.name());
+        println!("DISPLAYS_DETECTED={display_count}");
         println!("DECODED_FRAMES={decoded_frames}");
+        println!("AUDIO_FRAMES_RX={audio_frames_rx}");
         println!("AVG_FPS={avg_fps:.2}");
         println!("AVG_DECODE_MS={avg_dec_ms:.2}");
         println!("AVG_E2E_MS={avg_e2e_ms:.2}");

@@ -523,6 +523,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "sw-audio-win"
+version = "5.0.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "sw-proto",
+ "windows",
+]
+
+[[package]]
 name = "sw-capture-win"
 version = "5.0.0-alpha.1"
 dependencies = [
@@ -538,6 +547,7 @@ version = "5.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
+ "sw-audio-win",
  "sw-codec-win",
  "sw-proto",
  "sw-render-win",
@@ -558,11 +568,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "sw-ffi"
+version = "5.0.0-alpha.1"
+dependencies = [
+ "sw-proto",
+ "sw-transport",
+ "tokio",
+]
+
+[[package]]
 name = "sw-host"
 version = "5.0.0-alpha.1"
 dependencies = [
  "anyhow",
  "clap",
+ "sw-audio-win",
  "sw-capture-win",
  "sw-codec-win",
  "sw-proto",

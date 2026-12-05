@@ -1,0 +1,4 @@
+module CSilkWarp {
+    header "silkwarp_v5.h"
+    export *
+}

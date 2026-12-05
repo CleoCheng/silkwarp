@@ -14,8 +14,11 @@
 #[cfg(windows)]
 mod win_impl {
     use anyhow::{anyhow, Context, Result};
-    use sw_proto::cursor::{
-        hash_cursor_shape, normalize_dxgi_cursor, CursorShape, CursorState, RawCursorFormat,
+    use sw_proto::{
+        cursor::{
+            hash_cursor_shape, normalize_dxgi_cursor, CursorShape, CursorState, RawCursorFormat,
+        },
+        DisplayInfo,
     };
     use windows::{
         core::Interface,
@@ -310,6 +313,72 @@ mod win_impl {
 
         pub fn dimensions(&self) -> (u32, u32) {
             (self.width, self.height)
+        }
+
+        /// Enumerates all desktop-attached DXGI displays for multi-monitor switching.
+        pub fn list_displays(&self) -> Vec<DisplayInfo> {
+            let mut displays = Vec::new();
+            unsafe {
+                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+                    let mut a_idx = 0u32;
+                    while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
+                        a_idx += 1;
+                        let mut o_idx = 0u32;
+                        while let Ok(output) = adapter.EnumOutputs(o_idx) {
+                            o_idx += 1;
+                            if let Ok(desc) = output.GetDesc() {
+                                if !desc.AttachedToDesktop.as_bool() {
+                                    continue;
+                                }
+                                let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u16;
+                                let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u16;
+                                let primary = desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0;
+                                let end = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
+                                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
+                                let index = displays.len() as u8;
+                                displays.push(DisplayInfo {
+                                    index,
+                                    width: w,
+                                    height: h,
+                                    refresh_hz: 60,
+                                    primary,
+                                    name,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if displays.is_empty() {
+                displays.push(DisplayInfo {
+                    index: 0,
+                    width: self.width as u16,
+                    height: self.height as u16,
+                    refresh_hz: 60,
+                    primary: true,
+                    name: "Primary Display".into(),
+                });
+            }
+            displays
+        }
+
+        /// Switches active DXGI monitor output live (falls back gracefully if unavailable).
+        pub fn switch_monitor(&mut self, target_index: u32) -> Result<bool> {
+            if let Ok((device, context, duplication, width, height)) = Self::try_open_dxgi(target_index) {
+                self.device = device;
+                self.context = context;
+                self.backend = CaptureBackend::Dxgi {
+                    duplication,
+                    output_index: target_index,
+                    pointer_buf: Vec::with_capacity(64 * 1024),
+                };
+                self.width = width;
+                self.height = height;
+                self.copy_tex = None;
+                self.backend_name = "dxgi_duplication";
+                return Ok(true);
+            }
+            Ok(false)
         }
 
         fn ensure_copy_texture_dims(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
@@ -625,7 +694,7 @@ mod win_impl {
             );
             let w = bm.bmWidth.clamp(1, 128) as u16;
             let total_h = bm.bmHeight.abs().clamp(2, 256) as u16;
-            let row_pitch = (((usize::from(w) + 31) / 32) * 4).max(4);
+            let row_pitch = (usize::from(w).div_ceil(32) * 4).max(4);
             let mut bits = vec![0u8; row_pitch * usize::from(total_h)];
             // BITMAPINFO with 2-color palette (black + white) for 1-bpp GetDIBits
             #[repr(C)]

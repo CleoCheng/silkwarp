@@ -24,12 +24,13 @@ pub fn choose_parity_count(data_shards: u16, fec_ratio_permille: u16) -> u16 {
     if data_shards == 0 || fec_ratio_permille == 0 {
         return 0;
     }
-    let raw = ((u32::from(data_shards) * u32::from(fec_ratio_permille) + 999) / 1000) as u16;
+    let raw = (u32::from(data_shards) * u32::from(fec_ratio_permille)).div_ceil(1000) as u16;
     raw.max(1).min(data_shards).min(MAX_PARITY_SHARDS)
 }
 
 /// Packetizes an encoded video frame into `K` equal-length data shards plus
 /// `P` interleaved XOR parity shards.
+#[allow(clippy::too_many_arguments)]
 pub fn encode_frame_shards(
     frame_id: u32,
     codec: VideoCodec,
@@ -42,8 +43,11 @@ pub fn encode_frame_shards(
     fec_ratio_permille: u16,
 ) -> Vec<EncodedShard> {
     let max_payload = max_shard_payload.max(256);
-    let data_count = ((frame_bytes.len().max(1) + max_payload - 1) / max_payload) as u16;
-    let shard_len = ((frame_bytes.len().max(1) + usize::from(data_count) - 1) / usize::from(data_count))
+    let data_count = frame_bytes.len().max(1).div_ceil(max_payload) as u16;
+    let shard_len = frame_bytes
+        .len()
+        .max(1)
+        .div_ceil(usize::from(data_count))
         .min(max_payload);
     let parity_count = choose_parity_count(data_count, fec_ratio_permille);
 
@@ -341,7 +345,7 @@ mod tests {
         let mut recovered = None;
         // Drop 3 consecutive adjacent data shards (indices 3, 4, 5) — simulating a real Wi-Fi burst!
         for shard in shards {
-            if matches!(shard.header.shard_idx, 3 | 4 | 5) {
+            if matches!(shard.header.shard_idx, 3..=5) {
                 continue;
             }
             if let Some(frame) = asm.push_shard(&shard.header, &shard.payload).unwrap() {

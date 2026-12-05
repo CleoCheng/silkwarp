@@ -1,4 +1,9 @@
 //! Independent Zero-Latency Cursor Channel protocol.
+#![allow(
+    unknown_lints,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::manual_is_multiple_of
+)]
 //!
 //! Instead of baking the remote cursor into the video stream (which forces a
 //! painful trade-off between network lag and double-cursor ghosting), SilkWarp v5
@@ -88,7 +93,7 @@ pub fn normalize_dxgi_cursor(
                 return Err(ProtoError::Corrupted("invalid monochrome cursor height"));
             }
             let h = usize::from(logical_h);
-            let min_row_bytes = (w + 7) / 8;
+            let min_row_bytes = w.div_ceil(8);
             if pitch < min_row_bytes || raw.len() < pitch * h * 2 {
                 return Err(ProtoError::Corrupted("monochrome cursor buffer too short"));
             }

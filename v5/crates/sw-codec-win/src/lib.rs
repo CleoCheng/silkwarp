@@ -289,12 +289,10 @@ mod win_impl {
             if enum_res.is_ok() && count > 0 && !ptr.is_null() {
                 let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
                 let mut activated: Option<IMFTransform> = None;
-                for item in slice {
-                    if let Some(act) = item {
-                        if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
-                            activated = Some(mft);
-                            break;
-                        }
+                for act in slice.iter().flatten() {
+                    if let Ok(mft) = unsafe { act.ActivateObject::<IMFTransform>() } {
+                        activated = Some(mft);
+                        break;
                     }
                 }
                 unsafe {

@@ -1,0 +1,7 @@
+{
+  "modelVersion": "5.0.0",
+  "name": "silkwarp-harmonyos",
+  "version": "5.0.0-alpha.1",
+  "description": "SilkWarp v5 HarmonyOS NEXT Native Remote Desktop Client (Rust sw-ffi + AVCodec + XComponent + OHAudio)",
+  "dependencies": {}
+}

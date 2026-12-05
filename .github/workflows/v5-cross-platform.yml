@@ -1,0 +1,132 @@
+name: SilkWarp v5 Cross-Platform Native Build
+
+on:
+  push:
+    branches: [v5-native]
+    paths:
+      - 'v5/**'
+      - '.github/workflows/v5-cross-platform.yml'
+  pull_request:
+    branches: [v5-native]
+    paths:
+      - 'v5/**'
+  workflow_dispatch:
+
+jobs:
+  windows-x64:
+    name: Windows x64 (Rust Kernel + sw-ffi + Desktop UI)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run Rust workspace unit & C-ABI tests
+        working-directory: v5
+        run: cargo test --workspace
+      - name: Run Rust clippy strict check
+        working-directory: v5
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build Windows Release binaries (sw-host, sw-client, sw_ffi.dll)
+        working-directory: v5
+        run: cargo build --release --workspace
+      - name: Build v5 Desktop UI
+        working-directory: v5/apps/desktop-ui
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+      - name: Upload Windows v5 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: silkwarp-v5-windows-x64
+          path: |
+            v5/target/release/sw-host.exe
+            v5/target/release/sw-client.exe
+            v5/target/release/sw_ffi.dll
+            v5/crates/sw-ffi/include/silkwarp_v5.h
+
+  macos-universal:
+    name: macOS Universal (libsw_ffi.a + Swift VideoToolbox/Metal App)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Test cross-platform Rust crates on macOS
+        working-directory: v5
+        run: cargo test -p sw-proto -p sw-transport -p sw-ffi
+      - name: Build Universal libsw_ffi.a (arm64 + x86_64)
+        working-directory: v5
+        run: |
+          cargo build --release -p sw-ffi --target aarch64-apple-darwin
+          cargo build --release -p sw-ffi --target x86_64-apple-darwin
+          mkdir -p target/universal-macos
+          lipo -create \
+            target/aarch64-apple-darwin/release/libsw_ffi.a \
+            target/x86_64-apple-darwin/release/libsw_ffi.a \
+            -output target/universal-macos/libsw_ffi.a
+      - name: Build macOS Native Swift App (VideoToolbox + Metal + NSCursor)
+        working-directory: v5/platforms/macos
+        env:
+          SW_FFI_LIB_DIR: ${{ github.workspace }}/v5/target/universal-macos
+        run: swift build -c release
+      - name: Upload macOS v5 Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: silkwarp-v5-macos-universal
+          path: |
+            v5/target/universal-macos/libsw_ffi.a
+            v5/platforms/macos/.build/release/SilkWarpMacApp
+
+  android-ndk:
+    name: Android NDK (arm64-v8a & x86_64 libsw_ffi.so)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Build Android JNI shared libraries (arm64-v8a & x86_64)
+        working-directory: v5
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 \
+            -o platforms/android/app/src/main/jniLibs \
+            build --release -p sw-ffi
+      - name: Upload Android JNI Libraries
+        uses: actions/upload-artifact@v4
+        with:
+          name: silkwarp-v5-android-jnilibs
+          path: |
+            v5/platforms/android/app/src/main/jniLibs/**/libsw_ffi.so
+            v5/crates/sw-ffi/include/silkwarp_v5.h
+
+  harmonyos-core:
+    name: HarmonyOS NEXT Core & C99/C++17 ABI Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test portable Rust core crates (sw-proto, sw-transport, sw-ffi)
+        working-directory: v5
+        run: cargo test -p sw-proto -p sw-transport -p sw-ffi
+      - name: Verify silkwarp_v5.h strict C99 & C++17 compatibility
+        working-directory: v5
+        run: |
+          printf '#include "crates/sw-ffi/include/silkwarp_v5.h"\nint main(void){return 0;}\n' \
+            | gcc -x c -std=c99 -Wall -Wextra -Werror -pedantic -fsyntax-only -
+          printf '#include "crates/sw-ffi/include/silkwarp_v5.h"\nint main(){return 0;}\n' \
+            | g++ -x c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsyntax-only -
+      - name: Verify HarmonyOS NEXT project descriptors
+        working-directory: v5/platforms/harmonyos
+        run: |
+          test -f build-profile.json5
+          test -f oh-package.json5
+          test -f entry/src/main/module.json5
+          test -f entry/src/main/cpp/napi_silkwarp.cpp
+          test -f entry/src/main/ets/pages/RemoteSessionPage.ets
