@@ -45,12 +45,10 @@ jobs:
           Copy-Item "v5/target/release/sw-host.exe" "v5/apps/desktop-tauri/src-tauri/bin/" -Force
           Copy-Item "v5/target/release/sw-client.exe" "v5/apps/desktop-tauri/src-tauri/bin/" -Force
           Copy-Item "v5/target/release/sw_ffi.dll" "v5/apps/desktop-tauri/src-tauri/bin/" -Force
-      - name: Install Tauri CLI v2 & build Windows NSIS installer
+      - name: Build Windows NSIS installer via Tauri CLI v2
         shell: pwsh
         working-directory: v5/apps/desktop-tauri
-        run: |
-          cargo install tauri-cli --version "^2.0" --locked
-          cargo tauri build --bundles nsis
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis
       - name: Assemble Windows Portable ZIP
         shell: pwsh
         run: |
