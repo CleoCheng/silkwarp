@@ -1,0 +1,414 @@
+//! Single-process Windows Direct3D11 Flip-Model native viewer window with
+//! 0ms hardware `HCURSOR`, live no-restart bitrate hotkeys, and zero-overhead
+//! D3D11 VideoProcessor NV12 -> BGRA presentation.
+
+pub mod native_cursor;
+
+#[cfg(windows)]
+mod win_impl {
+    use crate::native_cursor::NativeCursorManager;
+    use anyhow::{anyhow, Context, Result};
+    use std::cell::RefCell;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use sw_codec_win::{create_gpu_texture, upload_nv12_to_texture, DecodedNv12Frame, GpuColorConverter};
+    use sw_proto::{cursor::CursorShape, InputEvent};
+    use windows::{
+        core::{w, Interface, HSTRING},
+        Win32::{
+            Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+                Direct3D11::{
+                    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+                    ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+                },
+                Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
+                Dxgi::{
+                    Common::{
+                        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+                        DXGI_SAMPLE_DESC,
+                    },
+                    IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+                    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                },
+            },
+            System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
+            UI::{
+                Input::KeyboardAndMouse::{VK_F6, VK_F7, VK_F8},
+                WindowsAndMessaging::{
+                    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect,
+                    PeekMessageW, PostQuitMessage, RegisterClassW, SetWindowTextW, ShowWindow,
+                    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HTCLIENT, MSG,
+                    PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+                    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+                    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+                    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                },
+            },
+        },
+    };
+
+    #[derive(Debug, Clone)]
+    pub enum ViewerEvent {
+        Input(InputEvent),
+        /// Live no-restart bitrate switch triggered by F6/F7/F8.
+        LiveBitrateKbps(u32),
+        Closed,
+    }
+
+    struct WindowState {
+        tx: Sender<ViewerEvent>,
+        cursor: NativeCursorManager,
+    }
+
+    thread_local! {
+        static ACTIVE_STATE: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_SETCURSOR => {
+                let hit = (lparam.0 & 0xFFFF) as u32;
+                if hit == HTCLIENT {
+                    ACTIVE_STATE.with(|cell| {
+                        if let Some(st) = cell.borrow().as_ref() {
+                            st.cursor.apply_to_os();
+                        }
+                    });
+                    return LRESULT(1);
+                }
+            }
+            WM_MOUSEMOVE => {
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let cw = (rc.right - rc.left).max(1) as f32;
+                let ch = (rc.bottom - rc.top).max(1) as f32;
+                let px = (lparam.0 & 0xFFFF) as i16 as f32;
+                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                let nx = ((px / cw).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                let ny = ((py / ch).clamp(0.0, 1.0) * 65535.0).round() as u16;
+                emit_event(ViewerEvent::Input(InputEvent::MouseMoveAbs { x: nx, y: ny }));
+                return LRESULT(0);
+            }
+            WM_LBUTTONDOWN => {
+                emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 0, down: true }));
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 0, down: false }));
+                return LRESULT(0);
+            }
+            WM_RBUTTONDOWN => {
+                emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 1, down: true }));
+                return LRESULT(0);
+            }
+            WM_RBUTTONUP => {
+                emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 1, down: false }));
+                return LRESULT(0);
+            }
+            WM_MBUTTONDOWN => {
+                emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 2, down: true }));
+                return LRESULT(0);
+            }
+            WM_MBUTTONUP => {
+                emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 2, down: false }));
+                return LRESULT(0);
+            }
+            WM_MOUSEWHEEL => {
+                let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+                emit_event(ViewerEvent::Input(InputEvent::MouseWheel { dx: 0, dy: delta }));
+                return LRESULT(0);
+            }
+            WM_KEYDOWN | WM_KEYUP => {
+                let down = msg == WM_KEYDOWN;
+                let vk = wparam.0 as u16;
+                if down && vk == VK_F6.0 {
+                    emit_event(ViewerEvent::LiveBitrateKbps(10_000));
+                    return LRESULT(0);
+                }
+                if down && vk == VK_F7.0 {
+                    emit_event(ViewerEvent::LiveBitrateKbps(20_000));
+                    return LRESULT(0);
+                }
+                if down && vk == VK_F8.0 {
+                    emit_event(ViewerEvent::LiveBitrateKbps(35_000));
+                    return LRESULT(0);
+                }
+                let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
+                let extended = ((lparam.0 >> 24) & 1) != 0;
+                emit_event(ViewerEvent::Input(InputEvent::Key {
+                    scancode,
+                    extended,
+                    down,
+                }));
+                return LRESULT(0);
+            }
+            WM_CLOSE => {
+                emit_event(ViewerEvent::Closed);
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn emit_event(ev: ViewerEvent) {
+        ACTIVE_STATE.with(|cell| {
+            if let Some(st) = cell.borrow().as_ref() {
+                let _ = st.tx.send(ev);
+            }
+        });
+    }
+
+    pub struct NativeViewerWindow {
+        hwnd: HWND,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        swap_chain: IDXGISwapChain1,
+        waitable: HANDLE,
+        converter: Option<GpuColorConverter>,
+        nv12_upload: Option<ID3D11Texture2D>,
+        video_w: u32,
+        video_h: u32,
+        events_rx: Receiver<ViewerEvent>,
+        closed: bool,
+    }
+
+    impl NativeViewerWindow {
+        pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
+            let (tx, rx) = mpsc::channel();
+            ACTIVE_STATE.with(|cell| {
+                *cell.borrow_mut() = Some(WindowState {
+                    tx,
+                    cursor: NativeCursorManager::new(),
+                });
+            });
+
+            let hwnd = unsafe {
+                let hinstance = GetModuleHandleW(None)?;
+                let class_name = w!("SilkWarpV5NativeViewer");
+                let wc = WNDCLASSW {
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinstance.into(),
+                    lpszClassName: class_name,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+                let title_h = HSTRING::from(title);
+                let hwnd = CreateWindowExW(
+                    Default::default(),
+                    class_name,
+                    &title_h,
+                    WS_OVERLAPPEDWINDOW,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    width.clamp(640, 1920) as i32,
+                    height.clamp(400, 1080) as i32,
+                    None,
+                    None,
+                    hinstance,
+                    None,
+                )
+                .context("CreateWindowExW failed")?;
+
+                // Match SilkWarp dark titlebar
+                let dark: u32 = 1;
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&dark as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                hwnd
+            };
+
+            let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let mut device = None;
+            let mut context = None;
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .context("viewer D3D11CreateDevice failed")?;
+            }
+            let device = device.ok_or_else(|| anyhow!("null viewer D3D11 device"))?;
+            let context = context.ok_or_else(|| anyhow!("null viewer D3D11 context"))?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
+
+            let (swap_chain, waitable) = unsafe {
+                let dxgi_dev: IDXGIDevice = device.cast()?;
+                let adapter = dxgi_dev.GetAdapter()?;
+                let factory: IDXGIFactory2 = adapter.GetParent()?;
+                let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: width.max(64),
+                    Height: height.max(64),
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+                };
+                let sc = factory
+                    .CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)
+                    .context("CreateSwapChainForHwnd failed")?;
+                let sc2: IDXGISwapChain2 = sc.cast()?;
+                let _ = sc2.SetMaximumFrameLatency(1);
+                let waitable = sc2.GetFrameLatencyWaitableObject();
+                (sc, waitable)
+            };
+
+            Ok(Self {
+                hwnd,
+                device,
+                context,
+                swap_chain,
+                waitable,
+                converter: None,
+                nv12_upload: None,
+                video_w: 0,
+                video_h: 0,
+                events_rx: rx,
+                closed: false,
+            })
+        }
+
+        pub fn device(&self) -> &ID3D11Device {
+            &self.device
+        }
+
+        pub fn set_title(&self, title: &str) {
+            let h = HSTRING::from(title);
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, &h);
+            }
+        }
+
+        pub fn update_cursor_shape(&self, shape: &CursorShape) {
+            ACTIVE_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.cursor.register_shape(shape);
+                    st.cursor.apply_to_os();
+                }
+            });
+        }
+
+        pub fn update_cursor_state(&self, shape_id: u64, visible: bool) {
+            ACTIVE_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.cursor.set_state(shape_id, visible);
+                    st.cursor.apply_to_os();
+                }
+            });
+        }
+
+        pub fn pump_events(&mut self) -> Vec<ViewerEvent> {
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        self.closed = true;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            let mut out = Vec::new();
+            while let Ok(ev) = self.events_rx.try_recv() {
+                if matches!(ev, ViewerEvent::Closed) {
+                    self.closed = true;
+                }
+                out.push(ev);
+            }
+            out
+        }
+
+        pub fn is_closed(&self) -> bool {
+            self.closed
+        }
+
+        /// Presents a decoded NV12 frame straight to the Flip-Model SwapChain via GPU VideoProcessor.
+        pub fn present_nv12(&mut self, frame: &DecodedNv12Frame) -> Result<()> {
+            if frame.width == 0 || frame.height == 0 {
+                return Ok(());
+            }
+            if self.video_w != frame.width || self.video_h != frame.height || self.converter.is_none() {
+                self.converter = Some(GpuColorConverter::new(
+                    &self.device,
+                    &self.context,
+                    frame.width,
+                    frame.height,
+                )?);
+                self.nv12_upload = Some(create_gpu_texture(
+                    &self.device,
+                    frame.width,
+                    frame.height,
+                    DXGI_FORMAT_NV12,
+                )?);
+                self.video_w = frame.width;
+                self.video_h = frame.height;
+            }
+
+            let src_tex = if let Some(gpu_tex) = &frame.gpu_texture {
+                gpu_tex.clone()
+            } else {
+                let upload_tex = self
+                    .nv12_upload
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("missing NV12 upload texture"))?;
+                upload_nv12_to_texture(
+                    &self.device,
+                    &self.context,
+                    &frame.nv12_bytes,
+                    frame.width,
+                    frame.height,
+                    upload_tex,
+                )?;
+                upload_tex.clone()
+            };
+
+            unsafe {
+                let _ = WaitForSingleObject(self.waitable, 16);
+                let backbuffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
+                if let Some(conv) = &self.converter {
+                    conv.blit(&src_tex, &backbuffer)?;
+                }
+                let _ = self.swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::{NativeViewerWindow, ViewerEvent};

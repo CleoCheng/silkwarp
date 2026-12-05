@@ -1,0 +1,311 @@
+//! SilkWarp v5 Native Single-Process Client (`sw-client`).
+//!
+//! Modes:
+//! 1. Interactive single-process D3D11 Flip-Model viewer with true 0ms native
+//!    Win32 `HCURSOR` (zero double-cursor ghosting!) and live no-restart bitrate
+//!    hotkeys (`F6`=10M, `F7`=20M, `F8`=35M).
+//! 2. Headless hardware loopback benchmark (`--bench-seconds N`) verifying real
+//!    DXGI -> MF HW Encode -> AEAD UDP+FEC -> MF HW Decode -> live bitrate
+//!    reconfiguration with zero restart, outputting quantitative metrics.
+
+use anyhow::Result;
+use clap::Parser;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+use sw_codec_win::{create_hardware_d3d11_device, MfHardwareDecoder};
+use sw_proto::{
+    cursor::{CursorShape, CursorState},
+    fec::FecFrameAssembler,
+    frame_flags, ControlReconfig, PacketKind, VideoCodec, VideoShardHeader,
+};
+use sw_render_win::{NativeViewerWindow, ViewerEvent};
+use sw_transport::{connect_client, now_us, ReceiverTelemetry};
+
+#[derive(Parser, Debug)]
+#[command(name = "sw-client", about = "SilkWarp v5 Native Single-Process Remote Viewer")]
+struct Args {
+    /// Host UDP address (e.g. 127.0.0.1:19850)
+    #[arg(long, default_value = "127.0.0.1:19850")]
+    connect: SocketAddr,
+    /// Preferred video codec: hevc (default) or h264
+    #[arg(long, default_value = "hevc")]
+    codec: String,
+    /// Target FPS
+    #[arg(long, default_value_t = 60)]
+    fps: u16,
+    /// Initial target bitrate in kbps
+    #[arg(long, default_value_t = 20_000)]
+    bitrate_kbps: u32,
+    /// Headless real-hardware end-to-end benchmark duration in seconds (0 = open GUI viewer)
+    #[arg(long, default_value_t = 0)]
+    bench_seconds: u64,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let args = Args::parse();
+    let codec = match args.codec.to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" => VideoCodec::Hevc,
+        _ => VideoCodec::H264,
+    };
+
+    let t0 = Instant::now();
+    let session = connect_client(
+        args.connect,
+        codec,
+        2560,
+        1440,
+        args.fps,
+        args.bitrate_kbps,
+        Duration::from_secs(5),
+    )
+    .await?;
+    let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let neg = session.negotiated.clone();
+    tracing::info!(
+        host = %session.peer_addr(),
+        handshake_ms = format!("{handshake_ms:.2}"),
+        width = neg.max_width,
+        height = neg.max_height,
+        codec = neg.preferred_codec.name(),
+        fps = neg.target_fps,
+        bitrate_kbps = neg.target_bitrate_kbps,
+        "Connected via SilkWarp v5 AEAD UDP"
+    );
+
+    let mut viewer = if args.bench_seconds == 0 {
+        Some(NativeViewerWindow::new(
+            &format!(
+                "SilkWarp v5 Native | {}x{} {} | F6:10M F7:20M F8:35M",
+                neg.max_width,
+                neg.max_height,
+                neg.preferred_codec.name()
+            ),
+            u32::from(neg.max_width).min(1600),
+            u32::from(neg.max_height).min(900),
+        )?)
+    } else {
+        None
+    };
+
+    let headless_dev = if viewer.is_none() {
+        create_hardware_d3d11_device().ok()
+    } else {
+        None
+    };
+    let mut decoder = MfHardwareDecoder::new(
+        viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+        neg.preferred_codec,
+        u32::from(neg.max_width),
+        u32::from(neg.max_height),
+    )?;
+    tracing::info!(
+        hardware_decoder = decoder.is_hardware,
+        codec = decoder.codec.name(),
+        "Media Foundation decoder initialized"
+    );
+
+    let mut assembler = FecFrameAssembler::new(4);
+    let mut telemetry = ReceiverTelemetry::new();
+    let mut rx_buf = vec![0u8; 65536];
+
+    let started = Instant::now();
+    let mut last_feedback = Instant::now();
+    let mut last_ping = Instant::now();
+    let mut last_title_update = Instant::now();
+    let mut acked_frame_id: u32 = 0;
+    let mut pending_pli = false;
+    let mut decoded_frames: u64 = 0;
+    let mut cursor_separated_frames: u64 = 0;
+    let mut cursor_shapes_received: u64 = 0;
+    let mut cursor_states_received: u64 = 0;
+    let mut total_decode_us: u64 = 0;
+    let mut total_e2e_us: u64 = 0;
+    let mut mid_bench_reconfig_sent = false;
+    let mut current_rx_kbps: u32 = 0;
+
+    loop {
+        if args.bench_seconds > 0 {
+            let elapsed = started.elapsed();
+            if !mid_bench_reconfig_sent && elapsed >= Duration::from_secs(args.bench_seconds / 2).max(Duration::from_secs(1)) {
+                mid_bench_reconfig_sent = true;
+                let rc = ControlReconfig {
+                    target_bitrate_kbps: (args.bitrate_kbps / 2).max(6_000),
+                    target_fps: 0,
+                    force_keyframe: true,
+                    request_cursor_shape: true,
+                };
+                let mut buf = Vec::new();
+                rc.encode(&mut buf);
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                tracing::info!(
+                    new_bitrate_kbps = rc.target_bitrate_kbps,
+                    "Sent mid-stream live bitrate reconfigure (zero restart test)"
+                );
+            }
+            if elapsed >= Duration::from_secs(args.bench_seconds) {
+                break;
+            }
+        }
+
+        if let Some(v) = viewer.as_mut() {
+            for ev in v.pump_events() {
+                match ev {
+                    ViewerEvent::Input(inp) => {
+                        let mut buf = Vec::with_capacity(8);
+                        inp.encode(&mut buf);
+                        let _ = session.send_packet(PacketKind::InputEvent, 0, &buf).await;
+                    }
+                    ViewerEvent::LiveBitrateKbps(kbps) => {
+                        let rc = ControlReconfig {
+                            target_bitrate_kbps: kbps,
+                            target_fps: 0,
+                            force_keyframe: false,
+                            request_cursor_shape: false,
+                        };
+                        let mut buf = Vec::new();
+                        rc.encode(&mut buf);
+                        let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                    }
+                    ViewerEvent::Closed => return Ok(()),
+                }
+            }
+            if v.is_closed() {
+                break;
+            }
+        }
+
+        if last_ping.elapsed() >= Duration::from_secs(1) {
+            last_ping = Instant::now();
+            let _ = session.send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes()).await;
+        }
+
+        if last_feedback.elapsed() >= Duration::from_millis(200) {
+            last_feedback = Instant::now();
+            let report = telemetry.build_report(acked_frame_id, pending_pli);
+            current_rx_kbps = report.rx_bitrate_kbps;
+            pending_pli = false;
+            let mut buf = Vec::new();
+            report.encode(&mut buf);
+            let _ = session.send_packet(PacketKind::FeedbackReport, 0, &buf).await;
+        }
+
+        if let Some(v) = viewer.as_ref() {
+            if last_title_update.elapsed() >= Duration::from_millis(500) {
+                last_title_update = Instant::now();
+                let fps_avg = decoded_frames as f64 / started.elapsed().as_secs_f64().max(0.1);
+                let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                v.set_title(&format!(
+                    "SilkWarp v5 Native | {}x{} | {:.1} FPS | {:.1} Mbps | RTT {:.1}ms | 0ms 硬件光标 | F6:10M F7:20M F8:35M",
+                    neg.max_width,
+                    neg.max_height,
+                    fps_avg,
+                    current_rx_kbps as f64 / 1000.0,
+                    rtt_ms
+                ));
+            }
+        }
+
+        match tokio::time::timeout(Duration::from_millis(8), session.recv_packet(&mut rx_buf)).await {
+            Ok(Ok((hdr, body))) => {
+                telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
+                match hdr.kind {
+                    PacketKind::VideoShard => {
+                        if let Ok((sh, payload)) = VideoShardHeader::decode(&body) {
+                            let prev_drops = assembler.dropped_frames;
+                            if let Ok(Some(frame)) = assembler.push_shard(&sh, payload) {
+                                acked_frame_id = frame.frame_id;
+                                if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
+                                    cursor_separated_frames += 1;
+                                }
+                                let dec_t0 = Instant::now();
+                                if let Ok(nv12_frames) = decoder.decode(&frame.bytes) {
+                                    let dec_us = dec_t0.elapsed().as_micros() as u64;
+                                    for nv12 in nv12_frames {
+                                        decoded_frames += 1;
+                                        total_decode_us += dec_us;
+                                        let e2e = now_us().saturating_sub(frame.capture_ts_us);
+                                        if e2e < 2_000_000 {
+                                            total_e2e_us += e2e;
+                                        }
+                                        if let Some(v) = viewer.as_mut() {
+                                            let _ = v.present_nv12(&nv12);
+                                        }
+                                    }
+                                }
+                            }
+                            if assembler.dropped_frames > prev_drops {
+                                pending_pli = true;
+                            }
+                        }
+                    }
+                    PacketKind::CursorShape => {
+                        if let Ok(shape) = CursorShape::decode(&body) {
+                            cursor_shapes_received += 1;
+                            if let Some(v) = viewer.as_ref() {
+                                v.update_cursor_shape(&shape);
+                            }
+                        }
+                    }
+                    PacketKind::CursorState => {
+                        if let Ok(cs) = CursorState::decode(&body) {
+                            cursor_states_received += 1;
+                            if let Some(v) = viewer.as_ref() {
+                                v.update_cursor_state(cs.shape_id, cs.visible);
+                            }
+                        }
+                    }
+                    PacketKind::Pong => {
+                        if body.len() >= 8 {
+                            let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                            let rtt = now_us().saturating_sub(sent);
+                            if rtt < 5_000_000 {
+                                telemetry.last_rtt_us = rtt as u32;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+
+    if args.bench_seconds > 0 {
+        let secs = started.elapsed().as_secs_f64().max(0.1);
+        let avg_fps = decoded_frames as f64 / secs;
+        let avg_dec_ms = if decoded_frames > 0 {
+            (total_decode_us as f64 / decoded_frames as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let avg_e2e_ms = if decoded_frames > 0 {
+            (total_e2e_us as f64 / decoded_frames as f64) / 1000.0
+        } else {
+            0.0
+        };
+        println!("=== SILKWARP V5 NATIVE LOOPBACK BENCHMARK ===");
+        println!("HANDSHAKE_MS={handshake_ms:.2}");
+        println!("RESOLUTION={}x{}", neg.max_width, neg.max_height);
+        println!("CODEC={}", neg.preferred_codec.name());
+        println!("DECODED_FRAMES={decoded_frames}");
+        println!("AVG_FPS={avg_fps:.2}");
+        println!("AVG_DECODE_MS={avg_dec_ms:.2}");
+        println!("AVG_E2E_MS={avg_e2e_ms:.2}");
+        println!("CURSOR_SEPARATED_FRAMES={cursor_separated_frames}");
+        println!("CURSOR_SHAPES_RX={cursor_shapes_received}");
+        println!("CURSOR_STATES_RX={cursor_states_received}");
+        println!("FEC_RECOVERED_SHARDS={}", assembler.total_recovered_shards);
+        println!("DROPPED_FRAMES={}", assembler.dropped_frames);
+        println!("LIVE_RECONFIG_SENT={mid_bench_reconfig_sent}");
+    }
+
+    Ok(())
+}

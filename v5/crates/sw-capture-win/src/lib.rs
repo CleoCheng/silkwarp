@@ -1,0 +1,688 @@
+//! Windows Desktop Capture engine with true cursor separation.
+//!
+//! Primary path: **DXGI Desktop Duplication** (`IDXGIOutputDuplication`) on the
+//! matching hardware adapter (`PerMonitorV2` DPI aware), acquiring a GPU-resident
+//! cursor-free `ID3D11Texture2D` plus independent pointer shape/position metadata.
+//!
+//! Automatic resilient fallback: if DXGI returns `E_ACCESSDENIED` (for example
+//! when running inside a restricted/non-elevated token or when another process
+//! holds exclusive desktop duplication), seamlessly falls back to Win32 `BitBlt`
+//! (which ALSO excludes the cursor!) + `GetCursorInfo`/`GetIconInfo` bitmap
+//! extraction uploaded to a GPU `ID3D11Texture2D` on the same hardware D3D11 device,
+//! so the Media Foundation hardware encoder pipeline keeps working uninterrupted.
+
+#[cfg(windows)]
+mod win_impl {
+    use anyhow::{anyhow, Context, Result};
+    use sw_proto::cursor::{
+        hash_cursor_shape, normalize_dxgi_cursor, CursorShape, CursorState, RawCursorFormat,
+    };
+    use windows::{
+        core::Interface,
+        Win32::{
+            Foundation::{HMODULE, POINT},
+            Graphics::{
+                Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
+                Direct3D11::{
+                    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+                    ID3D11Texture2D, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                },
+                Dxgi::{
+                    Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
+                    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
+                    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
+                    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+                    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+                    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
+                },
+                Gdi::{
+                    BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+                    GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+                    BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+                },
+            },
+            UI::{
+                HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+                WindowsAndMessaging::{
+                    GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
+                    HCURSOR, ICONINFO, SM_CXSCREEN, SM_CYSCREEN,
+                },
+            },
+        },
+    };
+
+    pub struct CapturedFrame {
+        /// GPU-resident BGRA texture (cursor excluded).
+        pub texture: Option<ID3D11Texture2D>,
+        pub width: u32,
+        pub height: u32,
+        /// Populated only when the OS cursor bitmap changed.
+        pub cursor_shape: Option<CursorShape>,
+        /// Populated whenever cursor position or visibility updated.
+        pub cursor_state: Option<CursorState>,
+    }
+
+    enum CaptureBackend {
+        Dxgi {
+            duplication: IDXGIOutputDuplication,
+            output_index: u32,
+            pointer_buf: Vec<u8>,
+        },
+        GdiFallback {
+            hdc_mem: windows::Win32::Graphics::Gdi::HDC,
+            hbm: windows::Win32::Graphics::Gdi::HBITMAP,
+            bits_ptr: *mut u8,
+            last_hcursor: isize,
+        },
+    }
+
+    // SAFETY: CaptureBackend is owned and driven exclusively by the single host capture loop.
+    unsafe impl Send for CaptureBackend {}
+
+    impl Drop for CaptureBackend {
+        fn drop(&mut self) {
+            if let CaptureBackend::GdiFallback { hdc_mem, hbm, .. } = self {
+                unsafe {
+                    if !hbm.is_invalid() {
+                        let _ = DeleteObject(*hbm);
+                    }
+                    if !hdc_mem.is_invalid() {
+                        let _ = DeleteDC(*hdc_mem);
+                    }
+                }
+            }
+        }
+    }
+
+    pub struct DxgiCapture {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        backend: CaptureBackend,
+        width: u32,
+        height: u32,
+        copy_tex: Option<ID3D11Texture2D>,
+        last_shape_id: u64,
+        last_pos: POINT,
+        last_visible: bool,
+        pub backend_name: &'static str,
+    }
+
+    impl DxgiCapture {
+        pub fn new(output_index: u32) -> Result<Self> {
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
+
+            // Try multi-adapter DXGI Desktop Duplication first across all active outputs.
+            if let Ok((device, context, duplication, width, height)) = Self::try_open_dxgi(output_index) {
+                tracing::info!(width, height, output_index, backend = "dxgi_duplication", "Desktop capture initialized");
+                return Ok(Self {
+                    device,
+                    context,
+                    backend: CaptureBackend::Dxgi {
+                        duplication,
+                        output_index,
+                        pointer_buf: Vec::with_capacity(64 * 1024),
+                    },
+                    width,
+                    height,
+                    copy_tex: None,
+                    last_shape_id: 0,
+                    last_pos: POINT { x: 0, y: 0 },
+                    last_visible: false,
+                    backend_name: "dxgi_duplication",
+                });
+            }
+
+            // Resilient fallback: create hardware D3D11 device + persistent zero-alloc DIBSection BitBlt + GetCursorInfo!
+            tracing::warn!("DXGI Desktop Duplication unavailable (access denied / restricted desktop); falling back to GPU-backed GDI capture + GetCursorInfo");
+            let (device, context) = Self::create_d3d11_device(None)?;
+            let width = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+            let height = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+            let (hdc_mem, hbm, bits_ptr) = unsafe {
+                let hdc_screen = GetDC(None);
+                let hdc_mem = CreateCompatibleDC(hdc_screen);
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: width as i32,
+                        biHeight: -(height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut raw_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+                let hbm = windows::Win32::Graphics::Gdi::CreateDIBSection(
+                    hdc_screen,
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    &mut raw_bits,
+                    None,
+                    0,
+                )
+                .context("CreateDIBSection for GDI fallback failed")?;
+                ReleaseDC(None, hdc_screen);
+                SelectObject(hdc_mem, hbm);
+                (hdc_mem, hbm, raw_bits.cast::<u8>())
+            };
+            let mut cap = Self {
+                device,
+                context,
+                backend: CaptureBackend::GdiFallback {
+                    hdc_mem,
+                    hbm,
+                    bits_ptr,
+                    last_hcursor: 0,
+                },
+                width,
+                height,
+                copy_tex: None,
+                last_shape_id: 0,
+                last_pos: POINT { x: 0, y: 0 },
+                last_visible: false,
+                backend_name: "gdi_gpu_fallback",
+            };
+            cap.ensure_copy_texture_dims(width, height)?;
+            tracing::info!(width, height, backend = cap.backend_name, "Desktop capture initialized");
+            Ok(cap)
+        }
+
+        fn create_d3d11_device(adapter: Option<&IDXGIAdapter1>) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+            let feature_levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+            let mut device = None;
+            let mut context = None;
+            let driver_type = if adapter.is_some() {
+                D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            };
+            let adapter_param = adapter.map(|a| a.cast::<windows::Win32::Graphics::Dxgi::IDXGIAdapter>().unwrap());
+            unsafe {
+                D3D11CreateDevice(
+                    adapter_param.as_ref(),
+                    driver_type,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .context("D3D11CreateDevice failed")?;
+            }
+            let device = device.ok_or_else(|| anyhow!("D3D11CreateDevice returned null device"))?;
+            let context = context.ok_or_else(|| anyhow!("D3D11CreateDevice returned null context"))?;
+            if let Ok(mt) = device.cast::<ID3D11Multithread>() {
+                unsafe {
+                    let _ = mt.SetMultithreadProtected(true);
+                }
+            }
+            Ok((device, context))
+        }
+
+        fn try_open_dxgi(
+            target_output_index: u32,
+        ) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, u32, u32)> {
+            unsafe {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+                let mut seen_outputs = 0u32;
+                let mut adapter_idx = 0u32;
+                let mut last_err = anyhow!("no attached desktop DXGI output found");
+                loop {
+                    let adapter = match factory.EnumAdapters1(adapter_idx) {
+                        Ok(a) => a,
+                        Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(e) => return Err(e.into()),
+                    };
+                    adapter_idx += 1;
+                    let mut out_idx = 0u32;
+                    loop {
+                        let output = match adapter.EnumOutputs(out_idx) {
+                            Ok(o) => o,
+                            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                            Err(e) => {
+                                last_err = e.into();
+                                break;
+                            }
+                        };
+                        out_idx += 1;
+                        let desc = match output.GetDesc() {
+                            Ok(d) => d,
+                            Err(_) => continue,
+                        };
+                        if !desc.AttachedToDesktop.as_bool() {
+                            continue;
+                        }
+                        if seen_outputs < target_output_index {
+                            seen_outputs += 1;
+                            continue;
+                        }
+                        let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
+                        let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
+                        let Ok((device, context)) = Self::create_d3d11_device(Some(&adapter)) else {
+                            continue;
+                        };
+                        let output1: IDXGIOutput1 = output.cast()?;
+                        match output1.DuplicateOutput(&device) {
+                            Ok(dupl) => return Ok((device, context, dupl, width, height)),
+                            Err(e) => {
+                                last_err = anyhow!("DuplicateOutput failed on output {seen_outputs}: {e}");
+                                seen_outputs += 1;
+                            }
+                        }
+                    }
+                }
+                Err(last_err)
+            }
+        }
+
+        fn recreate_duplication(
+            device: &ID3D11Device,
+            output_index: u32,
+        ) -> Result<(IDXGIOutputDuplication, u32, u32)> {
+            unsafe {
+                let dxgi_device: IDXGIDevice = device.cast()?;
+                let adapter = dxgi_device.GetAdapter()?;
+                let output = adapter.EnumOutputs(output_index)?;
+                let desc = output.GetDesc()?;
+                let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
+                let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
+                let output1: IDXGIOutput1 = output.cast()?;
+                let dupl = output1.DuplicateOutput(device)?;
+                Ok((dupl, width, height))
+            }
+        }
+
+        pub fn device(&self) -> &ID3D11Device {
+            &self.device
+        }
+
+        pub fn context(&self) -> &ID3D11DeviceContext {
+            &self.context
+        }
+
+        pub fn dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
+        }
+
+        fn ensure_copy_texture_dims(&mut self, width: u32, height: u32) -> Result<ID3D11Texture2D> {
+            let need_new = match &self.copy_tex {
+                None => true,
+                Some(t) => {
+                    let mut d = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { t.GetDesc(&mut d) };
+                    d.Width != width || d.Height != height
+                }
+            };
+            if need_new {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex = None;
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&desc, None, Some(&mut tex))
+                        .context("CreateTexture2D for capture copy failed")?;
+                }
+                self.copy_tex = tex;
+            }
+            self.copy_tex
+                .clone()
+                .ok_or_else(|| anyhow!("missing capture copy texture"))
+        }
+
+        pub fn capture_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+            match &mut self.backend {
+                CaptureBackend::Dxgi { .. } => self.capture_next_dxgi(timeout_ms),
+                CaptureBackend::GdiFallback { .. } => self.capture_next_gdi(timeout_ms),
+            }
+        }
+
+        fn capture_next_dxgi(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
+            let acquire_res = {
+                let CaptureBackend::Dxgi { duplication, .. } = &self.backend else {
+                    unreachable!();
+                };
+                unsafe { duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) }
+            };
+
+            if let Err(err) = acquire_res {
+                if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    let out_idx = match self.backend {
+                        CaptureBackend::Dxgi { output_index, .. } => output_index,
+                        _ => 0,
+                    };
+                    if let Ok((dupl, w, h)) = Self::recreate_duplication(&self.device, out_idx) {
+                        if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                            *duplication = dupl;
+                        }
+                        self.width = w;
+                        self.height = h;
+                        self.copy_tex = None;
+                    }
+                    return Ok(None);
+                }
+                return Err(err).context("AcquireNextFrame failed");
+            }
+
+            let res = self.extract_dxgi_contents(&frame_info, resource);
+            if let CaptureBackend::Dxgi { duplication, .. } = &self.backend {
+                unsafe {
+                    let _ = duplication.ReleaseFrame();
+                }
+            }
+            res.map(Some)
+        }
+
+        fn extract_dxgi_contents(
+            &mut self,
+            frame_info: &DXGI_OUTDUPL_FRAME_INFO,
+            resource: Option<windows::Win32::Graphics::Dxgi::IDXGIResource>,
+        ) -> Result<CapturedFrame> {
+            let mut cursor_shape: Option<CursorShape> = None;
+            if frame_info.PointerShapeBufferSize > 0 {
+                let needed = frame_info.PointerShapeBufferSize as usize;
+                let mut required = 0u32;
+                let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                let res = {
+                    let CaptureBackend::Dxgi {
+                        duplication,
+                        pointer_buf,
+                        ..
+                    } = &mut self.backend
+                    else {
+                        unreachable!();
+                    };
+                    if pointer_buf.len() < needed {
+                        pointer_buf.resize(needed, 0);
+                    }
+                    unsafe {
+                        duplication.GetFramePointerShape(
+                            needed as u32,
+                            pointer_buf.as_mut_ptr().cast(),
+                            &mut required,
+                            &mut shape_info,
+                        )
+                    }
+                };
+                if res.is_ok() {
+                    let fmt = if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+                        Some(RawCursorFormat::Monochrome)
+                    } else if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+                        Some(RawCursorFormat::ColorBgra)
+                    } else if shape_info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+                        Some(RawCursorFormat::MaskedColorBgra)
+                    } else {
+                        None
+                    };
+                    if let Some(raw_fmt) = fmt {
+                        let CaptureBackend::Dxgi { pointer_buf, .. } = &self.backend else {
+                            unreachable!();
+                        };
+                        if let Ok(shape) = normalize_dxgi_cursor(
+                            raw_fmt,
+                            shape_info.Width as u16,
+                            shape_info.Height as u16,
+                            shape_info.Pitch as usize,
+                            shape_info.HotSpot.x.max(0) as u16,
+                            shape_info.HotSpot.y.max(0) as u16,
+                            &pointer_buf[..required as usize],
+                        ) {
+                            self.last_shape_id = shape.shape_id;
+                            cursor_shape = Some(shape);
+                        }
+                    }
+                }
+            }
+
+            let mut cursor_state: Option<CursorState> = None;
+            if frame_info.LastMouseUpdateTime != 0 || cursor_shape.is_some() {
+                self.last_pos = frame_info.PointerPosition.Position;
+                self.last_visible = frame_info.PointerPosition.Visible.as_bool();
+                cursor_state = Some(CursorState {
+                    shape_id: self.last_shape_id,
+                    x: self.last_pos.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    y: self.last_pos.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                    visible: self.last_visible,
+                });
+            }
+
+            let mut out_tex = None;
+            if frame_info.AccumulatedFrames > 0 || self.copy_tex.is_none() {
+                if let Some(res) = resource {
+                    let desktop_tex: ID3D11Texture2D = res.cast()?;
+                    let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { desktop_tex.GetDesc(&mut src_desc) };
+                    self.width = src_desc.Width;
+                    self.height = src_desc.Height;
+                    let dst = self.ensure_copy_texture_dims(src_desc.Width, src_desc.Height)?;
+                    unsafe {
+                        self.context.CopyResource(&dst, &desktop_tex);
+                    }
+                    out_tex = Some(dst);
+                }
+            }
+
+            Ok(CapturedFrame {
+                texture: out_tex,
+                width: self.width,
+                height: self.height,
+                cursor_shape,
+                cursor_state,
+            })
+        }
+
+        fn capture_next_gdi(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+            let w = self.width;
+            let h = self.height;
+            let dst_tex = self.ensure_copy_texture_dims(w, h)?;
+
+            let mut cursor_shape = None;
+            let mut cursor_state = None;
+
+            let CaptureBackend::GdiFallback {
+                hdc_mem,
+                bits_ptr,
+                last_hcursor,
+                ..
+            } = &mut self.backend
+            else {
+                unreachable!();
+            };
+
+            unsafe {
+                let hdc_screen = GetDC(None);
+                // SRCCOPY without CAPTUREBLT excludes hardware cursor cleanly and writes directly into persistent DIB.
+                let _ = BitBlt(*hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, SRCCOPY);
+                ReleaseDC(None, hdc_screen);
+
+                if !bits_ptr.is_null() {
+                    self.context
+                        .UpdateSubresource(&dst_tex, 0, None, (*bits_ptr).cast(), w * 4, 0);
+                }
+
+                // Extract live OS cursor bitmap (both color & monochrome!) & position separately via GetCursorInfo!
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetCursorInfo(&mut ci).is_ok() {
+                    let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
+                    let hcur_val = ci.hCursor.0 as isize;
+                    if visible && hcur_val != 0 && hcur_val != *last_hcursor {
+                        if let Some(shape) = extract_hcursor_shape(ci.hCursor) {
+                            *last_hcursor = hcur_val;
+                            self.last_shape_id = shape.shape_id;
+                            cursor_shape = Some(shape);
+                        }
+                    }
+                    self.last_pos = ci.ptScreenPos;
+                    self.last_visible = visible;
+                    cursor_state = Some(CursorState {
+                        shape_id: self.last_shape_id,
+                        x: ci.ptScreenPos.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        y: ci.ptScreenPos.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        visible,
+                    });
+                }
+            }
+
+            Ok(Some(CapturedFrame {
+                texture: Some(dst_tex),
+                width: w,
+                height: h,
+                cursor_shape,
+                cursor_state,
+            }))
+        }
+
+        pub fn last_texture(&self) -> Option<ID3D11Texture2D> {
+            self.copy_tex.clone()
+        }
+    }
+
+    unsafe fn extract_hcursor_shape(hcursor: HCURSOR) -> Option<CursorShape> {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(windows::Win32::UI::WindowsAndMessaging::HICON(hcursor.0), &mut info).is_err() {
+            return None;
+        }
+        let shape = if !info.hbmColor.is_invalid() {
+            let mut bm = BITMAP::default();
+            GetObjectW(
+                info.hbmColor,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            );
+            let w = bm.bmWidth.clamp(1, 128) as u16;
+            let h = bm.bmHeight.abs().clamp(1, 128) as u16;
+            let mut bgra = vec![0u8; usize::from(w) * usize::from(h) * 4];
+            let hdc = GetDC(None);
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: i32::from(w),
+                    biHeight: -i32::from(h),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let rows = GetDIBits(
+                hdc,
+                info.hbmColor,
+                0,
+                u32::from(h),
+                Some(bgra.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, hdc);
+            if rows > 0 {
+                let hx = (info.xHotspot as u16).min(w - 1);
+                let hy = (info.yHotspot as u16).min(h - 1);
+                let shape_id = hash_cursor_shape(w, h, hx, hy, &bgra);
+                Some(CursorShape {
+                    shape_id,
+                    width: w,
+                    height: h,
+                    hotspot_x: hx,
+                    hotspot_y: hy,
+                    bgra,
+                })
+            } else {
+                None
+            }
+        } else if !info.hbmMask.is_invalid() {
+            // Standard Windows monochrome cursor (arrow / I-beam): hbmMask holds top AND + bottom XOR 1-bpp masks.
+            let mut bm = BITMAP::default();
+            GetObjectW(
+                info.hbmMask,
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            );
+            let w = bm.bmWidth.clamp(1, 128) as u16;
+            let total_h = bm.bmHeight.abs().clamp(2, 256) as u16;
+            let row_pitch = (((usize::from(w) + 31) / 32) * 4).max(4);
+            let mut bits = vec![0u8; row_pitch * usize::from(total_h)];
+            // BITMAPINFO with 2-color palette (black + white) for 1-bpp GetDIBits
+            #[repr(C)]
+            struct MonoBmi {
+                hdr: BITMAPINFOHEADER,
+                colors: [u32; 2],
+            }
+            let mut bmi = MonoBmi {
+                hdr: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: i32::from(w),
+                    biHeight: -i32::from(total_h),
+                    biPlanes: 1,
+                    biBitCount: 1,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                colors: [0x0000_0000, 0x00FF_FFFF],
+            };
+            let hdc = GetDC(None);
+            let rows = GetDIBits(
+                hdc,
+                info.hbmMask,
+                0,
+                u32::from(total_h),
+                Some(bits.as_mut_ptr().cast()),
+                (&mut bmi as *mut MonoBmi).cast(),
+                DIB_RGB_COLORS,
+            );
+            ReleaseDC(None, hdc);
+            if rows > 0 {
+                normalize_dxgi_cursor(
+                    RawCursorFormat::Monochrome,
+                    w,
+                    total_h,
+                    row_pitch,
+                    info.xHotspot as u16,
+                    info.yHotspot as u16,
+                    &bits,
+                )
+                .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(info.hbmColor);
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask);
+        }
+        shape
+    }
+}
+
+#[cfg(windows)]
+pub use win_impl::{CapturedFrame, DxgiCapture};

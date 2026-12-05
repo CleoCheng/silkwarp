@@ -1,0 +1,27 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "SilkWarp v5",
+  "version": "5.0.0-alpha.1",
+  "identifier": "com.silkwarp.native",
+  "build": {
+    "frontendDist": "../../../apps/desktop/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "SilkWarp v5 Native",
+        "width": 1220,
+        "height": 780,
+        "resizable": true,
+        "decorations": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"]
+  }
+}

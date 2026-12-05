@@ -1,0 +1,541 @@
+//! SilkWarp v5 binary wire protocol, independent cursor channel, adaptive FEC,
+//! and real-time GCC-inspired Adaptive Bitrate (ABR) congestion control.
+//!
+//! Pure Rust with zero OS dependencies so every subsystem compiles and unit-tests
+//! identically across Windows, macOS, Linux, and mobile targets.
+
+pub mod abr;
+pub mod cursor;
+pub mod fec;
+
+use thiserror::Error;
+
+/// 4-byte protocol magic `"SW5P"`.
+pub const WIRE_MAGIC: [u8; 4] = *b"SW5P";
+pub const PROTOCOL_VERSION: u8 = 1;
+/// Fixed 20-byte packet header size.
+pub const WIRE_HEADER_LEN: usize = 20;
+/// Safe default payload size per video shard (fits cleanly under 1360B Mesh / 1472B LAN MTU after AEAD + headers).
+pub const DEFAULT_MAX_SHARD_PAYLOAD: usize = 1140;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProtoError {
+    #[error("packet too short: got {0} bytes")]
+    TooShort(usize),
+    #[error("invalid protocol magic")]
+    BadMagic,
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedVersion(u8),
+    #[error("unknown packet kind: {0}")]
+    UnknownKind(u8),
+    #[error("corrupted payload: {0}")]
+    Corrupted(&'static str),
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
+}
+
+impl VideoCodec {
+    pub fn from_u8(v: u8) -> Result<Self, ProtoError> {
+        match v {
+            1 => Ok(Self::H264),
+            2 => Ok(Self::Hevc),
+            3 => Ok(Self::Av1),
+            _ => Err(ProtoError::Corrupted("invalid video codec")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacketKind {
+    HandshakeHello = 1,
+    HandshakeAck = 2,
+    VideoShard = 10,
+    CursorShape = 20,
+    CursorState = 21,
+    InputEvent = 30,
+    ControlReconfig = 40,
+    FeedbackReport = 41,
+    Ping = 50,
+    Pong = 51,
+}
+
+impl PacketKind {
+    pub fn from_u8(v: u8) -> Result<Self, ProtoError> {
+        match v {
+            1 => Ok(Self::HandshakeHello),
+            2 => Ok(Self::HandshakeAck),
+            10 => Ok(Self::VideoShard),
+            20 => Ok(Self::CursorShape),
+            21 => Ok(Self::CursorState),
+            30 => Ok(Self::InputEvent),
+            40 => Ok(Self::ControlReconfig),
+            41 => Ok(Self::FeedbackReport),
+            50 => Ok(Self::Ping),
+            51 => Ok(Self::Pong),
+            other => Err(ProtoError::UnknownKind(other)),
+        }
+    }
+}
+
+/// Bitflags carried on `VideoShard` / `VideoFrameMeta`.
+pub mod frame_flags {
+    pub const KEYFRAME: u16 = 1 << 0;
+    pub const YUV444: u16 = 1 << 1;
+    /// Indicates cursor was cleanly excluded from the video texture (rendered via independent cursor channel).
+    pub const CURSOR_SEPARATED: u16 = 1 << 2;
+    pub const IS_PARITY_SHARD: u16 = 1 << 3;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireHeader {
+    pub version: u8,
+    pub kind: PacketKind,
+    pub flags: u16,
+    pub seq: u32,
+    pub timestamp_us: u64,
+}
+
+impl WireHeader {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&WIRE_MAGIC);
+        out.push(self.version);
+        out.push(self.kind as u8);
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.seq.to_le_bytes());
+        out.extend_from_slice(&self.timestamp_us.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<(Self, &[u8]), ProtoError> {
+        if buf.len() < WIRE_HEADER_LEN {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        if buf[0..4] != WIRE_MAGIC {
+            return Err(ProtoError::BadMagic);
+        }
+        let version = buf[4];
+        if version != PROTOCOL_VERSION {
+            return Err(ProtoError::UnsupportedVersion(version));
+        }
+        let kind = PacketKind::from_u8(buf[5])?;
+        let flags = u16::from_le_bytes([buf[6], buf[7]]);
+        let seq = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        let timestamp_us = u64::from_le_bytes([
+            buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18], buf[19],
+        ]);
+        Ok((
+            Self {
+                version,
+                kind,
+                flags,
+                seq,
+                timestamp_us,
+            },
+            &buf[WIRE_HEADER_LEN..],
+        ))
+    }
+}
+
+/// Handshake payload exchanged over plaintext UDP before AEAD session keys activate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakePayload {
+    pub ephemeral_pubkey: [u8; 32],
+    pub session_nonce: [u8; 16],
+    pub preferred_codec: VideoCodec,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub target_fps: u16,
+    pub target_bitrate_kbps: u32,
+    pub supports_independent_cursor: bool,
+}
+
+impl HandshakePayload {
+    pub const ENCODED_LEN: usize = 32 + 16 + 1 + 2 + 2 + 2 + 4 + 1;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.ephemeral_pubkey);
+        out.extend_from_slice(&self.session_nonce);
+        out.push(self.preferred_codec as u8);
+        out.extend_from_slice(&self.max_width.to_le_bytes());
+        out.extend_from_slice(&self.max_height.to_le_bytes());
+        out.extend_from_slice(&self.target_fps.to_le_bytes());
+        out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
+        out.push(u8::from(self.supports_independent_cursor));
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        let mut ephemeral_pubkey = [0u8; 32];
+        ephemeral_pubkey.copy_from_slice(&buf[0..32]);
+        let mut session_nonce = [0u8; 16];
+        session_nonce.copy_from_slice(&buf[32..48]);
+        let preferred_codec = VideoCodec::from_u8(buf[48])?;
+        let max_width = u16::from_le_bytes([buf[49], buf[50]]);
+        let max_height = u16::from_le_bytes([buf[51], buf[52]]);
+        let target_fps = u16::from_le_bytes([buf[53], buf[54]]);
+        let target_bitrate_kbps = u32::from_le_bytes([buf[55], buf[56], buf[57], buf[58]]);
+        let supports_independent_cursor = buf[59] != 0;
+        Ok(Self {
+            ephemeral_pubkey,
+            session_nonce,
+            preferred_codec,
+            max_width,
+            max_height,
+            target_fps,
+            target_bitrate_kbps,
+            supports_independent_cursor,
+        })
+    }
+}
+
+/// Metadata header placed inside every `VideoShard` packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoShardHeader {
+    pub frame_id: u32,
+    pub shard_idx: u16,
+    pub data_shards: u16,
+    pub parity_shards: u16,
+    pub codec: VideoCodec,
+    pub frame_flags: u16,
+    pub width: u16,
+    pub height: u16,
+    pub original_frame_len: u32,
+    pub capture_ts_us: u64,
+}
+
+impl VideoShardHeader {
+    pub const ENCODED_LEN: usize = 29;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.frame_id.to_le_bytes());
+        out.extend_from_slice(&self.shard_idx.to_le_bytes());
+        out.extend_from_slice(&self.data_shards.to_le_bytes());
+        out.extend_from_slice(&self.parity_shards.to_le_bytes());
+        out.push(self.codec as u8);
+        out.extend_from_slice(&self.frame_flags.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.original_frame_len.to_le_bytes());
+        out.extend_from_slice(&self.capture_ts_us.to_le_bytes());
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<(Self, &[u8]), ProtoError> {
+        if buf.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        let frame_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let shard_idx = u16::from_le_bytes([buf[4], buf[5]]);
+        let data_shards = u16::from_le_bytes([buf[6], buf[7]]);
+        let parity_shards = u16::from_le_bytes([buf[8], buf[9]]);
+        let codec = VideoCodec::from_u8(buf[10])?;
+        let frame_flags = u16::from_le_bytes([buf[11], buf[12]]);
+        let width = u16::from_le_bytes([buf[13], buf[14]]);
+        let height = u16::from_le_bytes([buf[15], buf[16]]);
+        let original_frame_len = u32::from_le_bytes([buf[17], buf[18], buf[19], buf[20]]);
+        let capture_ts_us = u64::from_le_bytes([
+            buf[21], buf[22], buf[23], buf[24], buf[25], buf[26], buf[27], buf[28],
+        ]);
+        if data_shards == 0 || shard_idx >= data_shards.saturating_add(parity_shards) {
+            return Err(ProtoError::Corrupted("invalid shard bounds"));
+        }
+        Ok((
+            Self {
+                frame_id,
+                shard_idx,
+                data_shards,
+                parity_shards,
+                codec,
+                frame_flags,
+                width,
+                height,
+                original_frame_len,
+                capture_ts_us,
+            },
+            &buf[Self::ENCODED_LEN..],
+        ))
+    }
+}
+
+/// Live no-restart stream reconfiguration message (Client -> Host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlReconfig {
+    /// New target video bitrate in kbps (`0` = unchanged).
+    pub target_bitrate_kbps: u32,
+    /// New target frame rate (`0` = unchanged).
+    pub target_fps: u16,
+    /// Request an immediate IDR keyframe (PLI).
+    pub force_keyframe: bool,
+    /// Request re-transmission of the active cursor bitmap.
+    pub request_cursor_shape: bool,
+}
+
+impl ControlReconfig {
+    pub const ENCODED_LEN: usize = 8;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
+        out.extend_from_slice(&self.target_fps.to_le_bytes());
+        out.push(u8::from(self.force_keyframe));
+        out.push(u8::from(self.request_cursor_shape));
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        Ok(Self {
+            target_bitrate_kbps: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            target_fps: u16::from_le_bytes([buf[4], buf[5]]),
+            force_keyframe: buf[6] != 0,
+            request_cursor_shape: buf[7] != 0,
+        })
+    }
+}
+
+/// Periodic receiver telemetry driving the host's real-time GCC-ABR controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeedbackReport {
+    /// Highest frame ID fully decoded by the client.
+    pub acked_frame_id: u32,
+    /// Estimated RTT in microseconds.
+    pub rtt_us: u32,
+    /// Smoothed one-way inter-arrival delay gradient in microseconds (signed).
+    pub delay_gradient_us: i32,
+    /// Packet loss ratio in permille (0..=1000, where 10 = 1.0%).
+    pub loss_permille: u16,
+    /// Measured client receive throughput in kbps.
+    pub rx_bitrate_kbps: u32,
+    /// Client requests an immediate IDR keyframe due to unrecoverable frame loss.
+    pub request_pli: bool,
+}
+
+impl FeedbackReport {
+    pub const ENCODED_LEN: usize = 19;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.acked_frame_id.to_le_bytes());
+        out.extend_from_slice(&self.rtt_us.to_le_bytes());
+        out.extend_from_slice(&self.delay_gradient_us.to_le_bytes());
+        out.extend_from_slice(&self.loss_permille.to_le_bytes());
+        out.extend_from_slice(&self.rx_bitrate_kbps.to_le_bytes());
+        out.push(u8::from(self.request_pli));
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < Self::ENCODED_LEN {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        Ok(Self {
+            acked_frame_id: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            rtt_us: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            delay_gradient_us: i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            loss_permille: u16::from_le_bytes([buf[12], buf[13]]),
+            rx_bitrate_kbps: u32::from_le_bytes([buf[14], buf[15], buf[16], buf[17]]),
+            request_pli: buf[18] != 0,
+        })
+    }
+}
+
+/// Low-latency remote input event (Client -> Host).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Absolute pointer move normalized to `0..=65535` across the active desktop.
+    MouseMoveAbs { x: u16, y: u16 },
+    /// Raw relative pointer delta (for 3D / high-refresh gaming).
+    MouseMoveRel { dx: i16, dy: i16 },
+    /// Mouse button press/release (`0=left, 1=right, 2=middle, 3=x1, 4=x2`).
+    MouseButton { button: u8, down: bool },
+    /// High-resolution vertical/horizontal mouse wheel ticks.
+    MouseWheel { dx: i16, dy: i16 },
+    /// Hardware keyboard scancode event.
+    Key { scancode: u16, extended: bool, down: bool },
+}
+
+impl InputEvent {
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::MouseMoveAbs { x, y } => {
+                out.push(1);
+                out.extend_from_slice(&x.to_le_bytes());
+                out.extend_from_slice(&y.to_le_bytes());
+            }
+            Self::MouseMoveRel { dx, dy } => {
+                out.push(2);
+                out.extend_from_slice(&dx.to_le_bytes());
+                out.extend_from_slice(&dy.to_le_bytes());
+            }
+            Self::MouseButton { button, down } => {
+                out.push(3);
+                out.push(button);
+                out.push(u8::from(down));
+            }
+            Self::MouseWheel { dx, dy } => {
+                out.push(4);
+                out.extend_from_slice(&dx.to_le_bytes());
+                out.extend_from_slice(&dy.to_le_bytes());
+            }
+            Self::Key {
+                scancode,
+                extended,
+                down,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&scancode.to_le_bytes());
+                out.push(u8::from(extended));
+                out.push(u8::from(down));
+            }
+        }
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.is_empty() {
+            return Err(ProtoError::TooShort(0));
+        }
+        match buf[0] {
+            1 => {
+                if buf.len() < 5 {
+                    return Err(ProtoError::TooShort(buf.len()));
+                }
+                Ok(Self::MouseMoveAbs {
+                    x: u16::from_le_bytes([buf[1], buf[2]]),
+                    y: u16::from_le_bytes([buf[3], buf[4]]),
+                })
+            }
+            2 => {
+                if buf.len() < 5 {
+                    return Err(ProtoError::TooShort(buf.len()));
+                }
+                Ok(Self::MouseMoveRel {
+                    dx: i16::from_le_bytes([buf[1], buf[2]]),
+                    dy: i16::from_le_bytes([buf[3], buf[4]]),
+                })
+            }
+            3 => {
+                if buf.len() < 3 {
+                    return Err(ProtoError::TooShort(buf.len()));
+                }
+                Ok(Self::MouseButton {
+                    button: buf[1],
+                    down: buf[2] != 0,
+                })
+            }
+            4 => {
+                if buf.len() < 5 {
+                    return Err(ProtoError::TooShort(buf.len()));
+                }
+                Ok(Self::MouseWheel {
+                    dx: i16::from_le_bytes([buf[1], buf[2]]),
+                    dy: i16::from_le_bytes([buf[3], buf[4]]),
+                })
+            }
+            5 => {
+                if buf.len() < 5 {
+                    return Err(ProtoError::TooShort(buf.len()));
+                }
+                Ok(Self::Key {
+                    scancode: u16::from_le_bytes([buf[1], buf[2]]),
+                    extended: buf[3] != 0,
+                    down: buf[4] != 0,
+                })
+            }
+            _ => Err(ProtoError::Corrupted("unknown input event tag")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_header_round_trips_and_rejects_bad_magic() {
+        let hdr = WireHeader {
+            version: PROTOCOL_VERSION,
+            kind: PacketKind::VideoShard,
+            flags: frame_flags::KEYFRAME | frame_flags::CURSOR_SEPARATED,
+            seq: 42,
+            timestamp_us: 1_700_000_000_123,
+        };
+        let mut buf = Vec::new();
+        hdr.encode(&mut buf);
+        buf.extend_from_slice(b"hello");
+
+        let (decoded, rest) = WireHeader::decode(&buf).expect("valid header");
+        assert_eq!(decoded, hdr);
+        assert_eq!(rest, b"hello");
+
+        buf[0] = b'X';
+        assert_eq!(WireHeader::decode(&buf), Err(ProtoError::BadMagic));
+    }
+
+    #[test]
+    fn handshake_reconfig_feedback_and_input_round_trip() {
+        let hs = HandshakePayload {
+            ephemeral_pubkey: [0xAB; 32],
+            session_nonce: [0xCD; 16],
+            preferred_codec: VideoCodec::Hevc,
+            max_width: 2560,
+            max_height: 1440,
+            target_fps: 144,
+            target_bitrate_kbps: 35_000,
+            supports_independent_cursor: true,
+        };
+        let mut buf = Vec::new();
+        hs.encode(&mut buf);
+        assert_eq!(HandshakePayload::decode(&buf).unwrap(), hs);
+
+        let rc = ControlReconfig {
+            target_bitrate_kbps: 18_500,
+            target_fps: 120,
+            force_keyframe: true,
+            request_cursor_shape: false,
+        };
+        buf.clear();
+        rc.encode(&mut buf);
+        assert_eq!(ControlReconfig::decode(&buf).unwrap(), rc);
+
+        let fb = FeedbackReport {
+            acked_frame_id: 998,
+            rtt_us: 11_400,
+            delay_gradient_us: -1_250,
+            loss_permille: 15,
+            rx_bitrate_kbps: 24_000,
+            request_pli: true,
+        };
+        buf.clear();
+        fb.encode(&mut buf);
+        assert_eq!(FeedbackReport::decode(&buf).unwrap(), fb);
+
+        for ev in [
+            InputEvent::MouseMoveAbs { x: 32768, y: 16384 },
+            InputEvent::MouseMoveRel { dx: -12, dy: 7 },
+            InputEvent::MouseButton { button: 0, down: true },
+            InputEvent::MouseWheel { dx: 0, dy: 120 },
+            InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: true,
+            },
+        ] {
+            buf.clear();
+            ev.encode(&mut buf);
+            assert_eq!(InputEvent::decode(&buf).unwrap(), ev);
+        }
+    }
+}
