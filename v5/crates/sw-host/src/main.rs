@@ -22,8 +22,8 @@ use sw_proto::{
     frame_flags, ClipboardTextPacket, ControlReconfig, DisplayListPacket, FeedbackReport,
     InputEvent, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
-use sw_transport::{accept_client, now_us};
-use tokio::net::UdpSocket;
+use sw_transport::{accept_client_with_relay, now_us, HostRelayConfig};
+use tokio::net::{lookup_host, UdpSocket};
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -53,6 +53,15 @@ struct Args {
     /// Mute host speakers while client is connected (auto-restored on disconnect)
     #[arg(long, default_value_t = false)]
     mute_host: bool,
+    /// Public sw-relay endpoint(s) (e.g. relay.example.com:19851), repeatable for multi-relay redundancy
+    #[arg(long)]
+    relay: Vec<String>,
+    /// Stable device/host ID used to register on public sw-relay (matches Control Plane device_id)
+    #[arg(long, default_value = "")]
+    host_id: String,
+    /// Shared network secret for authenticating with public sw-relay (or set SILKWARP_NETWORK_SECRET)
+    #[arg(long, default_value = "")]
+    secret: String,
     /// Exit after serving one client session
     #[arg(long, default_value_t = false)]
     oneshot: bool,
@@ -227,6 +236,35 @@ async fn main() -> Result<()> {
     let mut capture = DxgiCapture::new(args.monitor)?;
     let (mut width, mut height) = capture.dimensions();
     let socket = Arc::new(UdpSocket::bind(args.bind).await?);
+    let mut resolved_relays: Vec<SocketAddr> = Vec::new();
+    for raw in &args.relay {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut iter) = lookup_host(trimmed).await {
+                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
+                    resolved_relays.push(addr);
+                }
+            }
+        }
+    }
+    let effective_secret = if args.secret.trim().is_empty() {
+        std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
+    } else {
+        args.secret.clone()
+    };
+    let relay_cfg = if !resolved_relays.is_empty() && !args.host_id.trim().is_empty() {
+        Some(HostRelayConfig {
+            relay_addrs: resolved_relays.clone(),
+            host_id: args.host_id.trim().to_string(),
+            secret: effective_secret.trim().to_string(),
+        })
+    } else {
+        None
+    };
+
     tracing::info!(
         bind = %socket.local_addr()?,
         width,
@@ -235,13 +273,16 @@ async fn main() -> Result<()> {
         fps = args.fps,
         bitrate_kbps = args.bitrate_kbps,
         audio = !args.no_audio,
+        public_relays = resolved_relays.len(),
+        host_id = %args.host_id,
         "SilkWarp v5 native host ready; waiting for client handshake"
     );
 
     loop {
         let session = Arc::new(
-            accept_client(
+            accept_client_with_relay(
                 socket.clone(),
+                relay_cfg.as_ref(),
                 codec,
                 width as u16,
                 height as u16,
@@ -253,6 +294,7 @@ async fn main() -> Result<()> {
         let neg = session.negotiated.clone();
         tracing::info!(
             peer = %session.peer_addr(),
+            route = session.route_mode().label(),
             codec = neg.preferred_codec.name(),
             fps = neg.target_fps,
             bitrate_kbps = neg.target_bitrate_kbps,

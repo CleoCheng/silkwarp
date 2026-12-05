@@ -44,6 +44,7 @@ __pycache__/
 *.tsbuildinfo
 v5/platforms/android/app/src/main/jniLibs/
 v5/platforms/harmonyos/entry/libs/
+v5/apps/desktop-tauri/src-tauri/bin/
 apps/desktop/resources/
 apps/desktop/release/
 apps/desktop/dist/

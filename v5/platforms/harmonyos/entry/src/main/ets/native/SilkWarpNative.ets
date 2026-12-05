@@ -19,6 +19,16 @@ export class SilkWarpNative {
     return silkwarpNapi.connect(hostIp, port, SW_CODEC_HEVC, 60, bitrateKbps);
   }
 
+  static connectPublic(
+    directHost: string,
+    relayCsv: string,
+    hostId: string,
+    secret: string,
+    bitrateKbps: number = 16000
+  ): number {
+    return silkwarpNapi.connectPublic(directHost, 19850, relayCsv, hostId, secret, false, SW_CODEC_HEVC, 60, bitrateKbps);
+  }
+
   static disconnect(): void {
     silkwarpNapi.disconnect();
   }

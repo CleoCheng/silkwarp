@@ -322,6 +322,71 @@ static napi_value napi_connect(napi_env env, napi_callback_info info) {
     return out;
 }
 
+static napi_value napi_connect_public(napi_env env, napi_callback_info info) {
+    size_t argc = 9;
+    napi_value args[9]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+
+    char direct_host[256]{};
+    char relay_csv[512]{};
+    char host_id[128]{};
+    char secret[256]{};
+    size_t tmp_len = 0;
+
+    if (argc > 0) napi_get_value_string_utf8(env, args[0], direct_host, sizeof(direct_host) - 1, &tmp_len);
+    int32_t direct_port = 19850;
+    if (argc > 1) napi_get_value_int32(env, args[1], &direct_port);
+    if (argc > 2) napi_get_value_string_utf8(env, args[2], relay_csv, sizeof(relay_csv) - 1, &tmp_len);
+    if (argc > 3) napi_get_value_string_utf8(env, args[3], host_id, sizeof(host_id) - 1, &tmp_len);
+    if (argc > 4) napi_get_value_string_utf8(env, args[4], secret, sizeof(secret) - 1, &tmp_len);
+    bool force_relay = false;
+    int32_t codec = SW_CODEC_HEVC;
+    int32_t fps = 60;
+    int32_t bitrate_kbps = 16000;
+    if (argc > 5) napi_get_value_bool(env, args[5], &force_relay);
+    if (argc > 6) napi_get_value_int32(env, args[6], &codec);
+    if (argc > 7) napi_get_value_int32(env, args[7], &fps);
+    if (argc > 8) napi_get_value_int32(env, args[8], &bitrate_kbps);
+
+    {
+        std::lock_guard<std::mutex> lk(g_state.audio_mu);
+        start_ohaudio_locked();
+    }
+
+    int32_t rc = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_state.mu);
+        if (!g_state.client) {
+            g_state.client = sw_client_create();
+        }
+        SwClientCallbacks cbs{};
+        cbs.on_video_frame = &on_sw_video;
+        cbs.on_audio_pcm = &on_sw_audio;
+        if (g_state.client) {
+            rc = sw_client_connect_public(
+                g_state.client,
+                direct_host,
+                static_cast<uint16_t>(direct_port),
+                relay_csv,
+                host_id,
+                secret,
+                force_relay,
+                static_cast<uint8_t>(codec),
+                2560,
+                1440,
+                static_cast<uint16_t>(fps),
+                static_cast<uint32_t>(bitrate_kbps),
+                cbs,
+                nullptr
+            );
+        }
+    }
+
+    napi_value out;
+    napi_create_int32(env, rc, &out);
+    return out;
+}
+
 static napi_value napi_disconnect(napi_env env, napi_callback_info) {
     {
         std::lock_guard<std::mutex> lk(g_state.mu);
@@ -481,6 +546,7 @@ static napi_value napi_get_stats(napi_env env, napi_callback_info) {
     set_num("width", static_cast<double>(st.width));
     set_num("height", static_cast<double>(st.height));
     set_num("codec", static_cast<double>(st.codec));
+    set_num("routeMode", static_cast<double>(st.route_mode));
     napi_value conn;
     napi_get_boolean(env, st.connected != 0, &conn);
     napi_set_named_property(env, obj, "connected", conn);
@@ -490,6 +556,7 @@ static napi_value napi_get_stats(napi_env env, napi_callback_info) {
 static napi_value init_module(napi_env env, napi_value exports) {
     napi_property_descriptor desc[] = {
         {"connect", nullptr, napi_connect, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"connectPublic", nullptr, napi_connect_public, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"disconnect", nullptr, napi_disconnect, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendTouch", nullptr, napi_send_touch, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendMouseRel", nullptr, napi_send_mouse_rel, nullptr, nullptr, nullptr, napi_default, nullptr},

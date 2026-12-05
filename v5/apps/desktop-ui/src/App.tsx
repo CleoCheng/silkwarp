@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useState } from 'react';
 import {
   Monitor,
   Smartphone,
@@ -12,89 +12,28 @@ import {
   Play,
   Square,
   Sliders,
+  RefreshCw,
+  LogOut,
+  Globe,
+  LogIn,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ActiveSessionTarget, SessionOverlay } from './components/SessionOverlay';
 import {
+  ControlPlaneDevice,
+  fetchControlPlaneDevices,
   getRuntimeInfo,
+  isTauriRuntime,
   launchNativeViewer,
+  loginControlPlane,
+  logoutControlPlane,
   NativeRuntimeInfo,
+  sendControlPlaneHeartbeat,
   startNativeHost,
   stopNativeHost,
 } from './lib/bridge';
 
 type TabKey = 'devices' | 'platforms' | 'host';
-
-interface DemoDevice {
-  id: string;
-  name: string;
-  os: 'Windows 11' | 'macOS 15' | 'Android 15' | 'HarmonyOS NEXT';
-  role: string;
-  address: string;
-  port: number;
-  gpu: string;
-  resolution: string;
-  codec: 'hevc' | 'h264';
-  rttMs: number;
-  online: boolean;
-  isLocal?: boolean;
-}
-
-const SAMPLE_DEVICES: DemoDevice[] = [
-  {
-    id: 'win-workstation',
-    name: 'Workstation-Win',
-    os: 'Windows 11',
-    role: 'DXGI + Media Foundation 硬件内核',
-    address: '127.0.0.1',
-    port: 19850,
-    gpu: 'Intel Arc / NVENC / AMF 硬件直通',
-    resolution: '2560×1440',
-    codec: 'hevc',
-    rttMs: 2.4,
-    online: true,
-    isLocal: true,
-  },
-  {
-    id: 'mac-studio',
-    name: 'MacBook-Pro',
-    os: 'macOS 15',
-    role: 'ScreenCaptureKit + VideoToolbox + Metal',
-    address: '10.144.0.11',
-    port: 19850,
-    gpu: 'Apple Silicon VideoToolbox 硬件引擎',
-    resolution: '2560×1600',
-    codec: 'hevc',
-    rttMs: 3.1,
-    online: true,
-  },
-  {
-    id: 'android-pad',
-    name: 'Android-Tablet',
-    os: 'Android 15',
-    role: 'JNI + MediaCodec Surface + 触控/手写笔',
-    address: '10.144.0.12',
-    port: 19850,
-    gpu: 'MediaCodec 低延迟硬件 Surface',
-    resolution: '2560×1600',
-    codec: 'hevc',
-    rttMs: 8.6,
-    online: true,
-  },
-  {
-    id: 'harmony-mate',
-    name: 'HarmonyOS-Pad',
-    os: 'HarmonyOS NEXT',
-    role: 'C++ NAPI + OH_VideoDecoder + XComponent',
-    address: '10.144.0.13',
-    port: 19850,
-    gpu: '鸿蒙 AVCodec + OHAudio 极速模式',
-    resolution: '2800×1840',
-    codec: 'hevc',
-    rttMs: 7.4,
-    online: true,
-  },
-];
 
 const PLATFORM_STACKS = [
   {
@@ -104,7 +43,7 @@ const PLATFORM_STACKS = [
     video: 'DXGI Desktop Duplication + Media Foundation 零拷贝 D3D11',
     audio: 'WASAPI 48kHz 立体声环回 + 防打扰静音自动恢复',
     cursor: '0ms 原生 Win32 HCURSOR（独立无损光标通道）',
-    artifact: 'sw-host.exe (1.9 MB) · sw-client.exe (1.8 MB) · sw_ffi.dll',
+    network: '三路竞速：局域网/Mesh 直连 → 公网 UDP 打洞 → 零知识加密中继',
   },
   {
     name: 'macOS 13+ (Apple Silicon & Intel)',
@@ -113,7 +52,7 @@ const PLATFORM_STACKS = [
     video: 'VideoToolbox 硬件编解码 + Metal NV12 零拷贝渲染 + ScreenCaptureKit',
     audio: 'AVAudioEngine 48kHz 低延迟立体声输出',
     cursor: '0ms 原生 Quartz NSCursor（BGRA 热点自动映射）',
-    artifact: 'v5/platforms/macos/Package.swift (SilkWarpMacApp)',
+    network: '内置 sw_client_connect_public，公网免 VPN 权限秒连',
   },
   {
     name: 'Android 10+ (arm64-v8a / x86_64)',
@@ -122,7 +61,7 @@ const PLATFORM_STACKS = [
     video: 'MediaCodec KEY_LOW_LATENCY=1 直出 GPU SurfaceView',
     audio: 'AudioTrack PERFORMANCE_MODE_LOW_LATENCY 48kHz',
     cursor: '直触多点压感手写笔 + 虚拟触控板（双指右键/滚轮）',
-    artifact: 'v5/platforms/android/ (Gradle KTS + silkwarp_jni.cpp)',
+    network: '4G/5G 运营商级 NAT 下自动走公网高速加密中继，免 VpnService',
   },
   {
     name: '鸿蒙 HarmonyOS NEXT (API 12+)',
@@ -131,28 +70,35 @@ const PLATFORM_STACKS = [
     video: 'OH_VideoDecoder AVCodec 零拷贝直出 XComponent OHNativeWindow',
     audio: 'OHAudioRenderer AUDIOSTREAM_LATENCY_MODE_FAST 48kHz',
     cursor: 'ArkUI 原生触控事件直传 TouchEvent + 虚拟触控板切换',
-    artifact: 'v5/platforms/harmonyos/ (DevEco Studio HAP + napi_silkwarp.cpp)',
+    network: '原生支持控制中心登录与公网 P2P/中继穿透',
   },
 ];
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>('devices');
-  const [runtime, setRuntime] = useState<NativeRuntimeInfo>({
-    isTauri: false,
-    os: 'windows',
-    arch: 'x86_64',
-    hostRunning: true,
-    hostBind: '0.0.0.0:19850',
-    nativeBinariesReady: true,
-  });
+  const [runtime, setRuntime] = useState<NativeRuntimeInfo | null>(null);
+  const [guestMode, setGuestMode] = useState(false);
 
-  // Quick direct connect form
+  // Login form state
+  const [loginApiUrl, setLoginApiUrl] = useState('');
+  const [loginUser, setLoginUser] = useState('admin');
+  const [loginPass, setLoginPass] = useState('');
+  const [loginLoading, setLoginLoading] = useState(false);
+  const [loginError, setLoginError] = useState('');
+
+  // Devices state
+  const [devices, setDevices] = useState<ControlPlaneDevice[]>([]);
+  const [devicesLoading, setDevicesLoading] = useState(false);
+  const [devicesError, setDevicesError] = useState('');
+
+  // Quick direct/public connect bar
   const [directIp, setDirectIp] = useState('127.0.0.1');
   const [directPort, setDirectPort] = useState('19850');
   const [directCodec, setDirectCodec] = useState<'hevc' | 'h264'>('hevc');
   const [defaultBitrate, setDefaultBitrate] = useState(20000);
+  const [forceRelayMode, setForceRelayMode] = useState(false);
 
-  // Host control state
+  // Host daemon settings
   const [hostBind, setHostBind] = useState('0.0.0.0:19850');
   const [hostCodec, setHostCodec] = useState<'hevc' | 'h264'>('hevc');
   const [hostFps, setHostFps] = useState(60);
@@ -160,24 +106,134 @@ export default function App() {
   const [hostAudio, setHostAudio] = useState(true);
   const [hostAutoMute, setHostAutoMute] = useState(false);
 
-  const [bannerMsg, setBannerMsg] = useState<string>('');
+  const [bannerMsg, setBannerMsg] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<ActiveSessionTarget | null>(null);
 
+  const loggedIn = Boolean(runtime?.session?.token);
+
+  const refreshDevices = useCallback(async () => {
+    if (!runtime?.session?.token) return;
+    setDevicesLoading(true);
+    setDevicesError('');
+    try {
+      const list = await fetchControlPlaneDevices(runtime.session);
+      list.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+      setDevices(list);
+    } catch (err) {
+      setDevicesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDevicesLoading(false);
+    }
+  }, [runtime?.session]);
+
   useEffect(() => {
-    getRuntimeInfo().then(setRuntime).catch(() => {});
+    getRuntimeInfo()
+      .then((info) => {
+        setRuntime(info);
+        if (info.suggestedApiUrl) {
+          setLoginApiUrl(info.suggestedApiUrl);
+        }
+        if (info.session.username) {
+          setLoginUser(info.session.username);
+        }
+      })
+      .catch(() => {});
   }, []);
 
-  const connectTarget = async (target: ActiveSessionTarget) => {
+  useEffect(() => {
+    if (!loggedIn) return;
+    refreshDevices();
+    sendControlPlaneHeartbeat(Boolean(runtime?.hostRunning)).catch(() => {});
+    const timer = window.setInterval(() => {
+      refreshDevices();
+      sendControlPlaneHeartbeat(Boolean(runtime?.hostRunning)).catch(() => {});
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [loggedIn, runtime?.hostRunning, refreshDevices]);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setLoginError('');
+    setLoginLoading(true);
+    try {
+      const sess = await loginControlPlane({
+        apiUrl: loginApiUrl.trim(),
+        username: loginUser.trim(),
+        password: loginPass,
+      });
+      const updatedInfo = await getRuntimeInfo();
+      setRuntime({ ...updatedInfo, session: sess });
+      setLoginPass('');
+      setGuestMode(false);
+      setBannerMsg(`已登录 ${sess.displayName} · 自动接入 ${sess.relayEndpoints.length} 个公网中继节点`);
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoginLoading(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    await logoutControlPlane();
+    const info = await getRuntimeInfo();
+    setRuntime(info);
+    setDevices([]);
+    setGuestMode(false);
+    setBannerMsg('');
+  };
+
+  const connectDevice = async (dev: ControlPlaneDevice) => {
+    const sess = runtime?.session;
     const msg = await launchNativeViewer({
-      host: target.address,
-      port: target.port,
-      codec: target.codec,
+      host: dev.meshIp,
+      port: 19850,
+      hostId: dev.id,
+      relayCsv: sess?.relayEndpoints.join(',') || '',
+      secret: sess?.networkSecret || '',
+      forceRelay: forceRelayMode,
+      codec: directCodec,
       fps: 60,
-      bitrateKbps: target.bitrateKbps,
+      bitrateKbps: defaultBitrate,
     });
     setBannerMsg(msg);
-    setActiveSession(target);
+    if (!isTauriRuntime()) {
+      setActiveSession({
+        name: dev.name,
+        address: dev.meshIp || 'public-relay',
+        port: 19850,
+        os: dev.os,
+        codec: directCodec,
+        resolution: '2560×1440',
+        bitrateKbps: defaultBitrate,
+        rttMs: dev.latencyMs ?? 12.0,
+      });
+    }
+  };
+
+  const connectDirect = async () => {
+    const cleanIp = directIp.trim() || '127.0.0.1';
+    const port = Number(directPort) || 19850;
+    const msg = await launchNativeViewer({
+      host: cleanIp,
+      port,
+      codec: directCodec,
+      fps: 60,
+      bitrateKbps: defaultBitrate,
+    });
+    setBannerMsg(msg);
+    if (!isTauriRuntime()) {
+      setActiveSession({
+        name: `直连主机 (${cleanIp})`,
+        address: cleanIp,
+        port,
+        os: 'SilkWarp v5 Host',
+        codec: directCodec,
+        resolution: '2560×1440',
+        bitrateKbps: defaultBitrate,
+        rttMs: 2.4,
+      });
+    }
   };
 
   const handleCopy = (id: string, text: string) => {
@@ -187,23 +243,109 @@ export default function App() {
   };
 
   const handleToggleHost = async () => {
+    if (!runtime) return;
     if (runtime.hostRunning) {
       const msg = await stopNativeHost();
-      setRuntime((prev) => ({ ...prev, hostRunning: false }));
+      setRuntime({ ...runtime, hostRunning: false });
       setBannerMsg(msg);
+      sendControlPlaneHeartbeat(false).catch(() => {});
     } else {
-      const msg = await startNativeHost({
-        bind: hostBind,
-        codec: hostCodec,
-        fps: hostFps,
-        bitrateKbps: hostBitrate,
-        audioEnabled: hostAudio,
-        muteHostOnConnect: hostAutoMute,
-      });
-      setRuntime((prev) => ({ ...prev, hostRunning: true, hostBind }));
-      setBannerMsg(msg);
+      try {
+        const msg = await startNativeHost({
+          bind: hostBind,
+          codec: hostCodec,
+          fps: hostFps,
+          bitrateKbps: hostBitrate,
+          audioEnabled: hostAudio,
+          muteHostOnConnect: hostAutoMute,
+        });
+        setRuntime({ ...runtime, hostRunning: true, hostBind });
+        setBannerMsg(msg);
+        sendControlPlaneHeartbeat(true).catch(() => {});
+      } catch (err) {
+        setBannerMsg(err instanceof Error ? err.message : String(err));
+      }
     }
   };
+
+  // Dedicated clean Login view when not authenticated and not in guest LAN mode
+  if (!loggedIn && !guestMode) {
+    return (
+      <div className="sw-login-page">
+        <div className="sw-login-card">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 6 }}>
+            <BrandLogo size={42} />
+            <div>
+              <div style={{ fontSize: 20, fontWeight: 700 }}>SilkWarp v5 Native</div>
+              <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 2 }}>
+                公网极速远控 · 自研 Rust 硬件内核 · 四大系统协同
+              </div>
+            </div>
+          </div>
+
+          <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 14 }}>
+            <label className="sw-field">
+              <span>控制中心地址（公网 HTTPS）</span>
+              <input
+                className="sw-input sw-mono"
+                type="url"
+                required
+                placeholder="https://your-server.example.com/silkwarp"
+                value={loginApiUrl}
+                onChange={(e) => setLoginApiUrl(e.target.value)}
+              />
+            </label>
+            <label className="sw-field">
+              <span>账号</span>
+              <input
+                className="sw-input"
+                type="text"
+                required
+                placeholder="admin"
+                value={loginUser}
+                onChange={(e) => setLoginUser(e.target.value)}
+              />
+            </label>
+            <label className="sw-field">
+              <span>密码</span>
+              <input
+                className="sw-input"
+                type="password"
+                required
+                placeholder="请输入控制中心登录密码"
+                value={loginPass}
+                onChange={(e) => setLoginPass(e.target.value)}
+              />
+            </label>
+
+            {loginError && (
+              <div style={{ fontSize: 12.5, color: '#fca5a5', background: 'rgba(239,68,68,0.12)', padding: '8px 10px', borderRadius: 8 }}>
+                {loginError}
+              </div>
+            )}
+
+            <button type="submit" className="sw-btn-primary" disabled={loginLoading} style={{ marginTop: 4, padding: '11px 16px' }}>
+              <LogIn size={15} />
+              {loginLoading ? '正在登录并同步公网中继节点...' : '登录控制中心'}
+            </button>
+          </form>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)' }}>
+            <span style={{ fontSize: 11.5, color: '#64748b' }}>v5.0.0-beta.1 · 1-RTT AEAD + 公网中继</span>
+            <button
+              type="button"
+              style={{ background: 'transparent', border: 'none', color: '#7dd3fc', fontSize: 12, cursor: 'pointer' }}
+              onClick={() => setGuestMode(true)}
+            >
+              跳过登录，仅局域网直连 →
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const sess = runtime?.session;
 
   return (
     <div className="sw-shell">
@@ -213,7 +355,7 @@ export default function App() {
             <BrandLogo size={36} />
             <div>
               <div className="sw-brand-title">SilkWarp v5</div>
-              <div className="sw-brand-sub">原生极速全平台内核</div>
+              <div className="sw-brand-sub">公网原生极速远控</div>
             </div>
           </div>
 
@@ -240,7 +382,7 @@ export default function App() {
               onClick={() => setTab('host')}
             >
               <Server size={16} />
-              本机受控与内核
+              本机受控与公网
             </button>
           </nav>
         </div>
@@ -248,30 +390,38 @@ export default function App() {
         <div className="sw-rail-footer">
           <div className="sw-status-card">
             <div className="sw-status-row">
-              <span className="sw-status-label">协议内核</span>
-              <span className="sw-mono" style={{ color: '#7dd3fc' }}>
-                SW5 · 1-RTT AEAD
+              <span className="sw-status-label">当前账号</span>
+              <span style={{ color: '#e0f2fe', fontWeight: 600 }}>
+                {loggedIn ? sess?.displayName || sess?.username : '局域网访客'}
+              </span>
+            </div>
+            <div className="sw-status-row">
+              <span className="sw-status-label">公网中继</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: '#6ee7b7' }}>
+                <span className={`sw-dot ${sess?.relayEndpoints.length ? 'ok' : 'warn'}`} />
+                {sess?.relayEndpoints.length ? `${sess.relayEndpoints.length} 节点就绪` : '仅局域网'}
               </span>
             </div>
             <div className="sw-status-row">
               <span className="sw-status-label">本机受控</span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <span className={`sw-dot ${runtime.hostRunning ? 'ok' : 'off'}`} />
-                {runtime.hostRunning ? '已就绪' : '已暂停'}
-              </span>
-            </div>
-            <div className="sw-status-row">
-              <span className="sw-status-label">监听端口</span>
-              <span className="sw-mono" style={{ color: '#94a3b8' }}>
-                {runtime.hostBind}
+                <span className={`sw-dot ${runtime?.hostRunning ? 'ok' : 'off'}`} />
+                {runtime?.hostRunning ? '运行中' : '未启动'}
               </span>
             </div>
           </div>
 
-          <div style={{ fontSize: 11, color: '#64748b', padding: '0 4px', display: 'flex', justifyContent: 'space-between' }}>
-            <span>v5.0.0-alpha.1</span>
-            <span>{runtime.isTauri ? 'Tauri 原生模式' : 'Web 控制台'}</span>
-          </div>
+          {loggedIn ? (
+            <button type="button" className="sw-btn-ghost" onClick={handleLogout} style={{ width: '100%' }}>
+              <LogOut size={14} />
+              退出登录
+            </button>
+          ) : (
+            <button type="button" className="sw-btn-primary" onClick={() => setGuestMode(false)} style={{ width: '100%' }}>
+              <LogIn size={14} />
+              登录控制中心
+            </button>
+          )}
         </div>
       </aside>
 
@@ -280,37 +430,45 @@ export default function App() {
           <>
             <header className="sw-topbar">
               <div>
-                <h1 className="sw-page-title">极速远控工作台</h1>
+                <h1 className="sw-page-title">我的设备（公网 / 局域网自动择优）</h1>
                 <p className="sw-page-sub">
-                  1-RTT X25519 秒连 · 无重启实时 ABR · 0ms 独立原生光标 · 跨平台通用协议
+                  三路极速竞速：局域网直连 → 公网 P2P 打洞 → 公网零知识高速加密中继（免 VPN 权限）
                 </p>
               </div>
-              <div className="sw-seg" aria-label="默认画质档位">
-                {[
-                  { label: '超清 35M', kbps: 35000 },
-                  { label: '高清 20M', kbps: 20000 },
-                  { label: '流畅 10M', kbps: 10000 },
-                  { label: '省流 5M', kbps: 5000 },
-                ].map((item) => (
-                  <button
-                    key={item.kbps}
-                    type="button"
-                    className={`sw-seg-btn ${defaultBitrate === item.kbps ? 'active' : ''}`}
-                    onClick={() => setDefaultBitrate(item.kbps)}
-                  >
-                    {item.label}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <div className="sw-seg" aria-label="默认画质档位">
+                  {[
+                    { label: '超清 35M', kbps: 35000 },
+                    { label: '高清 20M', kbps: 20000 },
+                    { label: '流畅 10M', kbps: 10000 },
+                    { label: '省流 5M', kbps: 5000 },
+                  ].map((item) => (
+                    <button
+                      key={item.kbps}
+                      type="button"
+                      className={`sw-seg-btn ${defaultBitrate === item.kbps ? 'active' : ''}`}
+                      onClick={() => setDefaultBitrate(item.kbps)}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                {loggedIn && (
+                  <button type="button" className="sw-btn-ghost" onClick={refreshDevices} disabled={devicesLoading}>
+                    <RefreshCw size={14} />
+                    {devicesLoading ? '刷新中...' : '刷新'}
                   </button>
-                ))}
+                )}
               </div>
             </header>
 
-            <section className="sw-quick-bar" aria-label="局域网或 Mesh 极速直连">
+            <section className="sw-quick-bar" aria-label="快速直连与编码选择">
               <Zap size={16} color="#38bdf8" />
               <input
                 className="sw-input sw-mono"
                 value={directIp}
                 onChange={(e) => setDirectIp(e.target.value)}
-                placeholder="目标 IP（局域网 / Mesh）"
+                placeholder="局域网 / 虚拟网 IP"
                 aria-label="目标主机 IP"
               />
               <input
@@ -338,13 +496,26 @@ export default function App() {
               </div>
               <button
                 type="button"
-                className="sw-btn-primary"
+                className={`sw-btn-ghost ${forceRelayMode ? 'active-chip' : ''}`}
+                title="遇到极严苛对称 NAT 时可强制走高速加密中继"
+                onClick={() => setForceRelayMode((v) => !v)}
+              >
+                <Globe size={14} />
+                {forceRelayMode ? '强制中继模式' : '智能穿透优先'}
+              </button>
+              <button type="button" className="sw-btn-primary" onClick={connectDirect}>
+                <Zap size={14} />
+                IP 直连
+              </button>
+              <button
+                type="button"
+                className="sw-btn-ghost"
                 onClick={() =>
-                  connectTarget({
-                    name: `直连主机 (${directIp})`,
-                    address: directIp.trim() || '127.0.0.1',
-                    port: Number(directPort) || 19850,
-                    os: 'SilkWarp v5 Host',
+                  setActiveSession({
+                    name: sess?.deviceName || '本机预览',
+                    address: sess?.meshIp || '127.0.0.1',
+                    port: 19850,
+                    os: 'Windows 11',
                     codec: directCodec,
                     resolution: '2560×1440',
                     bitrateKbps: defaultBitrate,
@@ -352,82 +523,104 @@ export default function App() {
                   })
                 }
               >
-                <Zap size={14} />
-                极速直连
+                悬浮舱预览
               </button>
-              {bannerMsg && (
-                <span style={{ fontSize: 12, color: '#7dd3fc', marginLeft: 'auto' }}>{bannerMsg}</span>
-              )}
             </section>
 
-            <section className="sw-grid-2" aria-label="已发现的跨平台设备">
-              {SAMPLE_DEVICES.map((dev) => (
-                <article key={dev.id} className="sw-card">
-                  <div className="sw-card-head">
-                    <div>
-                      <div className="sw-device-name">
-                        {dev.name}
-                        {dev.isLocal && <span className="sw-badge">本机</span>}
-                      </div>
-                      <div className="sw-mono" style={{ fontSize: 12, color: '#94a3b8', marginTop: 3 }}>
-                        {dev.os} · {dev.address}:{dev.port}
-                      </div>
-                    </div>
-                    <span className="sw-badge online">
-                      <span className="sw-dot ok" />
-                      极速直连 · {dev.rttMs} ms
-                    </span>
-                  </div>
+            {bannerMsg && (
+              <div style={{ fontSize: 12.5, color: '#7dd3fc', padding: '8px 12px', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.2)', borderRadius: 10 }}>
+                {bannerMsg}
+              </div>
+            )}
 
-                  <div className="sw-spec-box">
-                    <div className="sw-spec-row">
-                      <span style={{ color: '#94a3b8' }}>硬件管线</span>
-                      <span>{dev.gpu}</span>
-                    </div>
-                    <div className="sw-spec-row">
-                      <span style={{ color: '#94a3b8' }}>原生能力</span>
-                      <span style={{ color: '#cbd5e1' }}>{dev.role}</span>
-                    </div>
-                    <div className="sw-spec-row">
-                      <span style={{ color: '#94a3b8' }}>画面规格</span>
-                      <span className="sw-mono" style={{ color: '#7dd3fc' }}>
-                        {dev.resolution} · {dev.codec.toUpperCase()} · 0ms 光标
-                      </span>
-                    </div>
-                  </div>
+            {devicesError && (
+              <div style={{ fontSize: 12.5, color: '#fca5a5', padding: '10px 12px', background: 'rgba(239,68,68,0.1)', borderRadius: 10 }}>
+                {devicesError}
+              </div>
+            )}
 
-                  <div className="sw-card-actions">
-                    <button
-                      type="button"
-                      className="sw-btn-primary"
-                      onClick={() =>
-                        connectTarget({
-                          name: dev.name,
-                          address: dev.address,
-                          port: dev.port,
-                          os: dev.os,
-                          codec: dev.codec,
-                          resolution: dev.resolution,
-                          bitrateKbps: defaultBitrate,
-                          rttMs: dev.rttMs,
-                        })
-                      }
-                    >
-                      <Monitor size={14} />
-                      立即远控
-                    </button>
-                    <button
-                      type="button"
-                      className="sw-btn-ghost"
-                      onClick={() => handleCopy(dev.id, `${dev.address}:${dev.port}`)}
-                    >
-                      {copiedId === dev.id ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
-                      {copiedId === dev.id ? '已复制' : '地址'}
-                    </button>
-                  </div>
-                </article>
-              ))}
-            </section>
+            {loggedIn ? (
+              devices.length > 0 ? (
+                <section className="sw-grid-2" aria-label="控制中心真实设备列表">
+                  {devices.map((dev) => {
+                    const isSelf = dev.id === sess?.deviceId;
+                    return (
+                      <article key={dev.id} className="sw-card" style={{ opacity: dev.online ? 1 : 0.62 }}>
+                        <div className="sw-card-head">
+                          <div>
+                            <div className="sw-device-name">
+                              {dev.name}
+                              {isSelf && <span className="sw-badge">本机</span>}
+                            </div>
+                            <div className="sw-mono" style={{ fontSize: 12, color: '#94a3b8', marginTop: 3 }}>
+                              {dev.ownerUsername || 'team'} · {dev.os} · {dev.meshIp || '公网中继'}
+                            </div>
+                          </div>
+                          <span className={`sw-badge ${dev.online ? 'online' : ''}`}>
+                            <span className={`sw-dot ${dev.online ? 'ok' : 'off'}`} />
+                            {dev.online
+                              ? dev.latencyMs != null
+                                ? `在线 · ${dev.latencyMs.toFixed(1)} ms`
+                                : '公网在线'
+                              : '离线'}
+                          </span>
+                        </div>
+
+                        <div className="sw-spec-box">
+                          <div className="sw-spec-row">
+                            <span style={{ color: '#94a3b8' }}>硬件信息</span>
+                            <span>{dev.gpu || '等待上报硬件编码能力'}</span>
+                          </div>
+                          <div className="sw-spec-row">
+                            <span style={{ color: '#94a3b8' }}>公网路由</span>
+                            <span style={{ color: '#7dd3fc' }}>
+                              {sess?.relayEndpoints.length
+                                ? '直连 / P2P 打洞 / 高速中继自动择优'
+                                : '局域网 / Mesh 直连'}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="sw-card-actions">
+                          <button
+                            type="button"
+                            className="sw-btn-primary"
+                            disabled={!dev.online || isSelf}
+                            onClick={() => connectDevice(dev)}
+                            style={{ opacity: !dev.online || isSelf ? 0.45 : 1 }}
+                          >
+                            <Monitor size={14} />
+                            {isSelf ? '当前本机' : dev.online ? '公网极速远控' : '设备离线'}
+                          </button>
+                          <button
+                            type="button"
+                            className="sw-btn-ghost"
+                            onClick={() => handleCopy(dev.id, dev.id)}
+                          >
+                            {copiedId === dev.id ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
+                            {copiedId === dev.id ? '已复制' : '设备 ID'}
+                          </button>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </section>
+              ) : (
+                <div className="sw-card" style={{ alignItems: 'center', padding: 36, textAlign: 'center' }}>
+                  <div style={{ fontSize: 15, fontWeight: 600 }}>暂无其他在线设备</div>
+                  <p style={{ fontSize: 12.5, color: '#94a3b8', maxWidth: 460 }}>
+                    在另一台 Windows / macOS 电脑安装 SilkWarp v5 并登录同一账号、启动「本机受控」后，设备会自动出现在这里并支持跨公网一键秒连。
+                  </p>
+                </div>
+              )
+            ) : (
+              <div className="sw-card" style={{ alignItems: 'center', padding: 32, textAlign: 'center' }}>
+                <div style={{ fontSize: 15, fontWeight: 600 }}>当前处于局域网访客模式</div>
+                <p style={{ fontSize: 12.5, color: '#94a3b8', maxWidth: 500 }}>
+                  如需跨公网免配置远程家里或公司的电脑，请点击左下角「登录控制中心」，自动获取设备列表与公网高速加密中继节点。
+                </p>
+              </div>
+            )}
           </>
         )}
 
@@ -435,13 +628,13 @@ export default function App() {
           <>
             <header className="sw-topbar">
               <div>
-                <h1 className="sw-page-title">全平台原生协同中心</h1>
+                <h1 className="sw-page-title">全平台公网原生协同中心</h1>
                 <p className="sw-page-sub">
-                  一套 Rust 通用传输与加密内核（sw-ffi C99 ABI），原生驱动 Windows、macOS、Android 与鸿蒙 HarmonyOS NEXT
+                  一套 Rust 通用传输与公网打洞/中继内核（sw-ffi C99 ABI），原生驱动 Windows、macOS、Android 与鸿蒙 HarmonyOS NEXT
                 </p>
               </div>
               <span className="sw-badge proto">
-                <Shield size={13} /> 4 大系统同源协议 · X25519 + ChaCha20-Poly1305
+                <Shield size={13} /> 4 大系统同源公网协议 · 端到端零知识加密
               </span>
             </header>
 
@@ -457,9 +650,9 @@ export default function App() {
                 <div className="sw-kpi-sub">零丢帧 · D3D11 零拷贝</div>
               </div>
               <div className="sw-kpi">
-                <div className="sw-kpi-label">通用引擎库体积</div>
-                <div className="sw-kpi-val sw-mono">1.60 MB</div>
-                <div className="sw-kpi-sub">sw_ffi.dll / .so / .a</div>
+                <div className="sw-kpi-label">公网穿透引擎</div>
+                <div className="sw-kpi-val sw-mono">SWR5 UDP</div>
+                <div className="sw-kpi-sub">打洞 P2P + 零知识中继</div>
               </div>
               <div className="sw-kpi">
                 <div className="sw-kpi-label">音频压缩管线</div>
@@ -476,7 +669,7 @@ export default function App() {
                       <div className="sw-device-name">{plat.name}</div>
                       <div style={{ fontSize: 12, color: '#38bdf8', marginTop: 3 }}>{plat.role}</div>
                     </div>
-                    <span className="sw-badge online">已就绪</span>
+                    <span className="sw-badge online">公网就绪</span>
                   </div>
                   <div className="sw-spec-box">
                     <div className="sw-spec-row">
@@ -495,9 +688,10 @@ export default function App() {
                       <span style={{ color: '#94a3b8' }}>输入与光标</span>
                       <span style={{ textAlign: 'right' }}>{plat.cursor}</span>
                     </div>
-                  </div>
-                  <div className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                    工程路径：{plat.artifact}
+                    <div className="sw-spec-row">
+                      <span style={{ color: '#94a3b8' }}>公网穿透</span>
+                      <span style={{ textAlign: 'right', color: '#6ee7b7' }}>{plat.network}</span>
+                    </div>
                   </div>
                 </article>
               ))}
@@ -509,14 +703,14 @@ export default function App() {
           <>
             <header className="sw-topbar">
               <div>
-                <h1 className="sw-page-title">本机受控服务与内核参数</h1>
+                <h1 className="sw-page-title">本机受控服务与公网中继注册</h1>
                 <p className="sw-page-sub">
-                  直接驱动原生 Rust sw-host 进程（1.93 MB），开启后支持 Windows / macOS / Android / 鸿蒙毫秒级接入
+                  启动原生 Rust sw-host（1.93 MB）后自动注册至公网 sw-relay（UDP 19851），外网手机/Mac/电脑随时直连本机
                 </p>
               </div>
               <button type="button" className="sw-btn-primary" onClick={handleToggleHost}>
-                {runtime.hostRunning ? <Square size={14} /> : <Play size={14} />}
-                {runtime.hostRunning ? '停止受控内核' : '启动受控内核'}
+                {runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />}
+                {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
               </button>
             </header>
 
@@ -528,7 +722,7 @@ export default function App() {
                 </div>
                 <div className="sw-spec-box" style={{ gap: 11 }}>
                   <label className="sw-spec-row">
-                    <span style={{ color: '#94a3b8' }}>UDP 监听地址</span>
+                    <span style={{ color: '#94a3b8' }}>本地监听地址</span>
                     <input
                       className="sw-input sw-mono"
                       style={{ minWidth: 160 }}
@@ -572,7 +766,7 @@ export default function App() {
                   </div>
                   <div>
                     <div className="sw-spec-row" style={{ marginBottom: 6 }}>
-                      <span style={{ color: '#94a3b8' }}>初始目标码率（会话中支持 ABR 热调整）</span>
+                      <span style={{ color: '#94a3b8' }}>初始目标码率（会话中支持 ABR 热切）</span>
                       <span className="sw-mono" style={{ color: '#38bdf8' }}>
                         {(hostBitrate / 1000).toFixed(0)} Mbps
                       </span>
@@ -594,9 +788,27 @@ export default function App() {
               <div className="sw-card">
                 <div className="sw-device-name">
                   <Cpu size={16} color="#10b981" />
-                  音频、防打扰与硬件特性
+                  本机公网身份与音频防打扰
                 </div>
-                <div className="sw-spec-box" style={{ gap: 12 }}>
+                <div className="sw-spec-box" style={{ gap: 11 }}>
+                  <div className="sw-spec-row">
+                    <span style={{ color: '#94a3b8' }}>本机公网 Host ID</span>
+                    <button
+                      type="button"
+                      className="sw-btn-ghost sw-mono"
+                      style={{ padding: '4px 8px', fontSize: 11.5 }}
+                      onClick={() => handleCopy('self-id', sess?.deviceId || '')}
+                    >
+                      {sess?.deviceId || '未生成'}
+                      {copiedId === 'self-id' ? <Check size={12} color="#10b981" /> : <Copy size={12} />}
+                    </button>
+                  </div>
+                  <div className="sw-spec-row">
+                    <span style={{ color: '#94a3b8' }}>公网中继节点</span>
+                    <span className="sw-mono" style={{ color: '#6ee7b7', fontSize: 11.5 }}>
+                      {sess?.relayEndpoints.length ? sess.relayEndpoints.join(' , ') : '登录控制中心后自动获取'}
+                    </span>
+                  </div>
                   <div className="sw-spec-row">
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                       <Volume2 size={14} color="#38bdf8" />
@@ -622,18 +834,6 @@ export default function App() {
                       {hostAutoMute ? '已开启' : '已关闭'}
                     </button>
                   </div>
-                  <div className="sw-spec-row">
-                    <span style={{ color: '#94a3b8' }}>独立光标与多屏切换</span>
-                    <span style={{ color: '#6ee7b7' }}>F9 切屏 · F5 静音 · 零拖影</span>
-                  </div>
-                  <div className="sw-spec-row">
-                    <span style={{ color: '#94a3b8' }}>移动端多点触控翻译</span>
-                    <span style={{ color: '#6ee7b7' }}>已兼容 Android / 鸿蒙 TouchEvent</span>
-                  </div>
-                </div>
-                <div style={{ fontSize: 12, color: '#94a3b8' }}>
-                  提示：当前稳定版 v4.0.0 完整保留于 <span className="sw-mono">main</span> 分支；本界面隶属{' '}
-                  <span className="sw-mono">v5-native</span> 独立架构分支。
                 </div>
               </div>
             </section>

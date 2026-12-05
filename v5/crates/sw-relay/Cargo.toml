@@ -1,0 +1,19 @@
+[package]
+name = "sw-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SilkWarp v5 Public-Internet UDP Rendezvous, NAT Hole-Punching & Zero-Knowledge Encrypted Relay Server"
+
+[dependencies]
+sw-proto = { path = "../sw-proto" }
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+socket2 = "0.6"
+rand_core.workspace = true
+
+[dev-dependencies]
+sw-transport = { path = "../sw-transport" }

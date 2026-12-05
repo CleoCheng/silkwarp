@@ -25,7 +25,10 @@ use sw_proto::{
     ClipboardTextPacket, ControlReconfig, InputEvent, PacketKind, RemoteSystemAction, TouchEvent,
     TouchPhase, VideoCodec, VideoShardHeader,
 };
-use sw_transport::{connect_client, now_us, ReceiverTelemetry};
+use sw_transport::{
+    connect_client, connect_client_smart, now_us, EncryptedUdpSession, ReceiverTelemetry,
+};
+use tokio::net::lookup_host;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -97,6 +100,7 @@ pub struct SwClientStats {
     pub height: u16,
     pub codec: u8,
     pub connected: u8,
+    pub route_mode: u8,
 }
 
 enum OutboundCmd {
@@ -116,6 +120,7 @@ struct AtomicStats {
     height: AtomicU32,
     codec: AtomicU32,
     connected: AtomicBool,
+    route_mode: AtomicU32,
 }
 
 pub struct SwClientHandle {
@@ -166,52 +171,18 @@ pub unsafe extern "C" fn sw_client_destroy(handle: *mut SwClientHandle) {
     drop(Box::from_raw(handle));
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn sw_client_connect(
-    handle: *mut SwClientHandle,
-    host_ip_utf8: *const c_char,
-    port: u16,
-    preferred_codec: u8,
-    max_width: u16,
-    max_height: u16,
-    target_fps: u16,
-    target_bitrate_kbps: u32,
+fn start_session_pump(
+    client: &mut SwClientHandle,
+    session: Arc<EncryptedUdpSession>,
     callbacks: SwClientCallbacks,
     user_data: *mut c_void,
-) -> i32 {
-    if handle.is_null() || host_ip_utf8.is_null() {
-        return -1;
-    }
-    let client = &mut *handle;
-    sw_client_disconnect(handle);
-
-    let Ok(host_str) = CStr::from_ptr(host_ip_utf8).to_str() else {
-        return -2;
-    };
-    let Ok(ip) = host_str.parse::<IpAddr>() else {
-        return -3;
-    };
-    let addr = SocketAddr::new(ip, port);
-    let codec = VideoCodec::from_u8(preferred_codec).unwrap_or(VideoCodec::Hevc);
-
-    let session = match client.rt.block_on(connect_client(
-        addr,
-        codec,
-        max_width.max(640),
-        max_height.max(360),
-        target_fps.clamp(30, 144),
-        target_bitrate_kbps.clamp(2_500, 80_000),
-        Duration::from_secs(4),
-    )) {
-        Ok(s) => Arc::new(s),
-        Err(_) => return -4,
-    };
-
+) {
     let neg = session.negotiated.clone();
     client.stop_flag = Arc::new(AtomicBool::new(false));
     client.stats.width.store(u32::from(neg.max_width), Ordering::Relaxed);
     client.stats.height.store(u32::from(neg.max_height), Ordering::Relaxed);
     client.stats.codec.store(u32::from(neg.preferred_codec as u8), Ordering::Relaxed);
+    client.stats.route_mode.store(u32::from(session.route_mode() as u8), Ordering::Relaxed);
     client.stats.connected.store(true, Ordering::Relaxed);
 
     let (tx, mut rx) = mpsc::unbounded_channel::<OutboundCmd>();
@@ -274,17 +245,19 @@ pub unsafe extern "C" fn sw_client_connect(
                                     stats.fec_recovered_shards.store(assembler.total_recovered_shards, Ordering::Relaxed);
                                     stats.dropped_frames.store(assembler.dropped_frames, Ordering::Relaxed);
                                     if let Some(cb) = callbacks.on_video_frame {
-                                        cb(
-                                            ud.ptr(),
-                                            frame.frame_id,
-                                            frame.codec as u8,
-                                            frame.frame_flags,
-                                            frame.width,
-                                            frame.height,
-                                            frame.capture_ts_us,
-                                            frame.bytes.as_ptr(),
-                                            frame.bytes.len(),
-                                        );
+                                        unsafe {
+                                            cb(
+                                                ud.ptr(),
+                                                frame.frame_id,
+                                                frame.codec as u8,
+                                                frame.frame_flags,
+                                                frame.width,
+                                                frame.height,
+                                                frame.capture_ts_us,
+                                                frame.bytes.as_ptr(),
+                                                frame.bytes.len(),
+                                            );
+                                        }
                                     }
                                 }
                                 if assembler.dropped_frames > prev_drops {
@@ -312,14 +285,16 @@ pub unsafe extern "C" fn sw_client_connect(
                                 if let Some(pcm) = pcm_opt {
                                     stats.audio_frames.fetch_add(1, Ordering::Relaxed);
                                     if let Some(cb) = callbacks.on_audio_pcm {
-                                        cb(
-                                            ud.ptr(),
-                                            apkt.sample_rate,
-                                            apkt.channels,
-                                            apkt.samples_per_channel,
-                                            pcm.as_ptr(),
-                                            pcm.len(),
-                                        );
+                                        unsafe {
+                                            cb(
+                                                ud.ptr(),
+                                                apkt.sample_rate,
+                                                apkt.channels,
+                                                apkt.samples_per_channel,
+                                                pcm.as_ptr(),
+                                                pcm.len(),
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -327,23 +302,27 @@ pub unsafe extern "C" fn sw_client_connect(
                         PacketKind::CursorShape => {
                             if let Ok(shape) = CursorShape::decode(&body) {
                                 if let Some(cb) = callbacks.on_cursor_shape {
-                                    cb(
-                                        ud.ptr(),
-                                        shape.shape_id,
-                                        shape.width,
-                                        shape.height,
-                                        shape.hotspot_x,
-                                        shape.hotspot_y,
-                                        shape.bgra.as_ptr(),
-                                        shape.bgra.len(),
-                                    );
+                                    unsafe {
+                                        cb(
+                                            ud.ptr(),
+                                            shape.shape_id,
+                                            shape.width,
+                                            shape.height,
+                                            shape.hotspot_x,
+                                            shape.hotspot_y,
+                                            shape.bgra.as_ptr(),
+                                            shape.bgra.len(),
+                                        );
+                                    }
                                 }
                             }
                         }
                         PacketKind::CursorState => {
                             if let Ok(cs) = CursorState::decode(&body) {
                                 if let Some(cb) = callbacks.on_cursor_state {
-                                    cb(ud.ptr(), cs.shape_id, cs.x, cs.y, cs.visible);
+                                    unsafe {
+                                        cb(ud.ptr(), cs.shape_id, cs.x, cs.y, cs.visible);
+                                    }
                                 }
                             }
                         }
@@ -351,7 +330,9 @@ pub unsafe extern "C" fn sw_client_connect(
                             if let Ok(cp) = ClipboardTextPacket::decode(&body) {
                                 if let Some(cb) = callbacks.on_clipboard {
                                     let b = cp.text.as_bytes();
-                                    cb(ud.ptr(), b.as_ptr(), b.len());
+                                    unsafe {
+                                        cb(ud.ptr(), b.as_ptr(), b.len());
+                                    }
                                 }
                             }
                         }
@@ -373,7 +354,141 @@ pub unsafe extern "C" fn sw_client_connect(
         }
         stats.connected.store(false, Ordering::Relaxed);
     });
+}
 
+#[no_mangle]
+pub unsafe extern "C" fn sw_client_connect(
+    handle: *mut SwClientHandle,
+    host_ip_utf8: *const c_char,
+    port: u16,
+    preferred_codec: u8,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    callbacks: SwClientCallbacks,
+    user_data: *mut c_void,
+) -> i32 {
+    if handle.is_null() || host_ip_utf8.is_null() {
+        return -1;
+    }
+    let client = &mut *handle;
+    sw_client_disconnect(handle);
+
+    let Ok(host_str) = CStr::from_ptr(host_ip_utf8).to_str() else {
+        return -2;
+    };
+    let Ok(ip) = host_str.parse::<IpAddr>() else {
+        return -3;
+    };
+    let addr = SocketAddr::new(ip, port);
+    let codec = VideoCodec::from_u8(preferred_codec).unwrap_or(VideoCodec::Hevc);
+
+    let session = match client.rt.block_on(connect_client(
+        addr,
+        codec,
+        max_width.max(640),
+        max_height.max(360),
+        target_fps.clamp(30, 144),
+        target_bitrate_kbps.clamp(2_500, 80_000),
+        Duration::from_secs(4),
+    )) {
+        Ok(s) => Arc::new(s),
+        Err(_) => return -4,
+    };
+
+    start_session_pump(client, session, callbacks, user_data);
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sw_client_connect_public(
+    handle: *mut SwClientHandle,
+    direct_host_utf8: *const c_char,
+    direct_port: u16,
+    relay_csv_utf8: *const c_char,
+    host_id_utf8: *const c_char,
+    secret_utf8: *const c_char,
+    force_relay_only: bool,
+    preferred_codec: u8,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    callbacks: SwClientCallbacks,
+    user_data: *mut c_void,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let client = &mut *handle;
+    sw_client_disconnect(handle);
+
+    let direct_host = if direct_host_utf8.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(direct_host_utf8).to_str().unwrap_or("")
+    };
+    let relay_csv = if relay_csv_utf8.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(relay_csv_utf8).to_str().unwrap_or("")
+    };
+    let host_id = if host_id_utf8.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(host_id_utf8).to_str().unwrap_or("")
+    };
+    let secret = if secret_utf8.is_null() {
+        ""
+    } else {
+        CStr::from_ptr(secret_utf8).to_str().unwrap_or("")
+    };
+    let codec = VideoCodec::from_u8(preferred_codec).unwrap_or(VideoCodec::Hevc);
+
+    let session = match client.rt.block_on(async {
+        let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+        let d_trimmed = direct_host.trim();
+        if !d_trimmed.is_empty() && direct_port > 0 {
+            let target = format!("{d_trimmed}:{direct_port}");
+            if let Ok(mut iter) = lookup_host(&target).await {
+                if let Some(a) = iter.find(|x| x.is_ipv4()) {
+                    direct_addrs.push(a);
+                }
+            };
+        }
+        let mut relay_addrs: Vec<SocketAddr> = Vec::new();
+        for item in relay_csv.split(',') {
+            let t = item.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(mut iter) = lookup_host(t).await {
+                if let Some(a) = iter.find(|x| x.is_ipv4()) {
+                    relay_addrs.push(a);
+                }
+            }
+        }
+        connect_client_smart(
+            &direct_addrs,
+            &relay_addrs,
+            host_id,
+            secret,
+            force_relay_only,
+            codec,
+            max_width.max(640),
+            max_height.max(360),
+            target_fps.clamp(30, 144),
+            target_bitrate_kbps.clamp(2_500, 80_000),
+            Duration::from_secs(6),
+        )
+        .await
+    }) {
+        Ok(s) => Arc::new(s),
+        Err(_) => return -4,
+    };
+
+    start_session_pump(client, session, callbacks, user_data);
     0
 }
 
@@ -572,6 +687,7 @@ pub unsafe extern "C" fn sw_client_get_stats(
         height: s.height.load(Ordering::Relaxed) as u16,
         codec: s.codec.load(Ordering::Relaxed) as u8,
         connected: u8::from(s.connected.load(Ordering::Relaxed)),
+        route_mode: s.route_mode.load(Ordering::Relaxed) as u8,
     };
     0
 }

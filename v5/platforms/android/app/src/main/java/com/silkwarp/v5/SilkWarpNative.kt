@@ -11,6 +11,7 @@ data class SessionStats(
     val height: Int,
     val codec: Int,
     val connected: Boolean,
+    val routeMode: Int = 0,
 )
 
 interface SilkWarpCallbacks {
@@ -64,6 +65,38 @@ class SilkWarpNative {
         return nativeConnect(handle, hostIp, port, codec, maxWidth, maxHeight, targetFps, bitrateKbps, callbacks)
     }
 
+    fun connectPublic(
+        directHost: String = "",
+        directPort: Int = 19850,
+        relayCsv: String,
+        hostId: String,
+        secret: String,
+        forceRelay: Boolean = false,
+        codec: Int = CODEC_HEVC,
+        maxWidth: Int = 2560,
+        maxHeight: Int = 1440,
+        targetFps: Int = 60,
+        bitrateKbps: Int = 16_000,
+        callbacks: SilkWarpCallbacks,
+    ): Int {
+        if (handle == 0L) handle = nativeCreate()
+        return nativeConnectPublic(
+            handle,
+            directHost,
+            directPort,
+            relayCsv,
+            hostId,
+            secret,
+            forceRelay,
+            codec,
+            maxWidth,
+            maxHeight,
+            targetFps,
+            bitrateKbps,
+            callbacks,
+        )
+    }
+
     fun disconnect() {
         if (handle != 0L) nativeDisconnect(handle)
     }
@@ -105,6 +138,7 @@ class SilkWarpNative {
             height = raw[7].toInt(),
             codec = raw[8].toInt(),
             connected = raw[9] != 0L,
+            routeMode = if (raw.size > 10) raw[10].toInt() else 0,
         )
     }
 
@@ -114,6 +148,21 @@ class SilkWarpNative {
         ptr: Long,
         hostIp: String,
         port: Int,
+        preferredCodec: Int,
+        maxWidth: Int,
+        maxHeight: Int,
+        targetFps: Int,
+        targetBitrateKbps: Int,
+        callbackObj: SilkWarpCallbacks,
+    ): Int
+    private external fun nativeConnectPublic(
+        ptr: Long,
+        directHost: String,
+        directPort: Int,
+        relayCsv: String,
+        hostId: String,
+        secret: String,
+        forceRelay: Boolean,
         preferredCodec: Int,
         maxWidth: Int,
         maxHeight: Int,

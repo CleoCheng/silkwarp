@@ -1,3 +1,16 @@
+export interface PersistedSession {
+  apiUrl: string;
+  token: string;
+  username: string;
+  displayName: string;
+  role: string;
+  deviceId: string;
+  deviceName: string;
+  meshIp: string;
+  relayEndpoints: string[];
+  networkSecret: string;
+}
+
 export interface NativeRuntimeInfo {
   isTauri: boolean;
   os: string;
@@ -5,11 +18,39 @@ export interface NativeRuntimeInfo {
   hostRunning: boolean;
   hostBind: string;
   nativeBinariesReady: boolean;
+  suggestedApiUrl: string;
+  session: PersistedSession;
+}
+
+export interface ControlPlaneDevice {
+  id: string;
+  name: string;
+  os: string;
+  meshIp: string;
+  ownerUsername: string;
+  gpu: string;
+  cpu: string;
+  routeType: string;
+  latencyMs: number | null;
+  isHost: boolean;
+  apolloReady: boolean;
+  online: boolean;
+  lastSeen: string;
+}
+
+export interface LoginParams {
+  apiUrl: string;
+  username: string;
+  password: string;
 }
 
 export interface LaunchClientParams {
   host: string;
   port: number;
+  hostId?: string;
+  relayCsv?: string;
+  secret?: string;
+  forceRelay?: boolean;
   codec: 'hevc' | 'h264';
   fps: number;
   bitrateKbps: number;
@@ -36,10 +77,25 @@ export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && typeof window.__TAURI_INTERNALS__?.invoke === 'function';
 }
 
+const EMPTY_SESSION: PersistedSession = {
+  apiUrl: '',
+  token: '',
+  username: '',
+  displayName: '',
+  role: '',
+  deviceId: 'sw5-web-preview',
+  deviceName: 'SilkWarp-Web',
+  meshIp: '',
+  relayEndpoints: [],
+  networkSecret: '',
+};
+
 export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<NativeRuntimeInfo>('v5_get_runtime_info');
   }
+  const saved = localStorage.getItem('sw5_web_session');
+  const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : EMPTY_SESSION;
   return {
     isTauri: false,
     os: 'windows',
@@ -47,14 +103,110 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
     hostRunning: true,
     hostBind: '0.0.0.0:19850',
     nativeBinariesReady: true,
+    suggestedApiUrl: session.apiUrl,
+    session,
   };
+}
+
+export async function loginControlPlane(params: LoginParams): Promise<PersistedSession> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<PersistedSession>('v5_login', { params });
+  }
+  const base = params.apiUrl.trim().replace(/\/+$/, '');
+  const resp = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      username: params.username.trim(),
+      password: params.password,
+      device_id: EMPTY_SESSION.deviceId,
+    }),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.token) {
+    throw new Error(data.error || `登录失败 (HTTP ${resp.status})`);
+  }
+  const bsResp = await fetch(
+    `${base}/api/bootstrap/config?device_id=${encodeURIComponent(EMPTY_SESSION.deviceId)}&name=SilkWarp-Web&os=windows`,
+    { headers: { Authorization: `Bearer ${data.token}` } }
+  );
+  const bs = await bsResp.json().catch(() => ({}));
+  const relays: string[] = [];
+  if (Array.isArray(bs?.easytier?.peers)) {
+    for (const p of bs.easytier.peers) {
+      try {
+        const u = new URL(String(p));
+        const ep = `${u.hostname}:19851`;
+        if (!relays.includes(ep)) relays.push(ep);
+      } catch {
+        // ignore invalid peer url
+      }
+    }
+  }
+  const sess: PersistedSession = {
+    apiUrl: base,
+    token: String(data.token),
+    username: String(data.user?.username || params.username),
+    displayName: String(data.user?.display_name || params.username),
+    role: String(data.user?.role || 'member'),
+    deviceId: EMPTY_SESSION.deviceId,
+    deviceName: 'SilkWarp-Web',
+    meshIp: String(bs?.mesh_ip || ''),
+    relayEndpoints: relays,
+    networkSecret: String(bs?.easytier?.network_secret || ''),
+  };
+  localStorage.setItem('sw5_web_session', JSON.stringify(sess));
+  return sess;
+}
+
+export async function logoutControlPlane(): Promise<void> {
+  if (isTauriRuntime()) {
+    await window.__TAURI_INTERNALS__!.invoke('v5_logout');
+    return;
+  }
+  localStorage.removeItem('sw5_web_session');
+}
+
+export async function fetchControlPlaneDevices(session?: PersistedSession): Promise<ControlPlaneDevice[]> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<ControlPlaneDevice[]>('v5_fetch_devices');
+  }
+  if (!session?.apiUrl || !session?.token) return [];
+  const resp = await fetch(`${session.apiUrl}/api/devices`, {
+    headers: { Authorization: `Bearer ${session.token}` },
+  });
+  if (!resp.ok) throw new Error(`拉取设备失败 (HTTP ${resp.status})`);
+  const data = await resp.json();
+  return Array.isArray(data.devices)
+    ? data.devices.map((d: Record<string, unknown>) => ({
+        id: String(d.id || ''),
+        name: String(d.name || 'Node'),
+        os: String(d.os || 'windows'),
+        meshIp: String(d.mesh_ip || ''),
+        ownerUsername: String(d.owner_username || ''),
+        gpu: String(d.gpu || ''),
+        cpu: String(d.cpu || ''),
+        routeType: String(d.route_type || 'public_relay'),
+        latencyMs: typeof d.latency_ms === 'number' ? d.latency_ms : null,
+        isHost: Boolean(d.is_host),
+        apolloReady: Boolean(d.apollo_ready),
+        online: Boolean(d.online),
+        lastSeen: String(d.last_seen || ''),
+      }))
+    : [];
+}
+
+export async function sendControlPlaneHeartbeat(hostRunning: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    await window.__TAURI_INTERNALS__!.invoke('v5_send_heartbeat', { hostRunning });
+  }
 }
 
 export async function launchNativeViewer(params: LaunchClientParams): Promise<string> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<string>('v5_launch_viewer', { params });
   }
-  return `浏览器预览模式 · 已进入 ${params.host}:${params.port} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M)`;
+  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M)`;
 }
 
 export async function startNativeHost(params: StartHostParams): Promise<string> {

@@ -1,17 +1,23 @@
 //! Async encrypted UDP transport with 1-RTT X25519 handshake, adaptive FEC
-//! video frame transmission, and receiver-side queuing-delay / loss feedback.
+//! video frame transmission, receiver-side queuing-delay/loss feedback, and
+//! public-internet 3-path connection (Direct LAN/Mesh -> Public P2P NAT Hole-Punch -> Zero-Knowledge Relay).
 
 pub mod crypto;
 
 use crate::crypto::{EphemeralKeypair, Role, SessionCipher};
 use anyhow::{anyhow, Context, Result};
 use rand_core::{OsRng, RngCore};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sw_proto::{
-    fec::encode_frame_shards, FeedbackReport, HandshakePayload, PacketKind, VideoCodec, WireHeader,
+    fec::encode_frame_shards,
+    relay::{
+        hash_auth_secret, hash_host_id, is_relay_packet, parse_relay_forward, wrap_relay_forward,
+        DialStatus, RelayMessage,
+    },
+    FeedbackReport, HandshakePayload, PacketKind, VideoCodec, WireHeader,
     DEFAULT_MAX_SHARD_PAYLOAD, PROTOCOL_VERSION,
 };
 use tokio::net::UdpSocket;
@@ -23,9 +29,63 @@ pub fn now_us() -> u64 {
         .as_micros() as u64
 }
 
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteMode {
+    DirectLan = 0,
+    PublicP2P = 1,
+    PublicRelay = 2,
+}
+
+impl RouteMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DirectLan => "direct_lan",
+            Self::PublicP2P => "public_p2p",
+            Self::PublicRelay => "public_relay",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PeerRoute {
+    Direct(SocketAddr),
+    Relayed {
+        relay_addr: SocketAddr,
+        route_token: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct HostRelayConfig {
+    pub relay_addrs: Vec<SocketAddr>,
+    pub host_id: String,
+    pub secret: String,
+}
+
+fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
+                RouteMode::DirectLan
+            } else {
+                RouteMode::PublicP2P
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                RouteMode::DirectLan
+            } else {
+                RouteMode::PublicP2P
+            }
+        }
+    }
+}
+
 pub struct EncryptedUdpSession {
     socket: Arc<UdpSocket>,
-    peer: SocketAddr,
+    route: PeerRoute,
+    route_mode: RouteMode,
     cipher: Arc<SessionCipher>,
     tx_seq: AtomicU32,
     pub negotiated: HandshakePayload,
@@ -33,7 +93,37 @@ pub struct EncryptedUdpSession {
 
 impl EncryptedUdpSession {
     pub fn peer_addr(&self) -> SocketAddr {
-        self.peer
+        match self.route {
+            PeerRoute::Direct(addr) => addr,
+            PeerRoute::Relayed { relay_addr, .. } => relay_addr,
+        }
+    }
+
+    pub fn route_mode(&self) -> RouteMode {
+        self.route_mode
+    }
+
+    async fn send_raw(&self, payload: &[u8]) -> Result<()> {
+        match self.route {
+            PeerRoute::Direct(peer) => {
+                self.socket
+                    .send_to(payload, peer)
+                    .await
+                    .context("UDP direct send_to failed")?;
+            }
+            PeerRoute::Relayed {
+                relay_addr,
+                route_token,
+            } => {
+                let mut wrapped = Vec::with_capacity(payload.len() + 16);
+                wrap_relay_forward(route_token, payload, &mut wrapped);
+                self.socket
+                    .send_to(&wrapped, relay_addr)
+                    .await
+                    .context("UDP relayed send_to failed")?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn send_packet(&self, kind: PacketKind, flags: u16, payload: &[u8]) -> Result<()> {
@@ -46,11 +136,7 @@ impl EncryptedUdpSession {
             timestamp_us: now_us(),
         };
         let sealed = self.cipher.seal(&hdr, payload)?;
-        self.socket
-            .send_to(&sealed, self.peer)
-            .await
-            .context("UDP send_to failed")?;
-        Ok(())
+        self.send_raw(&sealed).await
     }
 
     /// Packetizes a video frame with adaptive striped FEC and sends all shards.
@@ -92,10 +178,31 @@ impl EncryptedUdpSession {
     pub async fn recv_packet(&self, buf: &mut [u8]) -> Result<(WireHeader, Vec<u8>)> {
         loop {
             let (n, from) = self.socket.recv_from(buf).await.context("UDP recv_from failed")?;
-            if from != self.peer {
-                continue;
-            }
-            match self.cipher.open(&buf[..n]) {
+            let raw = &buf[..n];
+            let cipher_bytes = match self.route {
+                PeerRoute::Direct(peer) => {
+                    if from != peer {
+                        continue;
+                    }
+                    raw
+                }
+                PeerRoute::Relayed {
+                    relay_addr,
+                    route_token,
+                } => {
+                    if from != relay_addr {
+                        continue;
+                    }
+                    let Some((tok, inner)) = parse_relay_forward(raw) else {
+                        continue;
+                    };
+                    if tok != route_token {
+                        continue;
+                    }
+                    inner
+                }
+            };
+            match self.cipher.open(cipher_bytes) {
                 Ok(pkt) => return Ok(pkt),
                 Err(_) => continue,
             }
@@ -103,9 +210,11 @@ impl EncryptedUdpSession {
     }
 }
 
-/// Performs a 1-RTT X25519 handshake from client to host over UDP.
-pub async fn connect_client(
-    host_addr: SocketAddr,
+#[allow(clippy::too_many_arguments)]
+async fn perform_client_handshake_on_route(
+    socket: Arc<UdpSocket>,
+    route: PeerRoute,
+    route_mode: RouteMode,
     preferred_codec: VideoCodec,
     max_width: u16,
     max_height: u16,
@@ -113,12 +222,6 @@ pub async fn connect_client(
     target_bitrate_kbps: u32,
     timeout: Duration,
 ) -> Result<EncryptedUdpSession> {
-    let bind_addr: SocketAddr = if host_addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let socket = Arc::new(UdpSocket::bind(bind_addr).await.context("bind client UDP socket")?);
     let kp = EphemeralKeypair::generate();
     let mut client_nonce = [0u8; 16];
     OsRng.fill_bytes(&mut client_nonce);
@@ -134,7 +237,7 @@ pub async fn connect_client(
         supports_independent_cursor: true,
     };
 
-    let mut pkt = Vec::with_capacity(128);
+    let mut hello_pkt = Vec::with_capacity(128);
     WireHeader {
         version: PROTOCOL_VERSION,
         kind: PacketKind::HandshakeHello,
@@ -142,21 +245,47 @@ pub async fn connect_client(
         seq: 0,
         timestamp_us: now_us(),
     }
-    .encode(&mut pkt);
-    hello.encode(&mut pkt);
+    .encode(&mut hello_pkt);
+    hello.encode(&mut hello_pkt);
 
+    let mut wrapped = Vec::with_capacity(hello_pkt.len() + 16);
     let deadline = Instant::now() + timeout;
     let mut rx_buf = vec![0u8; 2048];
+
     loop {
-        socket.send_to(&pkt, host_addr).await?;
+        match route {
+            PeerRoute::Direct(addr) => {
+                socket.send_to(&hello_pkt, addr).await?;
+            }
+            PeerRoute::Relayed {
+                relay_addr,
+                route_token,
+            } => {
+                wrap_relay_forward(route_token, &hello_pkt, &mut wrapped);
+                socket.send_to(&wrapped, relay_addr).await?;
+            }
+        }
+
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
-            return Err(anyhow!("handshake timed out waiting for host {host_addr}"));
+            return Err(anyhow!("handshake timed out over {:?}", route_mode));
         }
-        let step = remain.min(Duration::from_millis(250));
+        let step = remain.min(Duration::from_millis(220));
         match tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
-            Ok(Ok((n, from))) if from == host_addr => {
-                if let Ok((hdr, body)) = WireHeader::decode(&rx_buf[..n]) {
+            Ok(Ok((n, from))) => {
+                let raw = &rx_buf[..n];
+                let inner = match route {
+                    PeerRoute::Direct(addr) if from == addr => raw,
+                    PeerRoute::Relayed {
+                        relay_addr,
+                        route_token,
+                    } if from == relay_addr => match parse_relay_forward(raw) {
+                        Some((tok, payload)) if tok == route_token => payload,
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                if let Ok((hdr, body)) = WireHeader::decode(inner) {
                     if hdr.kind == PacketKind::HandshakeAck {
                         if let Ok(ack) = HandshakePayload::decode(body) {
                             let cipher = Arc::new(kp.derive_cipher(
@@ -167,7 +296,8 @@ pub async fn connect_client(
                             ));
                             return Ok(EncryptedUdpSession {
                                 socket,
-                                peer: host_addr,
+                                route,
+                                route_mode,
                                 cipher,
                                 tx_seq: AtomicU32::new(1),
                                 negotiated: ack,
@@ -181,7 +311,211 @@ pub async fn connect_client(
     }
 }
 
-/// Accepts one client handshake on a bound host UDP socket.
+/// Performs a 1-RTT X25519 handshake from client to host directly over UDP.
+pub async fn connect_client(
+    host_addr: SocketAddr,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    timeout: Duration,
+) -> Result<EncryptedUdpSession> {
+    let bind_addr: SocketAddr = if host_addr.is_ipv6() {
+        "[::]:0".parse().unwrap()
+    } else {
+        "0.0.0.0:0".parse().unwrap()
+    };
+    let socket = Arc::new(UdpSocket::bind(bind_addr).await.context("bind client UDP socket")?);
+    perform_client_handshake_on_route(
+        socket,
+        PeerRoute::Direct(host_addr),
+        classify_direct_addr(host_addr),
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        timeout,
+    )
+    .await
+}
+
+/// Smart 3-path public-internet connector:
+/// 1. Direct LAN / EasyTier Mesh candidates (sub-5ms fast path when reachable)
+/// 2. Public-Internet UDP NAT Hole-Punching via `sw-relay` (zero-hop direct P2P)
+/// 3. Zero-Knowledge Encrypted Relay through `sw-relay` (100% reachable behind symmetric/4G/5G NAT!)
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_client_smart(
+    direct_addrs: &[SocketAddr],
+    relay_addrs: &[SocketAddr],
+    host_id: &str,
+    secret: &str,
+    force_relay_only: bool,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    timeout: Duration,
+) -> Result<EncryptedUdpSession> {
+    // 1. Try Direct LAN / EasyTier Mesh candidates first (quick race)
+    if !force_relay_only && !direct_addrs.is_empty() {
+        let direct_budget = if relay_addrs.is_empty() {
+            timeout
+        } else {
+            timeout.min(Duration::from_millis(850))
+        };
+        for &addr in direct_addrs {
+            if let Ok(sess) = connect_client(
+                addr,
+                preferred_codec,
+                max_width,
+                max_height,
+                target_fps,
+                target_bitrate_kbps,
+                direct_budget,
+            )
+            .await
+            {
+                return Ok(sess);
+            }
+        }
+    }
+
+    if relay_addrs.is_empty() || host_id.trim().is_empty() {
+        return Err(anyhow!("Direct connection failed and no public sw-relay configured"));
+    }
+
+    // 2. Dial public sw-relay(s) to discover Host's public endpoint + allocate zero-knowledge relay route
+    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.context("bind smart UDP socket")?);
+    let host_id_hash = hash_host_id(host_id);
+    let auth_hash = hash_auth_secret(secret);
+    let client_nonce = OsRng.next_u64();
+
+    let mut dial_buf = Vec::with_capacity(48);
+    RelayMessage::ClientDial {
+        host_id_hash,
+        auth_hash,
+        client_nonce,
+    }
+    .encode(&mut dial_buf);
+
+    let dial_deadline = Instant::now() + timeout.min(Duration::from_secs(3));
+    let mut rx_buf = vec![0u8; 2048];
+    let mut selected: Option<(SocketAddr, u64, SocketAddr)> = None;
+
+    while Instant::now() < dial_deadline && selected.is_none() {
+        for &r_addr in relay_addrs {
+            let _ = socket.send_to(&dial_buf, r_addr).await;
+        }
+        let step = dial_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(300));
+        if let Ok(Ok((n, from))) = tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
+            if let Ok(RelayMessage::DialResponse {
+                status,
+                route_token,
+                peer_ip,
+                peer_port,
+            }) = RelayMessage::decode(&rx_buf[..n])
+            {
+                match status {
+                    DialStatus::Ok if route_token != 0 => {
+                        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(peer_ip)), peer_port);
+                        selected = Some((from, route_token, peer_addr));
+                    }
+                    DialStatus::Unauthorized => {
+                        return Err(anyhow!("Relay rejected connection: network secret mismatch"));
+                    }
+                    DialStatus::HostOffline => {
+                        // Keep waiting briefly in case another relay node has the host registered
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let Some((relay_addr, route_token, host_pub_addr)) = selected else {
+        return Err(anyhow!(
+            "Target host '{host_id}' is currently offline on public sw-relay"
+        ));
+    };
+
+    // 3. Simultaneous UDP NAT Hole-Punching attempt (350ms race) unless forced relay
+    let mut p2p_punched = false;
+    if !force_relay_only && host_pub_addr.port() != 0 && !host_pub_addr.ip().is_unspecified() {
+        let mut probe_buf = Vec::with_capacity(16);
+        RelayMessage::PunchProbe { route_token }.encode(&mut probe_buf);
+
+        let punch_deadline = Instant::now() + Duration::from_millis(380);
+        for _ in 0..3 {
+            let _ = socket.send_to(&probe_buf, host_pub_addr).await;
+        }
+        while Instant::now() < punch_deadline {
+            let step = punch_deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(120));
+            match tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((n, from))) if from == host_pub_addr => {
+                    if let Ok(RelayMessage::PunchAck { route_token: tok })
+                    | Ok(RelayMessage::PunchProbe { route_token: tok }) =
+                        RelayMessage::decode(&rx_buf[..n])
+                    {
+                        if tok == route_token {
+                            let mut ack_buf = Vec::with_capacity(16);
+                            RelayMessage::PunchAck { route_token }.encode(&mut ack_buf);
+                            let _ = socket.send_to(&ack_buf, host_pub_addr).await;
+                            p2p_punched = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    let _ = socket.send_to(&probe_buf, host_pub_addr).await;
+                }
+            }
+        }
+    }
+
+    if p2p_punched {
+        if let Ok(sess) = perform_client_handshake_on_route(
+            socket.clone(),
+            PeerRoute::Direct(host_pub_addr),
+            RouteMode::PublicP2P,
+            preferred_codec,
+            max_width,
+            max_height,
+            target_fps,
+            target_bitrate_kbps,
+            Duration::from_millis(1200),
+        )
+        .await
+        {
+            return Ok(sess);
+        }
+    }
+
+    // 4. Seamless zero-knowledge encrypted relay fallback (100% reachable across symmetric NAT / 4G/5G!)
+    perform_client_handshake_on_route(
+        socket,
+        PeerRoute::Relayed {
+            relay_addr,
+            route_token,
+        },
+        RouteMode::PublicRelay,
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        timeout,
+    )
+    .await
+}
+
+/// Accepts one client handshake on a bound host UDP socket (direct LAN/Mesh only).
 pub async fn accept_client(
     socket: Arc<UdpSocket>,
     host_codec: VideoCodec,
@@ -190,10 +524,112 @@ pub async fn accept_client(
     host_fps: u16,
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
-    let mut rx_buf = vec![0u8; 2048];
+    accept_client_with_relay(
+        socket,
+        None,
+        host_codec,
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Accepts a client handshake over Direct LAN/Mesh, Public P2P NAT Hole-Punch, OR Public `sw-relay`.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_client_with_relay(
+    socket: Arc<UdpSocket>,
+    relay_cfg: Option<&HostRelayConfig>,
+    host_codec: VideoCodec,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
+    let mut rx_buf = vec![0u8; 4096];
+    let mut last_reg = Instant::now() - Duration::from_secs(60);
+    let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
+
     loop {
-        let (n, peer) = socket.recv_from(&mut rx_buf).await?;
-        let Ok((hdr, body)) = WireHeader::decode(&rx_buf[..n]) else {
+        if let Some(cfg) = relay_cfg {
+            if !cfg.relay_addrs.is_empty() && last_reg.elapsed() >= Duration::from_secs(8) {
+                last_reg = Instant::now();
+                let mut reg_buf = Vec::with_capacity(32);
+                RelayMessage::HostRegister {
+                    host_id_hash: hash_host_id(&cfg.host_id),
+                    auth_hash: hash_auth_secret(&cfg.secret),
+                    local_port,
+                }
+                .encode(&mut reg_buf);
+                for &r_addr in &cfg.relay_addrs {
+                    let _ = socket.send_to(&reg_buf, r_addr).await;
+                }
+            }
+        }
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut rx_buf)).await;
+        let Ok(Ok((n, peer))) = wait_res else {
+            continue;
+        };
+        let raw = &rx_buf[..n];
+
+        // Handle SWR5 relay control / NAT hole-punching packets
+        if is_relay_packet(raw) {
+            if let Some((route_token, inner)) = parse_relay_forward(raw) {
+                if let Ok((hdr, body)) = WireHeader::decode(inner) {
+                    if hdr.kind == PacketKind::HandshakeHello {
+                        if let Ok(hello) = HandshakePayload::decode(body) {
+                            return finish_host_handshake(
+                                socket,
+                                PeerRoute::Relayed {
+                                    relay_addr: peer,
+                                    route_token,
+                                },
+                                RouteMode::PublicRelay,
+                                hello,
+                                host_codec,
+                                host_width,
+                                host_height,
+                                host_fps,
+                                host_bitrate_kbps,
+                            )
+                            .await;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if let Ok(msg) = RelayMessage::decode(raw) {
+                match msg {
+                    RelayMessage::HostPunchNotify {
+                        route_token,
+                        peer_ip,
+                        peer_port,
+                    } => {
+                        if peer_port != 0 {
+                            let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(peer_ip)), peer_port);
+                            let mut probe = Vec::with_capacity(16);
+                            RelayMessage::PunchProbe { route_token }.encode(&mut probe);
+                            for _ in 0..3 {
+                                let _ = socket.send_to(&probe, target).await;
+                            }
+                        }
+                    }
+                    RelayMessage::PunchProbe { route_token } => {
+                        let mut ack = Vec::with_capacity(16);
+                        RelayMessage::PunchAck { route_token }.encode(&mut ack);
+                        let _ = socket.send_to(&ack, peer).await;
+                    }
+                    RelayMessage::HostRegisterAck { .. } | RelayMessage::PunchAck { .. } => {}
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        let Ok((hdr, body)) = WireHeader::decode(raw) else {
             continue;
         };
         if hdr.kind != PacketKind::HandshakeHello {
@@ -203,47 +639,87 @@ pub async fn accept_client(
             continue;
         };
 
-        let kp = EphemeralKeypair::generate();
-        let mut host_nonce = [0u8; 16];
-        OsRng.fill_bytes(&mut host_nonce);
-
-        let ack = HandshakePayload {
-            ephemeral_pubkey: kp.public,
-            session_nonce: host_nonce,
-            preferred_codec: host_codec,
-            max_width: host_width,
-            max_height: host_height,
-            target_fps: host_fps.min(hello.target_fps.max(30)),
-            target_bitrate_kbps: host_bitrate_kbps.min(hello.target_bitrate_kbps.max(2_500)),
-            supports_independent_cursor: hello.supports_independent_cursor,
-        };
-
-        let mut pkt = Vec::with_capacity(128);
-        WireHeader {
-            version: PROTOCOL_VERSION,
-            kind: PacketKind::HandshakeAck,
-            flags: 0,
-            seq: 0,
-            timestamp_us: now_us(),
-        }
-        .encode(&mut pkt);
-        ack.encode(&mut pkt);
-        socket.send_to(&pkt, peer).await?;
-
-        let cipher = Arc::new(kp.derive_cipher(
-            Role::Host,
-            hello.ephemeral_pubkey,
-            hello.session_nonce,
-            host_nonce,
-        ));
-        return Ok(EncryptedUdpSession {
+        return finish_host_handshake(
             socket,
-            peer,
-            cipher,
-            tx_seq: AtomicU32::new(1),
-            negotiated: ack,
-        });
+            PeerRoute::Direct(peer),
+            classify_direct_addr(peer),
+            hello,
+            host_codec,
+            host_width,
+            host_height,
+            host_fps,
+            host_bitrate_kbps,
+        )
+        .await;
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_host_handshake(
+    socket: Arc<UdpSocket>,
+    route: PeerRoute,
+    route_mode: RouteMode,
+    hello: HandshakePayload,
+    host_codec: VideoCodec,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
+    let kp = EphemeralKeypair::generate();
+    let mut host_nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut host_nonce);
+
+    let ack = HandshakePayload {
+        ephemeral_pubkey: kp.public,
+        session_nonce: host_nonce,
+        preferred_codec: host_codec,
+        max_width: host_width,
+        max_height: host_height,
+        target_fps: host_fps.min(hello.target_fps.max(30)),
+        target_bitrate_kbps: host_bitrate_kbps.min(hello.target_bitrate_kbps.max(2_500)),
+        supports_independent_cursor: hello.supports_independent_cursor,
+    };
+
+    let mut ack_pkt = Vec::with_capacity(128);
+    WireHeader {
+        version: PROTOCOL_VERSION,
+        kind: PacketKind::HandshakeAck,
+        flags: 0,
+        seq: 0,
+        timestamp_us: now_us(),
+    }
+    .encode(&mut ack_pkt);
+    ack.encode(&mut ack_pkt);
+
+    match route {
+        PeerRoute::Direct(peer) => {
+            socket.send_to(&ack_pkt, peer).await?;
+        }
+        PeerRoute::Relayed {
+            relay_addr,
+            route_token,
+        } => {
+            let mut wrapped = Vec::with_capacity(ack_pkt.len() + 16);
+            wrap_relay_forward(route_token, &ack_pkt, &mut wrapped);
+            socket.send_to(&wrapped, relay_addr).await?;
+        }
+    }
+
+    let cipher = Arc::new(kp.derive_cipher(
+        Role::Host,
+        hello.ephemeral_pubkey,
+        hello.session_nonce,
+        host_nonce,
+    ));
+    Ok(EncryptedUdpSession {
+        socket,
+        route,
+        route_mode,
+        cipher,
+        tx_seq: AtomicU32::new(1),
+        negotiated: ack,
+    })
 }
 
 /// Tracks packet loss, throughput, and inter-arrival queuing delay gradient on
@@ -365,14 +841,12 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Send an independent monochrome cursor shape
             let raw_cursor = [0b0011_1111, 0b1111_1111, 0b0100_0000, 0b0000_0000];
             let shape = normalize_dxgi_cursor(RawCursorFormat::Monochrome, 8, 4, 1, 0, 0, &raw_cursor).unwrap();
             let mut cur_buf = Vec::new();
             shape.encode(&mut cur_buf);
             session.send_packet(PacketKind::CursorShape, 0, &cur_buf).await.unwrap();
 
-            // Send an encrypted FEC-protected video frame (12 KB)
             let frame: Vec<u8> = (0..12_000u32).map(|i| (i % 251) as u8).collect();
             let sent = session
                 .send_video_frame(
@@ -417,7 +891,6 @@ mod tests {
                 }
                 PacketKind::VideoShard => {
                     let (sh, payload) = VideoShardHeader::decode(&body).unwrap();
-                    // Intentionally drop shard #2 on the wire to prove live FEC recovery over encrypted UDP!
                     if sh.shard_idx == 2 && !dropped_one {
                         dropped_one = true;
                         continue;

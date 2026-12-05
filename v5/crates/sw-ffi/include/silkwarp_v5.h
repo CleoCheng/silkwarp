@@ -33,6 +33,11 @@ extern "C" {
 #define SW_ACTION_TOGGLE_MUTE     5
 #define SW_ACTION_NEXT_MONITOR    6
 
+/* Route modes returned by SwClientStats.route_mode */
+#define SW_ROUTE_DIRECT_LAN   0
+#define SW_ROUTE_PUBLIC_P2P   1
+#define SW_ROUTE_PUBLIC_RELAY 2
+
 typedef struct SwClientHandle SwClientHandle;
 
 typedef struct SwClientStats {
@@ -46,6 +51,7 @@ typedef struct SwClientStats {
     uint16_t height;
     uint8_t codec;
     uint8_t connected;
+    uint8_t route_mode;
 } SwClientStats;
 
 typedef void (*SwOnVideoFrameFn)(
@@ -106,13 +112,37 @@ SwClientHandle* sw_client_create(void);
 void sw_client_destroy(SwClientHandle* handle);
 
 /**
- * Connects to a SilkWarp v5 host via 1-RTT X25519 + ChaCha20-Poly1305 AEAD UDP.
+ * Connects directly to a SilkWarp v5 host via 1-RTT X25519 + ChaCha20-Poly1305 AEAD UDP.
  * Returns 0 on success, negative error code on failure.
  */
 int32_t sw_client_connect(
     SwClientHandle* handle,
     const char* host_ip_utf8,
     uint16_t port,
+    uint8_t preferred_codec,
+    uint16_t max_width,
+    uint16_t max_height,
+    uint16_t target_fps,
+    uint32_t target_bitrate_kbps,
+    SwClientCallbacks callbacks,
+    void* user_data
+);
+
+/**
+ * Smart public-internet 3-path connector for Windows, macOS, Android & HarmonyOS NEXT:
+ *  1. Direct LAN/Mesh hint (`direct_host_utf8:direct_port`, optional/NULL)
+ *  2. Public-Internet UDP NAT hole-punching via `relay_csv_utf8` (e.g. "relay.example.com:19851")
+ *  3. Zero-knowledge encrypted relay fallback through `sw-relay` (works behind 4G/5G & symmetric NAT!)
+ * Returns 0 on success, negative error code on failure.
+ */
+int32_t sw_client_connect_public(
+    SwClientHandle* handle,
+    const char* direct_host_utf8,
+    uint16_t direct_port,
+    const char* relay_csv_utf8,
+    const char* host_id_utf8,
+    const char* secret_utf8,
+    bool force_relay_only,
     uint8_t preferred_codec,
     uint16_t max_width,
     uint16_t max_height,

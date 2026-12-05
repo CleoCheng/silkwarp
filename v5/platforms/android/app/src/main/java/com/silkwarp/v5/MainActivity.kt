@@ -8,20 +8,23 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import java.nio.charset.StandardCharsets
+import java.util.UUID
 import java.util.concurrent.Executors
 
 /**
- * SilkWarp v5 Android Native Client — UU-Remote style dark floating touch UI
- * backed by Rust `sw-ffi` + `MediaCodec` Surface + low-latency `AudioTrack`.
+ * SilkWarp v5 Android Native Client — Public-Internet Control Plane Login +
+ * Zero-VPN P2P/Relay Streaming via Rust `sw-ffi` + `MediaCodec` Surface + `AudioTrack`.
  */
 class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
     private val nativeClient = SilkWarpNative()
@@ -31,13 +34,15 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var surfaceView: RemoteTouchSurfaceView
-    private lateinit var connectPanel: LinearLayout
+    private lateinit var connectPanel: ScrollView
+    private lateinit var deviceListContainer: LinearLayout
     private lateinit var hudBar: LinearLayout
     private lateinit var statusLabel: TextView
     private lateinit var hudMetrics: TextView
     private lateinit var modeBtn: Button
     private lateinit var muteBtn: Button
 
+    private var cpSession: AndroidControlPlaneSession? = null
     private var hostMuted = false
     private var connected = false
 
@@ -47,8 +52,14 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
             val st = nativeClient.getStats()
             if (st != null) {
                 val codec = if (st.codec == SilkWarpNative.CODEC_HEVC) "HEVC" else "H.264"
+                val route = when (st.routeMode) {
+                    2 -> "公网中继"
+                    1 -> "公网P2P"
+                    else -> "直连"
+                }
                 hudMetrics.text = String.format(
-                    "%.1f ms · %s · %.1f Mbps · %dx%d",
+                    "%s · %.1f ms · %s · %.1f Mbps · %dx%d",
+                    route,
                     st.rttMs,
                     codec,
                     st.rxBitrateMbps,
@@ -80,8 +91,8 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
         root.addView(
             connectPanel,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.CENTER,
             )
         )
@@ -99,51 +110,126 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
         setContentView(root)
     }
 
-    private fun buildConnectPanel(): LinearLayout {
+    private fun buildConnectPanel(): ScrollView {
+        val prefs = getSharedPreferences("sw5_android", Context.MODE_PRIVATE)
+        val deviceId = prefs.getString("device_id", null) ?: "sw5-android-${UUID.randomUUID()}".also {
+            prefs.edit().putString("device_id", it).apply()
+        }
+
         val cardBg = GradientDrawable().apply {
             setColor(Color.parseColor("#E6111827"))
-            cornerRadius = 32f
+            cornerRadius = 28f
             setStroke(2, Color.parseColor("#334155"))
         }
-        val ipInput = EditText(this).apply {
-            hint = "被控主机 IP (局域网 / Mesh)"
-            setText("192.168.1.100")
+
+        val apiInput = EditText(this).apply {
+            hint = "公网控制中心地址 (https://your-server.example.com/silkwarp)"
+            setText(prefs.getString("api_url", ""))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#94A3B8"))
         }
-        val portInput = EditText(this).apply {
-            hint = "端口"
-            setText("19850")
+        val userInput = EditText(this).apply {
+            hint = "账号"
+            setText(prefs.getString("username", "admin"))
             setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
         }
+        val passInput = EditText(this).apply {
+            hint = "密码"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+        }
+
         statusLabel = TextView(this).apply {
-            text = "Android 原生引擎 · MediaCodec 零拷贝 · 48kHz AudioTrack"
+            text = "登录后自动发现公网设备，4G/5G 免 VPN 权限秒连"
             setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 12f
+            textSize = 12.5f
         }
-        val connectBtn = Button(this).apply {
-            text = "极速直连"
+
+        deviceListContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 16, 0, 16)
+        }
+
+        val loginBtn = Button(this).apply {
+            text = "登录控制中心并拉取设备"
             setBackgroundColor(Color.parseColor("#2563EB"))
             setTextColor(Color.WHITE)
             setOnClickListener {
-                val ip = ipInput.text.toString().trim()
-                val port = portInput.text.toString().trim().toIntOrNull() ?: 19850
-                startSession(ip, port)
+                val url = apiInput.text.toString().trim()
+                val user = userInput.text.toString().trim()
+                val pass = passInput.text.toString()
+                prefs.edit().putString("api_url", url).putString("username", user).apply()
+                statusLabel.text = "正在登录控制中心并同步公网中继..."
+                ioExecutor.execute {
+                    try {
+                        val s = ControlPlaneApi.login(url, user, pass, deviceId)
+                        val devs = ControlPlaneApi.fetchDevices(s)
+                        cpSession = s
+                        mainHandler.post {
+                            statusLabel.text = "已登录 ${s.displayName} · 发现 ${devs.size} 台设备"
+                            renderDeviceList(devs)
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post { statusLabel.text = "登录失败：${e.message}" }
+                    }
+                }
             }
         }
-        return LinearLayout(this).apply {
+
+        val ipInput = EditText(this).apply {
+            hint = "或输入局域网 IP 快速直连 (如 192.168.1.100)"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+        }
+        val directBtn = Button(this).apply {
+            text = "局域网 IP 直连 (:19850)"
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                val ip = ipInput.text.toString().trim()
+                if (ip.isNotEmpty()) startDirectSession(ip, 19850)
+            }
+        }
+
+        val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBg
-            setPadding(48, 40, 48, 40)
+            setPadding(44, 36, 44, 36)
             addView(TextView(context).apply {
-                text = "SilkWarp v5 · Android 极速远控"
+                text = "SilkWarp v5 · Android 公网极速远控"
                 setTextColor(Color.WHITE)
                 textSize = 20f
             })
             addView(statusLabel)
+            addView(apiInput)
+            addView(userInput)
+            addView(passInput)
+            addView(loginBtn)
+            addView(deviceListContainer)
             addView(ipInput)
-            addView(portInput)
-            addView(connectBtn)
+            addView(directBtn)
+        }
+
+        val outer = FrameLayout(this).apply {
+            setPadding(36, 36, 36, 36)
+            addView(inner)
+        }
+        return ScrollView(this).apply { addView(outer) }
+    }
+
+    private fun renderDeviceList(devices: List<AndroidDeviceItem>) {
+        deviceListContainer.removeAllViews()
+        for (dev in devices) {
+            val btn = Button(this).apply {
+                text = if (dev.online) "🟢 ${dev.name} (${dev.os}) — 点击公网极速远控" else "⚫ ${dev.name} (${dev.os}) — 离线"
+                isEnabled = dev.online
+                setBackgroundColor(if (dev.online) Color.parseColor("#0F766E") else Color.parseColor("#1E293B"))
+                setTextColor(Color.WHITE)
+                setOnClickListener { startPublicSession(dev) }
+            }
+            deviceListContainer.addView(btn)
         }
     }
 
@@ -206,7 +292,29 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
         }
     }
 
-    private fun startSession(hostIp: String, port: Int) {
+    private fun startPublicSession(dev: AndroidDeviceItem) {
+        val s = cpSession ?: return
+        statusLabel.text = "正在通过公网 P2P 打洞 / 高速中继连接 ${dev.name}..."
+        ioExecutor.execute {
+            val rc = nativeClient.connectPublic(
+                directHost = dev.meshIp,
+                directPort = 19850,
+                relayCsv = s.relayCsv,
+                hostId = dev.id,
+                secret = s.networkSecret,
+                forceRelay = false,
+                codec = SilkWarpNative.CODEC_HEVC,
+                maxWidth = 2560,
+                maxHeight = 1440,
+                targetFps = 60,
+                bitrateKbps = 14_000,
+                callbacks = this,
+            )
+            onConnectDone(rc)
+        }
+    }
+
+    private fun startDirectSession(hostIp: String, port: Int) {
         statusLabel.text = "正在 1-RTT 加密握手..."
         ioExecutor.execute {
             val rc = nativeClient.connect(
@@ -219,15 +327,19 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
                 bitrateKbps = 16_000,
                 callbacks = this,
             )
-            mainHandler.post {
-                if (rc == 0) {
-                    connected = true
-                    connectPanel.visibility = View.GONE
-                    hudBar.visibility = View.VISIBLE
-                    mainHandler.post(statsPoller)
-                } else {
-                    statusLabel.text = "连接失败 (错误码 $rc)"
-                }
+            onConnectDone(rc)
+        }
+    }
+
+    private fun onConnectDone(rc: Int) {
+        mainHandler.post {
+            if (rc == 0) {
+                connected = true
+                connectPanel.visibility = View.GONE
+                hudBar.visibility = View.VISIBLE
+                mainHandler.post(statsPoller)
+            } else {
+                statusLabel.text = "连接失败 (错误码 $rc)：请确认目标主机已开启 v5 受控服务"
             }
         }
     }
@@ -240,7 +352,7 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
         audioPlayer.stop()
         hudBar.visibility = View.GONE
         connectPanel.visibility = View.VISIBLE
-        statusLabel.text = "已断开连接"
+        statusLabel.text = "已断开远程会话"
     }
 
     override fun onVideoFrame(
@@ -260,13 +372,8 @@ class MainActivity : AppCompatActivity(), SilkWarpCallbacks {
         audioPlayer.writePcm(pcm, sampleRate, channels)
     }
 
-    override fun onCursorShape(shapeId: Long, width: Int, height: Int, hotspotX: Int, hotspotY: Int, bgra: ByteArray) {
-        // Optional pointer icon cache for Bluetooth/USB mice attached to Android tablets
-    }
-
-    override fun onCursorState(shapeId: Long, x: Int, y: Int, visible: Boolean) {
-        // Tracked for tablet hardware pointer overlay
-    }
+    override fun onCursorShape(shapeId: Long, width: Int, height: Int, hotspotX: Int, hotspotY: Int, bgra: ByteArray) {}
+    override fun onCursorState(shapeId: Long, x: Int, y: Int, visible: Boolean) {}
 
     override fun onClipboardUtf8(utf8: ByteArray) {
         val text = String(utf8, StandardCharsets.UTF_8)

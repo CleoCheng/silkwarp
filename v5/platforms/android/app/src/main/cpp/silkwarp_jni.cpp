@@ -272,6 +272,85 @@ Java_com_silkwarp_v5_SilkWarpNative_nativeConnect(
     return rc;
 }
 
+JNIEXPORT jint JNICALL
+Java_com_silkwarp_v5_SilkWarpNative_nativeConnectPublic(
+    JNIEnv* env,
+    jobject,
+    jlong ptr,
+    jstring directHost,
+    jint directPort,
+    jstring relayCsv,
+    jstring hostId,
+    jstring secret,
+    jboolean forceRelay,
+    jint preferredCodec,
+    jint maxWidth,
+    jint maxHeight,
+    jint targetFps,
+    jint targetBitrateKbps,
+    jobject callbackObj
+) {
+    auto* box = to_box(ptr);
+    if (!box || !box->handle || !callbackObj) return -1;
+
+    if (box->bridge && box->bridge->callback_obj) {
+        sw_client_disconnect(box->handle);
+        env->DeleteGlobalRef(box->bridge->callback_obj);
+    }
+
+    auto ctx = std::make_unique<AndroidBridgeCtx>();
+    env->GetJavaVM(&ctx->jvm);
+    ctx->callback_obj = env->NewGlobalRef(callbackObj);
+    jclass cls = env->GetObjectClass(callbackObj);
+    ctx->mid_video = env->GetMethodID(cls, "onVideoFrame", "(IIIIIJ[B)V");
+    ctx->mid_audio = env->GetMethodID(cls, "onAudioPcm", "(III[S)V");
+    ctx->mid_cursor_shape = env->GetMethodID(cls, "onCursorShape", "(JIIII[B)V");
+    ctx->mid_cursor_state = env->GetMethodID(cls, "onCursorState", "(JIIZ)V");
+    ctx->mid_clipboard = env->GetMethodID(cls, "onClipboardUtf8", "([B)V");
+    env->DeleteLocalRef(cls);
+
+    SwClientCallbacks cbs{};
+    cbs.on_video_frame = &on_video_cb;
+    cbs.on_audio_pcm = &on_audio_cb;
+    cbs.on_cursor_shape = &on_cursor_shape_cb;
+    cbs.on_cursor_state = &on_cursor_state_cb;
+    cbs.on_clipboard = &on_clipboard_cb;
+
+    const char* c_direct = directHost ? env->GetStringUTFChars(directHost, nullptr) : "";
+    const char* c_relays = relayCsv ? env->GetStringUTFChars(relayCsv, nullptr) : "";
+    const char* c_host_id = hostId ? env->GetStringUTFChars(hostId, nullptr) : "";
+    const char* c_secret = secret ? env->GetStringUTFChars(secret, nullptr) : "";
+
+    int32_t rc = sw_client_connect_public(
+        box->handle,
+        c_direct,
+        static_cast<uint16_t>(directPort),
+        c_relays,
+        c_host_id,
+        c_secret,
+        forceRelay == JNI_TRUE,
+        static_cast<uint8_t>(preferredCodec),
+        static_cast<uint16_t>(maxWidth),
+        static_cast<uint16_t>(maxHeight),
+        static_cast<uint16_t>(targetFps),
+        static_cast<uint32_t>(targetBitrateKbps),
+        cbs,
+        ctx.get()
+    );
+
+    if (directHost) env->ReleaseStringUTFChars(directHost, c_direct);
+    if (relayCsv) env->ReleaseStringUTFChars(relayCsv, c_relays);
+    if (hostId) env->ReleaseStringUTFChars(hostId, c_host_id);
+    if (secret) env->ReleaseStringUTFChars(secret, c_secret);
+
+    if (rc == 0) {
+        box->bridge = std::move(ctx);
+    } else if (ctx->callback_obj) {
+        env->DeleteGlobalRef(ctx->callback_obj);
+    }
+    return rc;
+}
+
 JNIEXPORT void JNICALL
 Java_com_silkwarp_v5_SilkWarpNative_nativeDisconnect(JNIEnv*, jobject, jlong ptr) {
     auto* box = to_box(ptr);
@@ -356,7 +435,7 @@ Java_com_silkwarp_v5_SilkWarpNative_nativeGetStats(JNIEnv* env, jobject, jlong p
     if (!box || !box->handle || sw_client_get_stats(box->handle, &st) != 0) {
         return nullptr;
     }
-    jlong values[10] = {
+    jlong values[11] = {
         static_cast<jlong>(st.rtt_us),
         static_cast<jlong>(st.rx_bitrate_kbps),
         static_cast<jlong>(st.video_frames),
@@ -367,10 +446,11 @@ Java_com_silkwarp_v5_SilkWarpNative_nativeGetStats(JNIEnv* env, jobject, jlong p
         static_cast<jlong>(st.height),
         static_cast<jlong>(st.codec),
         static_cast<jlong>(st.connected),
+        static_cast<jlong>(st.route_mode),
     };
-    jlongArray out = env->NewLongArray(10);
+    jlongArray out = env->NewLongArray(11);
     if (out) {
-        env->SetLongArrayRegion(out, 0, 10, values);
+        env->SetLongArrayRegion(out, 0, 11, values);
     }
     return out;
 }

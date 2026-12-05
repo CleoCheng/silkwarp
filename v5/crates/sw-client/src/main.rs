@@ -21,14 +21,27 @@ use sw_proto::{
     VideoShardHeader,
 };
 use sw_render_win::{NativeViewerWindow, ViewerEvent};
-use sw_transport::{connect_client, now_us, ReceiverTelemetry};
+use sw_transport::{connect_client_smart, now_us, ReceiverTelemetry};
+use tokio::net::lookup_host;
 
 #[derive(Parser, Debug)]
 #[command(name = "sw-client", about = "SilkWarp v5 Native Single-Process Remote Viewer")]
 struct Args {
-    /// Host UDP address (e.g. 127.0.0.1:19850)
-    #[arg(long, default_value = "127.0.0.1:19850")]
-    connect: SocketAddr,
+    /// Optional direct Host UDP address (e.g. 127.0.0.1:19850 or 10.144.0.11:19850)
+    #[arg(long)]
+    connect: Option<String>,
+    /// Public sw-relay endpoint(s) (e.g. relay.example.com:19851), repeatable or comma-separated
+    #[arg(long)]
+    relay: Vec<String>,
+    /// Target host_id registered on public sw-relay
+    #[arg(long, default_value = "")]
+    host_id: String,
+    /// Shared network secret for public sw-relay authentication (or set SILKWARP_NETWORK_SECRET)
+    #[arg(long, default_value = "")]
+    secret: String,
+    /// Force encrypted relay path (skip direct/P2P hole-punch; useful for relay validation)
+    #[arg(long, default_value_t = false)]
+    force_relay: bool,
     /// Preferred video codec: hevc (default) or h264
     #[arg(long, default_value = "hevc")]
     codec: String,
@@ -61,21 +74,63 @@ async fn main() -> Result<()> {
         _ => VideoCodec::Hevc,
     };
 
+    let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+    if let Some(raw_direct) = args.connect.as_deref() {
+        for item in raw_direct.split(',') {
+            let t = item.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(mut iter) = lookup_host(t).await {
+                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
+                    direct_addrs.push(addr);
+                }
+            }
+        }
+    }
+    let mut relay_addrs: Vec<SocketAddr> = Vec::new();
+    for raw in &args.relay {
+        for item in raw.split(',') {
+            let t = item.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(mut iter) = lookup_host(t).await {
+                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
+                    relay_addrs.push(addr);
+                }
+            }
+        }
+    }
+    if direct_addrs.is_empty() && relay_addrs.is_empty() {
+        direct_addrs.push("127.0.0.1:19850".parse()?);
+    }
+
+    let effective_secret = if args.secret.trim().is_empty() {
+        std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
+    } else {
+        args.secret.clone()
+    };
     let t0 = Instant::now();
-    let session = connect_client(
-        args.connect,
+    let session = connect_client_smart(
+        &direct_addrs,
+        &relay_addrs,
+        args.host_id.trim(),
+        effective_secret.trim(),
+        args.force_relay,
         codec,
         2560,
         1440,
         args.fps,
         args.bitrate_kbps,
-        Duration::from_secs(5),
+        Duration::from_secs(6),
     )
     .await?;
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let neg = session.negotiated.clone();
     tracing::info!(
         host = %session.peer_addr(),
+        route = session.route_mode().label(),
         handshake_ms = format!("{handshake_ms:.2}"),
         width = neg.max_width,
         height = neg.max_height,

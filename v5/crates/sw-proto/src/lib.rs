@@ -8,6 +8,7 @@ pub mod abr;
 pub mod audio;
 pub mod cursor;
 pub mod fec;
+pub mod relay;
 
 use thiserror::Error;
 

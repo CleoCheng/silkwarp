@@ -13,6 +13,7 @@ public struct SessionMetrics: Sendable {
     public var height: Int = 0
     public var codecName: String = "HEVC"
     public var connected: Bool = false
+    public var routeMode: String = "直连"
 }
 
 public enum QualityPreset: String, CaseIterable, Identifiable {
@@ -57,9 +58,13 @@ public final class SilkWarpSession: ObservableObject {
         disconnect()
     }
 
-    public func connect(
-        host: String,
-        port: UInt16 = 48700,
+    public func connectPublic(
+        directHost: String,
+        directPort: UInt16 = 19850,
+        relayCsv: String,
+        hostId: String,
+        secret: String,
+        forceRelay: Bool = false,
         codec: UInt8 = UInt8(SW_CODEC_HEVC),
         width: UInt16 = 2560,
         height: UInt16 = 1440,
@@ -67,7 +72,6 @@ public final class SilkWarpSession: ObservableObject {
         bitrateKbps: UInt32 = 20_000
     ) {
         disconnect()
-
         guard let h = sw_client_create() else {
             DispatchQueue.main.async { self.statusText = "初始化内核失败" }
             return
@@ -77,8 +81,49 @@ public final class SilkWarpSession: ObservableObject {
 
         let ctxPtr = Unmanaged.passRetained(self).toOpaque()
         retainedSelfPtr = ctxPtr
+        let cbs = buildCallbacks()
 
-        var cbs = SwClientCallbacks(
+        let rc = directHost.withCString { cDirect in
+            relayCsv.withCString { cRelays in
+                hostId.withCString { cHostId in
+                    secret.withCString { cSecret in
+                        sw_client_connect_public(
+                            h,
+                            cDirect,
+                            directPort,
+                            cRelays,
+                            cHostId,
+                            cSecret,
+                            forceRelay,
+                            codec,
+                            width,
+                            height,
+                            fps,
+                            bitrateKbps,
+                            cbs,
+                            ctxPtr
+                        )
+                    }
+                }
+            }
+        }
+
+        if rc == 0 {
+            DispatchQueue.main.async {
+                self.isConnected = true
+                self.statusText = "已通过公网智能路由连接"
+                self.startStatsPolling()
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.statusText = "公网连接失败 (错误码 \(rc))"
+            }
+            disconnect()
+        }
+    }
+
+    private func buildCallbacks() -> SwClientCallbacks {
+        SwClientCallbacks(
             on_video_frame: { userData, frameId, codec, flags, w, h, tsUs, dataPtr, len in
                 guard let userData, let dataPtr, len > 0 else { return }
                 let session = Unmanaged<SilkWarpSession>.fromOpaque(userData).takeUnretainedValue()
@@ -133,6 +178,29 @@ public final class SilkWarpSession: ObservableObject {
                 }
             }
         )
+    }
+
+    public func connect(
+        host: String,
+        port: UInt16 = 19850,
+        codec: UInt8 = UInt8(SW_CODEC_HEVC),
+        width: UInt16 = 2560,
+        height: UInt16 = 1440,
+        fps: UInt16 = 60,
+        bitrateKbps: UInt32 = 20_000
+    ) {
+        disconnect()
+
+        guard let h = sw_client_create() else {
+            DispatchQueue.main.async { self.statusText = "初始化内核失败" }
+            return
+        }
+        handle = h
+        audioEngine.start()
+
+        let ctxPtr = Unmanaged.passRetained(self).toOpaque()
+        retainedSelfPtr = ctxPtr
+        let cbs = buildCallbacks()
 
         let rc = host.withCString { cHost in
             sw_client_connect(h, cHost, port, codec, width, height, fps, bitrateKbps, cbs, ctxPtr)
@@ -232,7 +300,8 @@ public final class SilkWarpSession: ObservableObject {
                     width: Int(st.width),
                     height: Int(st.height),
                     codecName: st.codec == UInt8(SW_CODEC_HEVC) ? "HEVC" : "H.264",
-                    connected: st.connected != 0
+                    connected: st.connected != 0,
+                    routeMode: st.route_mode == UInt8(SW_ROUTE_PUBLIC_RELAY) ? "公网中继" : (st.route_mode == UInt8(SW_ROUTE_PUBLIC_P2P) ? "公网P2P" : "局域网直连")
                 )
             }
         }

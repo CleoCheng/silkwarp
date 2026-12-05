@@ -8,12 +8,25 @@ export interface SwStats {
   width: number;
   height: number;
   codec: number;
+  routeMode: number;
   connected: boolean;
 }
 
 export const connect: (
   hostIp: string,
   port: number,
+  codec: number,
+  fps: number,
+  bitrateKbps: number
+) => number;
+
+export const connectPublic: (
+  directHost: string,
+  directPort: number,
+  relayCsv: string,
+  hostId: string,
+  secret: string,
+  forceRelay: boolean,
   codec: number,
   fps: number,
   bitrateKbps: number
