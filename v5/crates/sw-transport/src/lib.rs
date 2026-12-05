@@ -22,6 +22,54 @@ use sw_proto::{
 };
 use tokio::net::UdpSocket;
 
+/// Disables Windows `SIO_UDP_CONNRESET` (`WSAECONNRESET = 10054`) on UDP sockets so an
+/// ICMP Port Unreachable reply from any probed/closed peer never poisons `recv_from`.
+#[cfg(windows)]
+fn disable_windows_udp_connreset(sock: &UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dw_io_control_code: u32,
+            lpv_in_buffer: *const core::ffi::c_void,
+            cb_in_buffer: u32,
+            lpv_out_buffer: *mut core::ffi::c_void,
+            cb_out_buffer: u32,
+            lpcb_bytes_returned: *mut u32,
+            lp_overlapped: *mut core::ffi::c_void,
+            lp_completion_routine: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+    let raw = sock.as_raw_socket() as usize;
+    let mut new_behavior: u32 = 0; // FALSE
+    let mut bytes_returned: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            (&mut new_behavior as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_windows_udp_connreset(_sock: &UdpSocket) {}
+
+/// Binds an async UDP socket hardened against Windows ICMP `WSAECONNRESET (10054)`.
+pub async fn bind_udp_socket(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
+    let sock = UdpSocket::bind(addr).await.context("UDP socket bind failed")?;
+    disable_windows_udp_connreset(&sock);
+    Ok(Arc::new(sock))
+}
+
 pub fn now_us() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -177,7 +225,11 @@ impl EncryptedUdpSession {
 
     pub async fn recv_packet(&self, buf: &mut [u8]) -> Result<(WireHeader, Vec<u8>)> {
         loop {
-            let (n, from) = self.socket.recv_from(buf).await.context("UDP recv_from failed")?;
+            let (n, from) = match self.socket.recv_from(buf).await {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(err) => return Err(err).context("UDP recv_from failed"),
+            };
             let raw = &buf[..n];
             let cipher_bytes = match self.route {
                 PeerRoute::Direct(peer) => {
@@ -326,7 +378,7 @@ pub async fn connect_client(
     } else {
         "0.0.0.0:0".parse().unwrap()
     };
-    let socket = Arc::new(UdpSocket::bind(bind_addr).await.context("bind client UDP socket")?);
+    let socket = bind_udp_socket(bind_addr).await.context("bind client UDP socket")?;
     perform_client_handshake_on_route(
         socket,
         PeerRoute::Direct(host_addr),
@@ -388,7 +440,9 @@ pub async fn connect_client_smart(
     }
 
     // 2. Dial public sw-relay(s) to discover Host's public endpoint + allocate zero-knowledge relay route
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.context("bind smart UDP socket")?);
+    let socket = bind_udp_socket("0.0.0.0:0".parse().unwrap())
+        .await
+        .context("bind smart UDP socket")?;
     let host_id_hash = hash_host_id(host_id);
     let auth_hash = hash_auth_secret(secret);
     let client_nonce = OsRng.next_u64();

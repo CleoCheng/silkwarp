@@ -2,7 +2,7 @@
 
 [package]
 name = "silkwarp-v5-tauri"
-version = "5.0.0-beta.3"
+version = "5.0.0-beta.4"
 edition = "2021"
 license = "MIT"
 description = "Lightweight Tauri v2 desktop app driving SilkWarp v5 native Rust kernels with single tray, Control Plane & custom-mirror auto-updater"

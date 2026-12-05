@@ -25,7 +25,11 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/CleoCheng/silkwarp/releases?per_page=10";
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedSession {
     api_url: String,
@@ -38,6 +42,26 @@ struct PersistedSession {
     mesh_ip: String,
     relay_endpoints: Vec<String>,
     network_secret: String,
+    #[serde(default = "default_true")]
+    auto_update: bool,
+}
+
+impl Default for PersistedSession {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            token: String::new(),
+            username: String::new(),
+            display_name: String::new(),
+            role: String::new(),
+            device_id: String::new(),
+            device_name: String::new(),
+            mesh_ip: String::new(),
+            relay_endpoints: Vec::new(),
+            network_secret: String::new(),
+            auto_update: true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -134,6 +158,8 @@ struct InstallUpdateParams {
     file_name: String,
     sha256: String,
     download_urls: Vec<String>,
+    #[serde(default = "default_true")]
+    silent: bool,
 }
 
 fn configure_hidden_cmd(cmd: &mut Command) {
@@ -160,6 +186,38 @@ fn session_file_path() -> PathBuf {
     PathBuf::from("silkwarp-v5-session.json")
 }
 
+fn is_valid_sw_relay_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "localhost" || lower == "127.0.0.1" || lower == "0.0.0.0" {
+        return false;
+    }
+    // Exclude third-party public EasyTier relays that do not run sw-relay UDP :19851
+    if lower.ends_with(".easytier.top")
+        || lower.ends_with(".easytier.cn")
+        || lower.ends_with(".easytier.org")
+        || lower.ends_with(".easytier.net")
+        || lower.ends_with(".easytier.rs")
+        || lower == "easytier.top"
+        || lower == "easytier.cn"
+    {
+        return false;
+    }
+    true
+}
+
+fn sanitize_relay_endpoints(raw_list: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in raw_list {
+        let trimmed = item.trim();
+        let host = trimmed.split(':').next().unwrap_or("");
+        if !trimmed.is_empty() && is_valid_sw_relay_host(host) && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn load_persisted_session() -> PersistedSession {
     let path = session_file_path();
     let mut sess: PersistedSession = fs::read_to_string(&path)
@@ -174,6 +232,11 @@ fn load_persisted_session() -> PersistedSession {
             .ok()
             .and_then(|h| h.into_string().ok())
             .unwrap_or_else(|| "SilkWarp-v5-Node".to_string());
+    }
+    let cleaned = sanitize_relay_endpoints(&sess.relay_endpoints);
+    if cleaned != sess.relay_endpoints {
+        sess.relay_endpoints = cleaned;
+        save_persisted_session(&sess);
     }
     sess
 }
@@ -362,9 +425,11 @@ fn extract_sw_relay_endpoints(bootstrap: &serde_json::Value, api_url: &str) -> V
             if let Some(raw) = peer.as_str() {
                 if let Ok(u) = Url::parse(raw) {
                     if let Some(host) = u.host_str() {
-                        let ep = format!("{host}:{DEFAULT_SW_RELAY_PORT}");
-                        if seen.insert(ep.clone()) {
-                            out.push(ep);
+                        if is_valid_sw_relay_host(host) {
+                            let ep = format!("{host}:{DEFAULT_SW_RELAY_PORT}");
+                            if seen.insert(ep.clone()) {
+                                out.push(ep);
+                            }
                         }
                     }
                 }
@@ -374,13 +439,15 @@ fn extract_sw_relay_endpoints(bootstrap: &serde_json::Value, api_url: &str) -> V
 
     if let Ok(u) = Url::parse(api_url) {
         if let Some(host) = u.host_str() {
-            let ep = format!("{host}:{DEFAULT_SW_RELAY_PORT}");
-            if seen.insert(ep.clone()) {
-                out.push(ep);
+            if is_valid_sw_relay_host(host) {
+                let ep = format!("{host}:{DEFAULT_SW_RELAY_PORT}");
+                if seen.insert(ep.clone()) {
+                    out.push(ep);
+                }
             }
         }
     }
-    out
+    sanitize_relay_endpoints(&out)
 }
 
 fn resolve_native_bin(name: &str) -> Option<PathBuf> {
@@ -481,6 +548,14 @@ fn v5_get_runtime_info(state: State<'_, NativeAppState>) -> NativeRuntimeInfo {
 }
 
 #[tauri::command]
+fn v5_set_auto_update(enabled: bool, state: State<'_, NativeAppState>) -> bool {
+    let mut s = state.session.lock().unwrap();
+    s.auto_update = enabled;
+    save_persisted_session(&s);
+    enabled
+}
+
+#[tauri::command]
 fn v5_stop_legacy_apollo() -> Result<String, String> {
     #[cfg(windows)]
     {
@@ -515,9 +590,9 @@ async fn v5_login(
         return Err("请输入正确的控制中心地址（以 https:// 或 http:// 开头）".into());
     }
 
-    let (device_id, device_name) = {
+    let (device_id, device_name, prev_auto_update) = {
         let s = state.session.lock().unwrap();
-        (s.device_id.clone(), s.device_name.clone())
+        (s.device_id.clone(), s.device_name.clone(), s.auto_update)
     };
 
     let client = http_client(10)?;
@@ -608,6 +683,7 @@ async fn v5_login(
         mesh_ip,
         relay_endpoints,
         network_secret,
+        auto_update: prev_auto_update,
     };
 
     {
@@ -616,7 +692,8 @@ async fn v5_login(
         save_persisted_session(&s);
     }
 
-    // Automatically start background sw-host upon login so this PC is immediately reachable over public sw-relay!
+    // Always restart background sw-host with the freshly authenticated relay endpoints & network secret!
+    stop_managed_host(&state);
     ensure_host_running_default(&state);
 
     // Send immediate heartbeat so other devices see this machine as `v5 受控在线` within 1s
@@ -963,19 +1040,86 @@ async fn v5_download_and_install_update(
 
     stop_managed_host(&state);
 
-    let mut launch = Command::new(&target_path);
-    launch
-        .spawn()
-        .map_err(|e| format!("拉起新版安装程序失败: {e}"))?;
+    #[cfg(windows)]
+    {
+        if params.silent {
+            // Fully silent, zero-CMD, zero-wizard upgrade: wait for current PID exit -> NSIS `/S` -> relaunch app!
+            let current_pid = std::process::id().to_string();
+            let current_exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let ps_script = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$pidToWait = [int]$env:SW_UPD_PID
+$installer = $env:SW_UPD_INSTALLER
+$relaunchExe = $env:SW_UPD_EXE
+for ($i = 0; $i -lt 40; $i++) {
+  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 200
+}
+Get-Process -Name 'sw-host','sw-client' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+if ($installer -and (Test-Path $installer)) {
+  Start-Process -FilePath $installer -ArgumentList '/S' -Wait -WindowStyle Hidden
+}
+Start-Sleep -Milliseconds 500
+$defaultExe = Join-Path $env:LOCALAPPDATA 'SilkWarp v5\silkwarp-v5-tauri.exe'
+$target = if ($relaunchExe -and (Test-Path $relaunchExe)) { $relaunchExe } elseif (Test-Path $defaultExe) { $defaultExe } else { '' }
+if ($target) {
+  Start-Process -FilePath $target
+}
+"#;
+            let mut helper = Command::new("powershell.exe");
+            configure_hidden_cmd(&mut helper);
+            helper
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ])
+                .env("SW_UPD_PID", current_pid)
+                .env("SW_UPD_INSTALLER", target_path.to_string_lossy().to_string())
+                .env("SW_UPD_EXE", current_exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("拉起后台静默升级进程失败: {e}"))?;
+        } else {
+            let mut launch = Command::new(&target_path);
+            configure_hidden_cmd(&mut launch);
+            launch
+                .spawn()
+                .map_err(|e| format!("拉起新版安装程序失败: {e}"))?;
+        }
+    }
 
-    // Exit current app shortly after launching installer so NSIS replaces files cleanly
+    #[cfg(not(windows))]
+    {
+        let mut launch = Command::new(&target_path);
+        launch
+            .spawn()
+            .map_err(|e| format!("拉起新版安装程序失败: {e}"))?;
+    }
+
+    // Exit current app shortly after launching silent updater so NSIS replaces binaries cleanly
     let app_handle = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        std::thread::sleep(std::time::Duration::from_millis(350));
         app_handle.exit(0);
     });
 
-    Ok("校验通过，正在启动新版安装程序...".to_string())
+    Ok(if params.silent {
+        "SHA-256 校验通过，正在后台静默覆盖安装并自动重启...".to_string()
+    } else {
+        "校验通过，正在启动新版安装程序...".to_string()
+    })
 }
 
 #[tauri::command]
@@ -1011,13 +1155,20 @@ async fn v5_launch_viewer(
         cmd.args(["--connect", &format!("{direct_clean}:{}", params.port)]);
     }
 
-    let relay_csv = params
+    let raw_relay_csv = params
         .relay_csv
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| sess.relay_endpoints.join(","));
+    let clean_relays = sanitize_relay_endpoints(
+        &raw_relay_csv
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .collect::<Vec<_>>(),
+    );
+    let relay_csv = clean_relays.join(",");
 
     let target_host_id = params
         .host_id
@@ -1133,7 +1284,7 @@ async fn v5_launch_viewer(
             if let Ok(Some(status)) = child.try_wait() {
                 if !status.success() {
                     let friendly = if last_error_line.contains("currently offline on public sw-relay") {
-                        "连接失败：对方电脑尚未启动 SilkWarp v5 受控内核（请在对方电脑升级至 v5.0.0-beta.3 或点击「启动本机受控」）".to_string()
+                        "连接失败：对方电脑尚未启动 SilkWarp v5 受控内核（请在对方电脑升级至最新 v5 并登录，即可自动静默开启受控）".to_string()
                     } else if last_error_line.contains("network secret mismatch") {
                         "连接失败：公网中继集群密钥不一致，请重新登录控制中心".to_string()
                     } else if last_error_line.contains("timed out") {
@@ -1243,6 +1394,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             v5_get_runtime_info,
+            v5_set_auto_update,
             v5_stop_legacy_apollo,
             v5_login,
             v5_logout,

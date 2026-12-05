@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Monitor,
   Smartphone,
@@ -33,6 +33,7 @@ import {
   logoutControlPlane,
   NativeRuntimeInfo,
   sendControlPlaneHeartbeat,
+  setAutoUpdateEnabled,
   startNativeHost,
   stopLegacyApollo,
   stopNativeHost,
@@ -132,6 +133,9 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
   const [updateBusy, setUpdateBusy] = useState(false);
   const [updateStatus, setUpdateStatus] = useState('');
+  const [autoUpdate, setAutoUpdate] = useState(true);
+  const autoUpdateRef = useRef(true);
+  const autoInstallingRef = useRef(false);
 
   const loggedIn = Boolean(runtime?.session?.token);
 
@@ -157,36 +161,81 @@ export default function App() {
     }
   }, [runtime?.session]);
 
-  const runUpdateCheck = useCallback(async (overrideUrl?: string, silent = false) => {
+  const triggerSilentInstall = useCallback(async (info: UpdateCheckResult, isAuto: boolean) => {
+    if (autoInstallingRef.current) return;
+    autoInstallingRef.current = true;
     setUpdateBusy(true);
-    if (!silent) setUpdateStatus('正在向自建国内镜像检查更新...');
+    setUpdateStatus(
+      isAuto
+        ? `检测到新版 v${info.latestVersion}，正在后台静默下载校验并自动升级...`
+        : `正在从自建高带宽镜像静默下载并安装 v${info.latestVersion}...`
+    );
+    setBannerKind('info');
+    setBannerMsg(`正在后台静默升级至 v${info.latestVersion}（免人工干预，安装完成后将自动重启）...`);
     try {
-      const res = await checkAppUpdate(overrideUrl);
-      setUpdateInfo(res);
-      if (res.hasUpdate) {
-        setUpdateStatus(`发现新版本 v${res.latestVersion}（${res.source}）`);
-      } else if (!silent) {
-        setUpdateStatus(`已是最新版本 v${res.currentVersion}`);
-      } else {
-        setUpdateStatus('');
-      }
+      const msg = await downloadAndInstallUpdate(info, true);
+      setUpdateStatus(msg);
+      setBannerKind('ok');
+      setBannerMsg(msg);
     } catch (err) {
-      if (!silent) setUpdateStatus(err instanceof Error ? err.message : String(err));
-    } finally {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUpdateStatus(msg);
+      setBannerKind('err');
+      setBannerMsg(`自动升级失败：${msg}`);
+      autoInstallingRef.current = false;
       setUpdateBusy(false);
     }
   }, []);
 
+  const runUpdateCheck = useCallback(
+    async (overrideUrl?: string, silent = false, autoPrefOverride?: boolean) => {
+      if (autoInstallingRef.current) return;
+      setUpdateBusy(true);
+      if (!silent) setUpdateStatus('正在向自建国内镜像检查更新...');
+      try {
+        const res = await checkAppUpdate(overrideUrl);
+        setUpdateInfo(res);
+        const shouldAuto = autoPrefOverride ?? autoUpdateRef.current;
+        if (res.hasUpdate) {
+          if (shouldAuto && isTauriRuntime()) {
+            await triggerSilentInstall(res, true);
+            return;
+          }
+          setUpdateStatus(`发现新版本 v${res.latestVersion}（${res.source}）`);
+        } else if (!silent) {
+          setUpdateStatus(`已是最新版本 v${res.currentVersion}`);
+        } else {
+          setUpdateStatus('');
+        }
+      } catch (err) {
+        if (!silent) setUpdateStatus(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!autoInstallingRef.current) {
+          setUpdateBusy(false);
+        }
+      }
+    },
+    [triggerSilentInstall]
+  );
+
   const handleInstallUpdate = async () => {
     if (!updateInfo) return;
-    setUpdateBusy(true);
-    setUpdateStatus('正在从自建高带宽镜像下载并校验 SHA-256...');
+    await triggerSilentInstall(updateInfo, false);
+  };
+
+  const handleToggleAutoUpdate = async () => {
+    const next = !autoUpdate;
+    setAutoUpdate(next);
+    autoUpdateRef.current = next;
     try {
-      const msg = await downloadAndInstallUpdate(updateInfo);
-      setUpdateStatus(msg);
+      await setAutoUpdateEnabled(next);
+      setRuntime((prev) => (prev ? { ...prev, session: { ...prev.session, autoUpdate: next } } : prev));
+      setUpdateStatus(next ? '已开启自动静默更新：发现新版本将免干预自动升级' : '已关闭自动静默更新（仍可随时手动检查）');
+      if (next && updateInfo?.hasUpdate && isTauriRuntime()) {
+        await triggerSilentInstall(updateInfo, true);
+      }
     } catch (err) {
       setUpdateStatus(err instanceof Error ? err.message : String(err));
-      setUpdateBusy(false);
     }
   };
 
@@ -205,16 +254,27 @@ export default function App() {
     getRuntimeInfo()
       .then((info) => {
         setRuntime(info);
+        const prefAuto = info.session.autoUpdate !== false;
+        setAutoUpdate(prefAuto);
+        autoUpdateRef.current = prefAuto;
         if (info.suggestedApiUrl) {
           setLoginApiUrl(info.suggestedApiUrl);
         }
         if (info.session.username) {
           setLoginUser(info.session.username);
         }
-        runUpdateCheck(info.suggestedApiUrl || undefined, true);
+        runUpdateCheck(info.suggestedApiUrl || undefined, true, prefAuto);
       })
       .catch(() => {});
   }, [runUpdateCheck]);
+
+  // Periodically check custom domestic update mirror every 15 minutes for zero-intervention auto-update
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      runUpdateCheck(runtime?.session?.apiUrl || runtime?.suggestedApiUrl || undefined, true);
+    }, 15 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [runtime?.session?.apiUrl, runtime?.suggestedApiUrl, runUpdateCheck]);
 
   useEffect(() => {
     if (!loggedIn) return;
@@ -437,8 +497,30 @@ export default function App() {
             </button>
           </form>
 
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)' }}>
-            <span style={{ fontSize: 11.5, color: '#64748b' }}>v{runtime?.appVersion || '5.0.0-beta.2'} · 1-RTT AEAD + 公网中继</span>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
+                v{runtime?.appVersion || '5.0.0-beta.4'}
+              </span>
+              <button
+                type="button"
+                className="sw-btn-ghost"
+                disabled={updateBusy}
+                onClick={() =>
+                  updateInfo?.hasUpdate
+                    ? handleInstallUpdate()
+                    : runUpdateCheck(loginApiUrl || runtime?.suggestedApiUrl || undefined, false)
+                }
+                style={{ padding: '4px 9px', fontSize: 11.5 }}
+              >
+                <Download size={12} />
+                {updateBusy
+                  ? '更新中...'
+                  : updateInfo?.hasUpdate
+                    ? `静默升级 v${updateInfo.latestVersion}`
+                    : '检查更新'}
+              </button>
+            </div>
             <button
               type="button"
               style={{ background: 'transparent', border: 'none', color: '#7dd3fc', fontSize: 12, cursor: 'pointer' }}
@@ -447,6 +529,9 @@ export default function App() {
               跳过登录，仅局域网直连 →
             </button>
           </div>
+          {updateStatus && (
+            <div style={{ marginTop: 8, fontSize: 11.5, color: '#7dd3fc' }}>{updateStatus}</div>
+          )}
         </div>
       </div>
     );
@@ -520,37 +605,44 @@ export default function App() {
 
           <div className="sw-status-card" style={{ gap: 8 }}>
             <div className="sw-status-row">
-              <span className="sw-mono" style={{ fontSize: 11.5, color: '#94a3b8' }}>
-                v{runtime?.appVersion || '5.0.0-beta.2'}
+              <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
+              <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
+                v{runtime?.appVersion || '5.0.0-beta.4'}
+              </span>
+            </div>
+            <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
+              <span className="sw-status-label" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                自动静默更新
               </span>
               <button
                 type="button"
-                disabled={updateBusy}
-                onClick={() => runUpdateCheck(sess?.apiUrl || undefined, false)}
-                style={{
-                  background: 'transparent',
-                  border: 'none',
-                  color: '#38bdf8',
-                  fontSize: 11.5,
-                  cursor: 'pointer',
-                  padding: 0,
-                }}
+                role="switch"
+                aria-checked={autoUpdate}
+                aria-label="自动静默更新开关"
+                className={`sw-switch ${autoUpdate ? 'on' : ''}`}
+                onClick={handleToggleAutoUpdate}
               >
-                {updateBusy ? '检查中...' : '检查更新'}
+                <span className="sw-switch-thumb" />
               </button>
             </div>
-            {updateInfo?.hasUpdate && (
-              <button
-                type="button"
-                className="sw-btn-primary"
-                disabled={updateBusy}
-                onClick={handleInstallUpdate}
-                style={{ padding: '7px 10px', fontSize: 12 }}
-              >
-                <Download size={13} />
-                极速升级 v{updateInfo.latestVersion}
-              </button>
-            )}
+            <button
+              type="button"
+              className={updateInfo?.hasUpdate ? 'sw-btn-primary' : 'sw-btn-ghost'}
+              disabled={updateBusy}
+              onClick={() =>
+                updateInfo?.hasUpdate
+                  ? handleInstallUpdate()
+                  : runUpdateCheck(sess?.apiUrl || undefined, false)
+              }
+              style={{ width: '100%', padding: '6px 10px', fontSize: 12, whiteSpace: 'nowrap' }}
+            >
+              <Download size={13} />
+              {updateBusy
+                ? '正在更新...'
+                : updateInfo?.hasUpdate
+                  ? `静默升级 v${updateInfo.latestVersion}`
+                  : '检查更新'}
+            </button>
             {updateStatus && (
               <div style={{ fontSize: 11, color: updateInfo?.hasUpdate ? '#7dd3fc' : '#94a3b8', lineHeight: 1.4 }}>
                 {updateStatus}
@@ -600,6 +692,23 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+                <button
+                  type="button"
+                  className={updateInfo?.hasUpdate ? 'sw-btn-primary' : 'sw-btn-ghost'}
+                  disabled={updateBusy}
+                  onClick={() =>
+                    updateInfo?.hasUpdate
+                      ? handleInstallUpdate()
+                      : runUpdateCheck(sess?.apiUrl || undefined, false)
+                  }
+                >
+                  <Download size={14} />
+                  {updateBusy
+                    ? '更新中...'
+                    : updateInfo?.hasUpdate
+                      ? `静默升级 v${updateInfo.latestVersion}`
+                      : '检查更新'}
+                </button>
                 {loggedIn && (
                   <button type="button" className="sw-btn-ghost" onClick={refreshDevices} disabled={devicesLoading}>
                     <RefreshCw size={14} />
@@ -759,7 +868,7 @@ export default function App() {
                                 ? '需在对方安装并登录 SilkWarp v5 后方可原生直连'
                                 : v5HostReady
                                   ? '直连 / P2P 打洞 / 高速中继自动择优'
-                                  : '请在对方升级至 beta.3 或点击「启动本机受控」'}
+                                  : '请在对方升级至最新 v5 并登录，将自动静默启动受控'}
                             </span>
                           </div>
                         </div>

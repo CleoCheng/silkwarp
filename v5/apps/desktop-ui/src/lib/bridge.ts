@@ -9,6 +9,7 @@ export interface PersistedSession {
   meshIp: string;
   relayEndpoints: string[];
   networkSecret: string;
+  autoUpdate: boolean;
 }
 
 export interface NativeRuntimeInfo {
@@ -103,6 +104,7 @@ const EMPTY_SESSION: PersistedSession = {
   meshIp: '',
   relayEndpoints: [],
   networkSecret: '',
+  autoUpdate: true,
 };
 
 export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
@@ -113,7 +115,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : EMPTY_SESSION;
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.3',
+    appVersion: '5.0.0-beta.4',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -171,6 +173,7 @@ export async function loginControlPlane(params: LoginParams): Promise<PersistedS
     meshIp: String(bs?.mesh_ip || ''),
     relayEndpoints: relays,
     networkSecret: String(bs?.easytier?.network_secret || ''),
+    autoUpdate: true,
   };
   localStorage.setItem('sw5_web_session', JSON.stringify(sess));
   return sess;
@@ -247,6 +250,17 @@ export async function stopLegacyApollo(): Promise<string> {
   return '已停止旧版 Apollo 进程';
 }
 
+export async function setAutoUpdateEnabled(enabled: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<boolean>('v5_set_auto_update', { enabled });
+  }
+  const saved = localStorage.getItem('sw5_web_session');
+  const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : { ...EMPTY_SESSION };
+  session.autoUpdate = enabled;
+  localStorage.setItem('sw5_web_session', JSON.stringify(session));
+  return enabled;
+}
+
 export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateCheckResult> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<UpdateCheckResult>('v5_check_update', {
@@ -254,8 +268,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.3',
-    latestVersion: '5.0.0-beta.3',
+    currentVersion: '5.0.0-beta.4',
+    latestVersion: '5.0.0-beta.4',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',
@@ -267,13 +281,14 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
   };
 }
 
-export async function downloadAndInstallUpdate(update: UpdateCheckResult): Promise<string> {
+export async function downloadAndInstallUpdate(update: UpdateCheckResult, silent = true): Promise<string> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<string>('v5_download_and_install_update', {
       params: {
         fileName: update.fileName,
         sha256: update.sha256,
         downloadUrls: update.downloadUrls,
+        silent,
       },
     });
   }

@@ -1,4 +1,5 @@
 //! SilkWarp v5 Native Host Daemon (`sw-host`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(unknown_lints, clippy::manual_is_multiple_of)]
 //!
 //! Full end-to-end native streaming host:
@@ -24,8 +25,8 @@ use sw_proto::{
     ClipboardTextPacket, ControlReconfig, DisplayListPacket, FeedbackReport, InputEvent,
     PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
-use sw_transport::{accept_client_with_relay, now_us, HostRelayConfig};
-use tokio::net::{lookup_host, UdpSocket};
+use sw_transport::{accept_client_with_relay, bind_udp_socket, now_us, HostRelayConfig};
+use tokio::net::lookup_host;
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -259,13 +260,13 @@ async fn main() -> Result<()> {
         codec
     };
 
-    let socket = match UdpSocket::bind(args.bind).await {
-        Ok(s) => Arc::new(s),
+    let socket = match bind_udp_socket(args.bind).await {
+        Ok(s) => s,
         Err(err) if !args.relay.is_empty() => {
             tracing::warn!(bind = %args.bind, %err, "Preferred UDP bind port busy; falling back to ephemeral port for public sw-relay");
-            Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+            bind_udp_socket("0.0.0.0:0".parse()?).await?
         }
-        Err(err) => return Err(err.into()),
+        Err(err) => return Err(err),
     };
     let mut resolved_relays: Vec<SocketAddr> = Vec::new();
     for attempt in 0..5 {
@@ -319,18 +320,24 @@ async fn main() -> Result<()> {
     );
 
     loop {
-        let session = Arc::new(
-            accept_client_with_relay(
-                socket.clone(),
-                relay_cfg.as_ref(),
-                codec,
-                width as u16,
-                height as u16,
-                args.fps,
-                args.bitrate_kbps,
-            )
-            .await?,
-        );
+        let session = match accept_client_with_relay(
+            socket.clone(),
+            relay_cfg.as_ref(),
+            codec,
+            width as u16,
+            height as u16,
+            args.fps,
+            args.bitrate_kbps,
+        )
+        .await
+        {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                tracing::warn!(%err, "Transient accept error; retrying accept loop");
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                continue;
+            }
+        };
         let neg = session.negotiated.clone();
         tracing::info!(
             peer = %session.peer_addr(),

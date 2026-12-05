@@ -12,7 +12,7 @@ use sw_proto::relay::{
 };
 use tokio::net::UdpSocket;
 
-const HOST_TTL: Duration = Duration::from_secs(45);
+const HOST_TTL: Duration = Duration::from_secs(25);
 const ROUTE_TTL: Duration = Duration::from_secs(90);
 
 struct RegisteredHost {
@@ -165,6 +165,7 @@ pub async fn run_relay_loop(
 
                 let now = Instant::now();
                 let Some(host) = hosts.get(&host_id_hash) else {
+                    tracing::debug!(host_hash = format_args!("{host_id_hash:016x}"), "ClientDial -> HostOffline");
                     tx_buf.clear();
                     RelayMessage::DialResponse {
                         status: DialStatus::HostOffline,
@@ -215,6 +216,11 @@ pub async fn run_relay_loop(
                         client_addr: src,
                         last_active: now,
                     },
+                );
+                tracing::info!(
+                    host_hash = format_args!("{host_id_hash:016x}"),
+                    route_token = format_args!("{route_token:016x}"),
+                    "Allocated public P2P/relay route"
                 );
 
                 // 1. Notify Host with Client's public endpoint + route_token so it begins simultaneous NAT hole-punching!

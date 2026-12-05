@@ -1,4 +1,5 @@
 //! SilkWarp v5 Native Single-Process Client (`sw-client`).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(clippy::single_match, clippy::collapsible_match)]
 //!
 //! Full end-to-end native streaming viewer:

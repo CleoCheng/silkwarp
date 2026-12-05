@@ -313,6 +313,40 @@ select:focus-visible {
   color: #e0f2fe;
 }
 
+.sw-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 19px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(30, 41, 59, 0.9);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--transition-fast), border-color var(--transition-fast);
+}
+
+.sw-switch.on {
+  background: linear-gradient(135deg, #2563eb 0%, #0ea5e9 100%);
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.sw-switch-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 999px;
+  background: #f8fafc;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4);
+  transform: translateX(0);
+  transition: transform var(--transition-fast);
+}
+
+.sw-switch.on .sw-switch-thumb {
+  transform: translateX(15px);
+}
+
 .sw-login-page {
   min-height: 100vh;
   display: flex;
