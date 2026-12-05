@@ -79,6 +79,7 @@ pub enum PacketKind {
     SystemAction = 44,
     Ping = 50,
     Pong = 51,
+    Disconnect = 52,
 }
 
 impl PacketKind {
@@ -99,6 +100,7 @@ impl PacketKind {
             44 => Ok(Self::SystemAction),
             50 => Ok(Self::Ping),
             51 => Ok(Self::Pong),
+            52 => Ok(Self::Disconnect),
             other => Err(ProtoError::UnknownKind(other)),
         }
     }

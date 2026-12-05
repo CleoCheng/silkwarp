@@ -19,8 +19,10 @@ use sw_codec_win::MfHardwareEncoder;
 use sw_proto::{
     abr::{AbrConfig, AbrController},
     cursor::CursorShapeCache,
-    frame_flags, ClipboardTextPacket, ControlReconfig, DisplayListPacket, FeedbackReport,
-    InputEvent, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
+    frame_flags,
+    relay::{hash_auth_secret, hash_host_id, RelayMessage},
+    ClipboardTextPacket, ControlReconfig, DisplayListPacket, FeedbackReport, InputEvent,
+    PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{accept_client_with_relay, now_us, HostRelayConfig};
 use tokio::net::{lookup_host, UdpSocket};
@@ -235,20 +237,58 @@ async fn main() -> Result<()> {
 
     let mut capture = DxgiCapture::new(args.monitor)?;
     let (mut width, mut height) = capture.dimensions();
-    let socket = Arc::new(UdpSocket::bind(args.bind).await?);
-    let mut resolved_relays: Vec<SocketAddr> = Vec::new();
-    for raw in &args.relay {
-        for item in raw.split(',') {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
-                continue;
+
+    // Probe hardware encoder once at startup: if HEVC is unavailable on this GPU, automatically fall back to H.264!
+    let codec = if codec == VideoCodec::Hevc {
+        match MfHardwareEncoder::new(
+            capture.device().clone(),
+            capture.context().clone(),
+            VideoCodec::Hevc,
+            width,
+            height,
+            u32::from(args.fps.max(1)),
+            args.bitrate_kbps.max(2_500),
+        ) {
+            Ok(_) => VideoCodec::Hevc,
+            Err(err) => {
+                tracing::warn!(%err, "HEVC hardware encoder unavailable on this GPU; falling back to H.264");
+                VideoCodec::H264
             }
-            if let Ok(mut iter) = lookup_host(trimmed).await {
-                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
-                    resolved_relays.push(addr);
+        }
+    } else {
+        codec
+    };
+
+    let socket = match UdpSocket::bind(args.bind).await {
+        Ok(s) => Arc::new(s),
+        Err(err) if !args.relay.is_empty() => {
+            tracing::warn!(bind = %args.bind, %err, "Preferred UDP bind port busy; falling back to ephemeral port for public sw-relay");
+            Arc::new(UdpSocket::bind("0.0.0.0:0").await?)
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let mut resolved_relays: Vec<SocketAddr> = Vec::new();
+    for attempt in 0..5 {
+        for raw in &args.relay {
+            for item in raw.split(',') {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(mut iter) = lookup_host(trimmed).await {
+                    if let Some(addr) = iter.find(|a| a.is_ipv4()) {
+                        if !resolved_relays.contains(&addr) {
+                            resolved_relays.push(addr);
+                        }
+                    }
                 }
             }
         }
+        if !resolved_relays.is_empty() || args.relay.is_empty() {
+            break;
+        }
+        tracing::warn!(attempt = attempt + 1, "Waiting for DNS resolution of public sw-relay endpoint...");
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
     let effective_secret = if args.secret.trim().is_empty() {
         std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
@@ -351,7 +391,7 @@ async fn main() -> Result<()> {
             None
         };
 
-        let mut encoder = MfHardwareEncoder::new(
+        let mut encoder = match MfHardwareEncoder::new(
             capture.device().clone(),
             capture.context().clone(),
             neg.preferred_codec,
@@ -359,7 +399,20 @@ async fn main() -> Result<()> {
             height,
             u32::from(neg.target_fps.max(1)),
             neg.target_bitrate_kbps.max(2_500),
-        )?;
+        ) {
+            Ok(enc) => enc,
+            Err(err) => {
+                tracing::error!(%err, "Failed to initialize encoder for session; returning to accept loop");
+                audio_stop.store(true, Ordering::Relaxed);
+                if let Some(t) = audio_task {
+                    let _ = t.join();
+                }
+                if args.oneshot {
+                    return Err(err);
+                }
+                continue;
+            }
+        };
 
         let mut abr = AbrController::new(AbrConfig {
             min_bitrate_kbps: 2_500,
@@ -373,7 +426,7 @@ async fn main() -> Result<()> {
         let rx_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
-                match tokio::time::timeout(Duration::from_secs(6), rx_session.recv_packet(&mut buf)).await {
+                match tokio::time::timeout(Duration::from_secs(3), rx_session.recv_packet(&mut buf)).await {
                     Ok(Ok((hdr, body))) => match hdr.kind {
                         PacketKind::FeedbackReport => {
                             if let Ok(fb) = FeedbackReport::decode(&body) {
@@ -410,6 +463,10 @@ async fn main() -> Result<()> {
                         PacketKind::Ping => {
                             let _ = rx_session.send_packet(PacketKind::Pong, 0, &body).await;
                         }
+                        PacketKind::Disconnect => {
+                            let _ = ctrl_tx.send(HostControlMsg::Disconnected).await;
+                            break;
+                        }
                         _ => {}
                     },
                     Ok(Err(_)) | Err(_) => {
@@ -427,8 +484,25 @@ async fn main() -> Result<()> {
         let mut next_force_idr = true;
         let mut disconnect = false;
         let mut last_encode_at = Instant::now();
+        let mut last_relay_keepalive = Instant::now();
+        let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
         while !disconnect {
+            if let Some(cfg) = relay_cfg.as_ref() {
+                if !cfg.relay_addrs.is_empty() && last_relay_keepalive.elapsed() >= Duration::from_secs(15) {
+                    last_relay_keepalive = Instant::now();
+                    let mut reg_buf = Vec::with_capacity(32);
+                    RelayMessage::HostRegister {
+                        host_id_hash: hash_host_id(&cfg.host_id),
+                        auth_hash: hash_auth_secret(&cfg.secret),
+                        local_port,
+                    }
+                    .encode(&mut reg_buf);
+                    for &r_addr in &cfg.relay_addrs {
+                        let _ = socket.send_to(&reg_buf, r_addr).await;
+                    }
+                }
+            }
             while let Ok(msg) = ctrl_rx.try_recv() {
                 match msg {
                     HostControlMsg::Feedback(fb) => {
@@ -539,7 +613,13 @@ async fn main() -> Result<()> {
                 .as_millis()
                 .clamp(1, 16) as u32;
 
-            let captured = capture.capture_next(timeout_ms)?;
+            let captured = match capture.capture_next(timeout_ms) {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(%err, "Transient capture error; skipping frame");
+                    None
+                }
+            };
             let mut tex_to_encode = None;
 
             if let Some(frame) = captured {
@@ -569,7 +649,14 @@ async fn main() -> Result<()> {
                 let force_idr =
                     next_force_idr || frame_id == 1 || frame_id % (u32::from(neg.target_fps) * 2) == 0;
                 next_force_idr = false;
-                let packets = encoder.encode_bgra(&tex, force_idr)?;
+                let packets = match encoder.encode_bgra(&tex, force_idr) {
+                    Ok(pkts) => pkts,
+                    Err(err) => {
+                        tracing::warn!(%err, "Transient encode error; forcing next IDR");
+                        next_force_idr = true;
+                        Vec::new()
+                    }
+                };
                 last_encode_at = Instant::now();
                 for pkt in packets {
                     if pkt.bytes.is_empty() {

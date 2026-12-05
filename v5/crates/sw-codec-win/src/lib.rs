@@ -87,18 +87,31 @@ mod win_impl {
         }
     }
 
-    /// GPU color-space converter (`BGRA8_UNORM <-> NV12`) powered by `ID3D11VideoProcessor`.
+    /// GPU color-space converter & hardware scaler (`BGRA8_UNORM <-> NV12`) powered by `ID3D11VideoProcessor`.
     pub struct GpuColorConverter {
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
-        width: u32,
-        height: u32,
+        in_width: u32,
+        in_height: u32,
+        out_width: u32,
+        out_height: u32,
     }
 
     impl GpuColorConverter {
         pub fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, width: u32, height: u32) -> Result<Self> {
+            Self::new_scaled(device, context, width, height, width, height)
+        }
+
+        pub fn new_scaled(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            in_width: u32,
+            in_height: u32,
+            out_width: u32,
+            out_height: u32,
+        ) -> Result<Self> {
             let video_device: ID3D11VideoDevice = device
                 .cast()
                 .context("ID3D11Device does not expose ID3D11VideoDevice")?;
@@ -108,11 +121,11 @@ mod win_impl {
             let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-                InputWidth: width,
-                InputHeight: height,
+                InputWidth: in_width.max(64),
+                InputHeight: in_height.max(64),
                 OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
-                OutputWidth: width,
-                OutputHeight: height,
+                OutputWidth: out_width.max(64),
+                OutputHeight: out_height.max(64),
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             unsafe {
@@ -127,13 +140,29 @@ mod win_impl {
                     video_context,
                     enumerator,
                     processor,
-                    width,
-                    height,
+                    in_width: in_width.max(64),
+                    in_height: in_height.max(64),
+                    out_width: out_width.max(64),
+                    out_height: out_height.max(64),
                 })
             }
         }
 
         pub fn blit(&self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
+            self.blit_slice(src, 0, self.in_width, self.in_height, dst, self.out_width, self.out_height)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn blit_slice(
+            &self,
+            src: &ID3D11Texture2D,
+            array_slice: u32,
+            src_width: u32,
+            src_height: u32,
+            dst: &ID3D11Texture2D,
+            dst_width: u32,
+            dst_height: u32,
+        ) -> Result<()> {
             unsafe {
                 let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                     FourCC: 0,
@@ -141,7 +170,7 @@ mod win_impl {
                     Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
                         Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
                             MipSlice: 0,
-                            ArraySlice: 0,
+                            ArraySlice: array_slice,
                         },
                     },
                 };
@@ -165,18 +194,29 @@ mod win_impl {
                     .context("CreateVideoProcessorOutputView failed")?;
                 let out_view = out_view.ok_or_else(|| anyhow!("null output view"))?;
 
-                let rect = RECT {
+                let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+                src.GetDesc(&mut src_desc);
+                let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
+                dst.GetDesc(&mut dst_desc);
+
+                let src_rect = RECT {
                     left: 0,
                     top: 0,
-                    right: self.width as i32,
-                    bottom: self.height as i32,
+                    right: src_width.min(src_desc.Width) as i32,
+                    bottom: src_height.min(src_desc.Height) as i32,
+                };
+                let dst_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: dst_width.min(dst_desc.Width) as i32,
+                    bottom: dst_height.min(dst_desc.Height) as i32,
                 };
                 self.video_context
-                    .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&rect));
+                    .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
                 self.video_context
-                    .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&rect));
+                    .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst_rect));
                 self.video_context
-                    .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&rect));
+                    .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rect));
 
                 let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: true.into(),
@@ -686,6 +726,7 @@ mod win_impl {
         pub height: u32,
         pub nv12_bytes: Vec<u8>,
         pub gpu_texture: Option<ID3D11Texture2D>,
+        pub gpu_subresource_index: u32,
     }
 
     /// Windows Media Foundation Hardware Video Decoder (H.264 / HEVC -> NV12).
@@ -701,6 +742,21 @@ mod win_impl {
     }
 
     impl MfHardwareDecoder {
+        /// Probes whether this Windows machine has an installed Media Foundation decoder for `codec`.
+        pub fn is_codec_supported(codec: VideoCodec) -> bool {
+            if ensure_mf_initialized().is_err() {
+                return false;
+            }
+            let Ok(subtype) = codec_subtype(codec) else {
+                return false;
+            };
+            let in_info = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: subtype,
+            };
+            activate_mft(MFT_CATEGORY_VIDEO_DECODER, Some(in_info), None).is_ok()
+        }
+
         pub fn new(device: Option<&ID3D11Device>, codec: VideoCodec, width: u32, height: u32) -> Result<Self> {
             ensure_mf_initialized()?;
             let subtype = codec_subtype(codec)?;
@@ -853,10 +909,12 @@ mod win_impl {
                             if let Some(sample) = sample_opt {
                                 // Try zero-copy DXGI texture first; fall back to CPU NV12 bytes.
                                 let mut gpu_texture: Option<ID3D11Texture2D> = None;
+                                let mut gpu_subresource_index: u32 = 0;
                                 if let Ok(buf0) = sample.GetBufferByIndex(0) {
                                     if let Ok(dxgi_buf) = buf0.cast::<windows::Win32::Media::MediaFoundation::IMFDXGIBuffer>() {
                                         let mut raw_tex: *mut core::ffi::c_void = std::ptr::null_mut();
                                         if dxgi_buf.GetResource(&ID3D11Texture2D::IID, &mut raw_tex).is_ok() && !raw_tex.is_null() {
+                                            gpu_subresource_index = dxgi_buf.GetSubresourceIndex().unwrap_or(0);
                                             gpu_texture = Some(ID3D11Texture2D::from_raw(raw_tex));
                                         }
                                     }
@@ -877,6 +935,7 @@ mod win_impl {
                                     height: self.height,
                                     nv12_bytes,
                                     gpu_texture,
+                                    gpu_subresource_index,
                                 });
                             }
                         }

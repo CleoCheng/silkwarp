@@ -59,7 +59,9 @@ struct Args {
     bench_seconds: u64,
 }
 
-#[tokio::main]
+// CRITICAL on Windows: Win32 HWND message queues (`PeekMessageW`) and `ACTIVE_STATE` thread_local
+// MUST stay on the exact OS thread that created the window across every `.await`!
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -69,9 +71,18 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    let codec = match args.codec.to_ascii_lowercase().as_str() {
+    let requested_codec = match args.codec.to_ascii_lowercase().as_str() {
         "h264" | "avc" => VideoCodec::H264,
         _ => VideoCodec::Hevc,
+    };
+    // Auto-fallback to H.264 if this Windows machine lacks Microsoft HEVC Video Extensions!
+    let codec = if requested_codec == VideoCodec::Hevc
+        && !MfHardwareDecoder::is_codec_supported(VideoCodec::Hevc)
+    {
+        tracing::warn!("Local Windows HEVC Media Foundation decoder unavailable; negotiating H.264 automatically");
+        VideoCodec::H264
+    } else {
+        requested_codec
     };
 
     let mut direct_addrs: Vec<SocketAddr> = Vec::new();
@@ -141,15 +152,27 @@ async fn main() -> Result<()> {
     );
 
     let mut viewer = if args.bench_seconds == 0 {
+        let route_cn = match session.route_mode() {
+            sw_transport::RouteMode::DirectLan => "局域网直连",
+            sw_transport::RouteMode::PublicP2P => "公网P2P",
+            sw_transport::RouteMode::PublicRelay => "公网中继",
+        };
+        // Preserve remote display aspect ratio while fitting cleanly inside 1600x900 initially
+        let src_w = f64::from(neg.max_width.max(640));
+        let src_h = f64::from(neg.max_height.max(400));
+        let scale = (1600.0 / src_w).min(900.0 / src_h).min(1.0);
+        let init_w = ((src_w * scale).round() as u32).max(640);
+        let init_h = ((src_h * scale).round() as u32).max(400);
         Some(NativeViewerWindow::new(
             &format!(
-                "SilkWarp v5 Native | {}x{} {} | F5:静音 F6/F7/F8:画质 F9:切屏",
+                "SilkWarp v5 | {} {}x{} {} | F5:静音 F6/F7/F8:画质 F9:切屏",
+                route_cn,
                 neg.max_width,
                 neg.max_height,
                 neg.preferred_codec.name()
             ),
-            u32::from(neg.max_width).min(1600),
-            u32::from(neg.max_height).min(900),
+            init_w,
+            init_h,
         )?)
     } else {
         None
@@ -253,7 +276,10 @@ async fn main() -> Result<()> {
                             .send_packet(PacketKind::SystemAction, 0, &[RemoteSystemAction::SwitchNextMonitor as u8])
                             .await;
                     }
-                    ViewerEvent::Closed => return Ok(()),
+                    ViewerEvent::Closed => {
+                        let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
+                        return Ok(());
+                    }
                 }
             }
             if v.is_closed() {
@@ -315,7 +341,9 @@ async fn main() -> Result<()> {
                                             total_e2e_us += e2e;
                                         }
                                         if let Some(v) = viewer.as_mut() {
-                                            let _ = v.present_nv12(&nv12);
+                                            if let Err(err) = v.present_nv12(&nv12) {
+                                                tracing::warn!(%err, width = nv12.width, height = nv12.height, "present_nv12 frame error");
+                                            }
                                         }
                                     }
                                 }
@@ -381,6 +409,9 @@ async fn main() -> Result<()> {
             Ok(Err(_)) | Err(_) => {}
         }
     }
+
+    // Notify host immediately so subsequent reconnects take <50ms instead of waiting for idle timeout.
+    let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
 
     if args.bench_seconds > 0 {
         let secs = started.elapsed().as_secs_f64().max(0.1);

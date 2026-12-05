@@ -125,6 +125,8 @@ export default function App() {
   const [hostAutoMute, setHostAutoMute] = useState(false);
 
   const [bannerMsg, setBannerMsg] = useState('');
+  const [bannerKind, setBannerKind] = useState<'info' | 'ok' | 'err'>('info');
+  const [connectingId, setConnectingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<ActiveSessionTarget | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
@@ -139,7 +141,14 @@ export default function App() {
     setDevicesError('');
     try {
       const list = await fetchControlPlaneDevices(runtime.session);
-      list.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
+      list.sort((a, b) => {
+        const aV5 = a.id.startsWith('sw5-') ? 1 : 0;
+        const bV5 = b.id.startsWith('sw5-') ? 1 : 0;
+        if (bV5 !== aV5) return bV5 - aV5;
+        if (Number(b.online) !== Number(a.online)) return Number(b.online) - Number(a.online);
+        if (Number(b.isHost) !== Number(a.isHost)) return Number(b.isHost) - Number(a.isHost);
+        return a.name.localeCompare(b.name);
+      });
       setDevices(list);
     } catch (err) {
       setDevicesError(err instanceof Error ? err.message : String(err));
@@ -234,7 +243,8 @@ export default function App() {
       setRuntime({ ...updatedInfo, session: sess });
       setLoginPass('');
       setGuestMode(false);
-      setBannerMsg(`已登录 ${sess.displayName} · 自动接入 ${sess.relayEndpoints.length} 个公网中继节点`);
+      setBannerKind('ok');
+      setBannerMsg(`已登录 ${sess.displayName} · 本机受控已自动就绪 · 接入 ${sess.relayEndpoints.length} 个公网中继节点`);
       runUpdateCheck(sess.apiUrl, true);
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : String(err));
@@ -254,54 +264,76 @@ export default function App() {
 
   const connectDevice = async (dev: ControlPlaneDevice) => {
     const sess = runtime?.session;
-    const msg = await launchNativeViewer({
-      host: dev.meshIp,
-      port: 19850,
-      hostId: dev.id,
-      relayCsv: sess?.relayEndpoints.join(',') || '',
-      secret: sess?.networkSecret || '',
-      forceRelay: forceRelayMode,
-      codec: directCodec,
-      fps: 60,
-      bitrateKbps: defaultBitrate,
-    });
-    setBannerMsg(msg);
-    if (!isTauriRuntime()) {
-      setActiveSession({
-        name: dev.name,
-        address: dev.meshIp || 'public-relay',
+    setConnectingId(dev.id);
+    setBannerKind('info');
+    setBannerMsg(`正在通过直连 / 公网打洞 / 高速加密中继连接 ${dev.name}...`);
+    try {
+      const msg = await launchNativeViewer({
+        host: dev.meshIp,
         port: 19850,
-        os: dev.os,
+        hostId: dev.id,
+        relayCsv: sess?.relayEndpoints.join(',') || '',
+        secret: sess?.networkSecret || '',
+        forceRelay: forceRelayMode,
         codec: directCodec,
-        resolution: '2560×1440',
+        fps: 60,
         bitrateKbps: defaultBitrate,
-        rttMs: dev.latencyMs ?? 12.0,
       });
+      setBannerKind('ok');
+      setBannerMsg(`${dev.name}：${msg}`);
+      if (!isTauriRuntime()) {
+        setActiveSession({
+          name: dev.name,
+          address: dev.meshIp || 'public-relay',
+          port: 19850,
+          os: dev.os,
+          codec: directCodec,
+          resolution: '2560×1440',
+          bitrateKbps: defaultBitrate,
+          rttMs: dev.latencyMs ?? 12.0,
+        });
+      }
+    } catch (err) {
+      setBannerKind('err');
+      setBannerMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingId(null);
     }
   };
 
   const connectDirect = async () => {
     const cleanIp = directIp.trim() || '127.0.0.1';
     const port = Number(directPort) || 19850;
-    const msg = await launchNativeViewer({
-      host: cleanIp,
-      port,
-      codec: directCodec,
-      fps: 60,
-      bitrateKbps: defaultBitrate,
-    });
-    setBannerMsg(msg);
-    if (!isTauriRuntime()) {
-      setActiveSession({
-        name: `直连主机 (${cleanIp})`,
-        address: cleanIp,
+    setConnectingId('__direct__');
+    setBannerKind('info');
+    setBannerMsg(`正在连接 ${cleanIp}:${port}...`);
+    try {
+      const msg = await launchNativeViewer({
+        host: cleanIp,
         port,
-        os: 'SilkWarp v5 Host',
         codec: directCodec,
-        resolution: '2560×1440',
+        fps: 60,
         bitrateKbps: defaultBitrate,
-        rttMs: 2.4,
       });
+      setBannerKind('ok');
+      setBannerMsg(msg);
+      if (!isTauriRuntime()) {
+        setActiveSession({
+          name: `直连主机 (${cleanIp})`,
+          address: cleanIp,
+          port,
+          os: 'SilkWarp v5 Host',
+          codec: directCodec,
+          resolution: '2560×1440',
+          bitrateKbps: defaultBitrate,
+          rttMs: 2.4,
+        });
+      }
+    } catch (err) {
+      setBannerKind('err');
+      setBannerMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setConnectingId(null);
     }
   };
 
@@ -643,7 +675,27 @@ export default function App() {
             </section>
 
             {bannerMsg && (
-              <div style={{ fontSize: 12.5, color: '#7dd3fc', padding: '8px 12px', background: 'rgba(56,189,248,0.08)', border: '1px solid rgba(56,189,248,0.2)', borderRadius: 10 }}>
+              <div
+                style={{
+                  fontSize: 12.5,
+                  color: bannerKind === 'err' ? '#fca5a5' : bannerKind === 'ok' ? '#6ee7b7' : '#7dd3fc',
+                  padding: '9px 13px',
+                  background:
+                    bannerKind === 'err'
+                      ? 'rgba(239,68,68,0.12)'
+                      : bannerKind === 'ok'
+                        ? 'rgba(16,185,129,0.1)'
+                        : 'rgba(56,189,248,0.08)',
+                  border: `1px solid ${
+                    bannerKind === 'err'
+                      ? 'rgba(239,68,68,0.34)'
+                      : bannerKind === 'ok'
+                        ? 'rgba(16,185,129,0.32)'
+                        : 'rgba(56,189,248,0.2)'
+                  }`,
+                  borderRadius: 10,
+                }}
+              >
                 {bannerMsg}
               </div>
             )}
@@ -659,25 +711,39 @@ export default function App() {
                 <section className="sw-grid-2" aria-label="控制中心真实设备列表">
                   {devices.map((dev) => {
                     const isSelf = dev.id === sess?.deviceId;
+                    const isV5 = dev.id.startsWith('sw5-');
+                    const v5HostReady = isV5 && dev.online && dev.isHost;
+                    const isConnecting = connectingId === dev.id;
                     return (
-                      <article key={dev.id} className="sw-card" style={{ opacity: dev.online ? 1 : 0.62 }}>
+                      <article key={dev.id} className="sw-card" style={{ opacity: dev.online && isV5 ? 1 : 0.64 }}>
                         <div className="sw-card-head">
                           <div>
                             <div className="sw-device-name">
                               {dev.name}
                               {isSelf && <span className="sw-badge">本机</span>}
+                              {isV5 ? (
+                                <span className="sw-badge proto">v5 原生</span>
+                              ) : (
+                                <span className="sw-badge">v4 旧版</span>
+                              )}
                             </div>
                             <div className="sw-mono" style={{ fontSize: 12, color: '#94a3b8', marginTop: 3 }}>
                               {dev.ownerUsername || 'team'} · {dev.os} · {dev.meshIp || '公网中继'}
                             </div>
                           </div>
-                          <span className={`sw-badge ${dev.online ? 'online' : ''}`}>
-                            <span className={`sw-dot ${dev.online ? 'ok' : 'off'}`} />
-                            {dev.online
-                              ? dev.latencyMs != null
-                                ? `在线 · ${dev.latencyMs.toFixed(1)} ms`
-                                : '公网在线'
-                              : '离线'}
+                          <span className={`sw-badge ${v5HostReady ? 'online' : ''}`}>
+                            <span
+                              className={`sw-dot ${v5HostReady ? 'ok' : dev.online && isV5 ? 'warn' : 'off'}`}
+                            />
+                            {!dev.online
+                              ? '离线'
+                              : !isV5
+                                ? '仅 v4 在线'
+                                : dev.isHost
+                                  ? dev.latencyMs != null
+                                    ? `v5 受控在线 · ${dev.latencyMs.toFixed(1)} ms`
+                                    : 'v5 公网受控在线'
+                                  : '仅主控在线（未启受控）'}
                           </span>
                         </div>
 
@@ -688,10 +754,12 @@ export default function App() {
                           </div>
                           <div className="sw-spec-row">
                             <span style={{ color: '#94a3b8' }}>公网路由</span>
-                            <span style={{ color: '#7dd3fc' }}>
-                              {sess?.relayEndpoints.length
-                                ? '直连 / P2P 打洞 / 高速中继自动择优'
-                                : '局域网 / Mesh 直连'}
+                            <span style={{ color: v5HostReady ? '#6ee7b7' : '#94a3b8' }}>
+                              {!isV5
+                                ? '需在对方安装并登录 SilkWarp v5 后方可原生直连'
+                                : v5HostReady
+                                  ? '直连 / P2P 打洞 / 高速中继自动择优'
+                                  : '请在对方升级至 beta.3 或点击「启动本机受控」'}
                             </span>
                           </div>
                         </div>
@@ -700,12 +768,20 @@ export default function App() {
                           <button
                             type="button"
                             className="sw-btn-primary"
-                            disabled={!dev.online || isSelf}
+                            disabled={!dev.online || isSelf || !isV5 || isConnecting}
                             onClick={() => connectDevice(dev)}
-                            style={{ opacity: !dev.online || isSelf ? 0.45 : 1 }}
+                            style={{ opacity: !dev.online || isSelf || !isV5 ? 0.45 : 1 }}
                           >
                             <Monitor size={14} />
-                            {isSelf ? '当前本机' : dev.online ? '公网极速远控' : '设备离线'}
+                            {isSelf
+                              ? '当前本机'
+                              : isConnecting
+                                ? '正在建立公网通道...'
+                                : !isV5
+                                  ? '旧版 v4 设备'
+                                  : dev.online
+                                    ? '公网极速远控'
+                                    : '设备离线'}
                           </button>
                           <button
                             type="button"

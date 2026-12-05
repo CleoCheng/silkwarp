@@ -21,13 +21,13 @@ mod win_impl {
                 Direct3D11::{
                     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
                     ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+                    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
                 },
                 Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE},
                 Dxgi::{
                     Common::{
                         DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
-                        DXGI_SAMPLE_DESC,
+                        DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
                     },
                     IDXGIDevice, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
                     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
@@ -196,6 +196,8 @@ mod win_impl {
         nv12_upload: Option<ID3D11Texture2D>,
         video_w: u32,
         video_h: u32,
+        bb_w: u32,
+        bb_h: u32,
         events_rx: Receiver<ViewerEvent>,
         closed: bool,
     }
@@ -359,6 +361,8 @@ mod win_impl {
                 nv12_upload: None,
                 video_w: 0,
                 video_h: 0,
+                bb_w: width.max(64),
+                bb_h: height.max(64),
                 events_rx: rx,
                 closed: false,
             })
@@ -418,53 +422,148 @@ mod win_impl {
             self.closed
         }
 
-        /// Presents a decoded NV12 frame straight to the Flip-Model SwapChain via GPU VideoProcessor.
+        /// Presents a decoded NV12 frame straight to the Flip-Model SwapChain via GPU VideoProcessor,
+        /// supporting full hardware scaling (e.g. 4K -> window size), live window resize, and D3D11VA Texture2DArray slices.
         pub fn present_nv12(&mut self, frame: &DecodedNv12Frame) -> Result<()> {
             if frame.width == 0 || frame.height == 0 {
                 return Ok(());
             }
-            if self.video_w != frame.width || self.video_h != frame.height || self.converter.is_none() {
-                self.converter = Some(GpuColorConverter::new(
-                    &self.device,
-                    &self.context,
-                    frame.width,
-                    frame.height,
-                )?);
-                self.nv12_upload = Some(create_gpu_texture(
-                    &self.device,
-                    frame.width,
-                    frame.height,
-                    DXGI_FORMAT_NV12,
-                )?);
-                self.video_w = frame.width;
-                self.video_h = frame.height;
-            }
 
-            let src_tex = if let Some(gpu_tex) = &frame.gpu_texture {
-                gpu_tex.clone()
-            } else {
-                let upload_tex = self
-                    .nv12_upload
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("missing NV12 upload texture"))?;
-                upload_nv12_to_texture(
-                    &self.device,
-                    &self.context,
-                    &frame.nv12_bytes,
-                    frame.width,
-                    frame.height,
-                    upload_tex,
-                )?;
-                upload_tex.clone()
-            };
+            // Track live window resize / maximize and keep swap chain crisp at client resolution.
+            let mut rc = RECT::default();
+            unsafe {
+                let _ = GetClientRect(self.hwnd, &mut rc);
+            }
+            let client_w = (rc.right - rc.left).max(0) as u32;
+            let client_h = (rc.bottom - rc.top).max(0) as u32;
+            if client_w >= 64 && client_h >= 64 && (client_w != self.bb_w || client_h != self.bb_h) {
+                unsafe {
+                    if self
+                        .swap_chain
+                        .ResizeBuffers(
+                            0,
+                            client_w,
+                            client_h,
+                            DXGI_FORMAT_UNKNOWN,
+                            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                        )
+                        .is_ok()
+                    {
+                        self.bb_w = client_w;
+                        self.bb_h = client_h;
+                        self.converter = None;
+                    }
+                }
+            }
 
             unsafe {
                 let _ = WaitForSingleObject(self.waitable, 16);
-                let backbuffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
-                if let Some(conv) = &self.converter {
-                    conv.blit(&src_tex, &backbuffer)?;
+            }
+            let backbuffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(0)? };
+            let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { backbuffer.GetDesc(&mut bb_desc) };
+            let out_w = bb_desc.Width.max(64);
+            let out_h = bb_desc.Height.max(64);
+
+            if self.video_w != frame.width
+                || self.video_h != frame.height
+                || self.bb_w != out_w
+                || self.bb_h != out_h
+                || self.converter.is_none()
+            {
+                self.converter = Some(GpuColorConverter::new_scaled(
+                    &self.device,
+                    &self.context,
+                    frame.width,
+                    frame.height,
+                    out_w,
+                    out_h,
+                )?);
+                self.video_w = frame.width;
+                self.video_h = frame.height;
+                self.bb_w = out_w;
+                self.bb_h = out_h;
+            }
+
+            // Ensure NV12 upload/copy staging surface matches incoming texture dimensions if needed.
+            let need_nv12_surf = match &self.nv12_upload {
+                None => true,
+                Some(t) => {
+                    let mut d = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { t.GetDesc(&mut d) };
+                    d.Width < frame.width || d.Height < frame.height
                 }
-                let _ = self.swap_chain.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+            };
+            if need_nv12_surf {
+                let mut alloc_w = frame.width;
+                let mut alloc_h = frame.height;
+                if let Some(gpu_tex) = &frame.gpu_texture {
+                    let mut gd = D3D11_TEXTURE2D_DESC::default();
+                    unsafe { gpu_tex.GetDesc(&mut gd) };
+                    alloc_w = alloc_w.max(gd.Width);
+                    alloc_h = alloc_h.max(gd.Height);
+                }
+                self.nv12_upload = Some(create_gpu_texture(
+                    &self.device,
+                    alloc_w,
+                    alloc_h,
+                    DXGI_FORMAT_NV12,
+                )?);
+            }
+
+            if let Some(conv) = &self.converter {
+                if let Some(gpu_tex) = &frame.gpu_texture {
+                    // Fast path: zero-copy VideoProcessor blit straight from D3D11VA texture slice!
+                    let direct_res = conv.blit_slice(
+                        gpu_tex,
+                        frame.gpu_subresource_index,
+                        frame.width,
+                        frame.height,
+                        &backbuffer,
+                        out_w,
+                        out_h,
+                    );
+                    if direct_res.is_err() {
+                        // Driver fallback: VRAM-to-VRAM CopySubresourceRegion of the exact slice into NV12 RT texture.
+                        if let Some(copy_tex) = &self.nv12_upload {
+                            unsafe {
+                                self.context.CopySubresourceRegion(
+                                    copy_tex,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    gpu_tex,
+                                    frame.gpu_subresource_index,
+                                    None,
+                                );
+                            }
+                            conv.blit_slice(copy_tex, 0, frame.width, frame.height, &backbuffer, out_w, out_h)?;
+                        } else {
+                            direct_res?;
+                        }
+                    }
+                } else {
+                    let upload_tex = self
+                        .nv12_upload
+                        .as_ref()
+                        .ok_or_else(|| anyhow!("missing NV12 upload texture"))?;
+                    upload_nv12_to_texture(
+                        &self.device,
+                        &self.context,
+                        &frame.nv12_bytes,
+                        frame.width,
+                        frame.height,
+                        upload_tex,
+                    )?;
+                    conv.blit_slice(upload_tex, 0, frame.width, frame.height, &backbuffer, out_w, out_h)?;
+                }
+            }
+
+            unsafe {
+                let _ = self
+                    .swap_chain
+                    .Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
             }
             Ok(())
         }

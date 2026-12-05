@@ -1,9 +1,10 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -242,6 +243,94 @@ fn is_legacy_apollo_running() -> bool {
     }
 }
 
+fn logs_dir_path() -> PathBuf {
+    let dir = session_file_path()
+        .parent()
+        .map(|p| p.join("logs"))
+        .unwrap_or_else(|| PathBuf::from("logs"));
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Result<String, String> {
+    let bin = resolve_native_bin("sw-host")
+        .ok_or_else(|| "未找到 sw-host 原生核心可执行文件，请检查安装包完整性".to_string())?;
+    let sess = state.session.lock().unwrap().clone();
+
+    stop_managed_host(state);
+
+    let log_path = logs_dir_path().join("sw-host.log");
+    let mut cmd = Command::new(&bin);
+    configure_hidden_cmd(&mut cmd);
+    if let Ok(log_file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
+        if let Ok(err_file) = log_file.try_clone() {
+            cmd.stdout(Stdio::from(log_file));
+            cmd.stderr(Stdio::from(err_file));
+        }
+    }
+    cmd.args([
+        "--bind",
+        &params.bind,
+        "--codec",
+        &params.codec,
+        "--fps",
+        &params.fps.to_string(),
+        "--bitrate-kbps",
+        &params.bitrate_kbps.to_string(),
+    ]);
+    if !sess.relay_endpoints.is_empty() && !sess.device_id.is_empty() {
+        cmd.args(["--relay", &sess.relay_endpoints.join(",")]);
+        cmd.args(["--host-id", &sess.device_id]);
+        if !sess.network_secret.is_empty() {
+            cmd.env("SILKWARP_NETWORK_SECRET", &sess.network_secret);
+        }
+    }
+    if !params.audio_enabled {
+        cmd.arg("--no-audio");
+    }
+    if params.mute_host_on_connect {
+        cmd.arg("--mute-host");
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 sw-host 失败: {e}"))?;
+    *state.host_child.lock().unwrap() = Some(child);
+    *state.host_bind.lock().unwrap() = params.bind.clone();
+
+    if !sess.relay_endpoints.is_empty() {
+        Ok(format!(
+            "受控内核已静默后台运行 ({}) · 已接入 {} 个公网中继节点",
+            params.bind,
+            sess.relay_endpoints.len()
+        ))
+    } else {
+        Ok(format!("受控内核已静默后台运行 ({})", params.bind))
+    }
+}
+
+fn ensure_host_running_default(state: &NativeAppState) {
+    let already_running = {
+        let mut guard = state.host_child.lock().unwrap();
+        match guard.as_mut() {
+            Some(child) => child.try_wait().ok().flatten().is_none(),
+            None => false,
+        }
+    };
+    if already_running {
+        return;
+    }
+    let default_params = StartHostParams {
+        bind: format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}"),
+        codec: "hevc".to_string(),
+        fps: 60,
+        bitrate_kbps: 20_000,
+        audio_enabled: true,
+        mute_host_on_connect: false,
+    };
+    let _ = spawn_host_internal(state, &default_params);
+}
+
 fn stop_managed_host(state: &NativeAppState) {
     let mut guard = state.host_child.lock().unwrap();
     if let Some(mut child) = guard.take() {
@@ -343,16 +432,10 @@ fn parse_version_tuple(raw: &str) -> (u32, u32, u32, u8, u32) {
     match pre {
         None => (maj, min, pat, 2, 0),
         Some(p) => {
-            let rank = if p.starts_with("rc") {
-                1
-            } else if p.starts_with("beta") {
-                0
-            } else {
-                0
-            };
+            let rank = if p.starts_with("rc") { 1 } else { 0 };
             let num = p
                 .split('.')
-                .last()
+                .next_back()
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
             (maj, min, pat, rank, num)
@@ -532,6 +615,25 @@ async fn v5_login(
         *s = updated.clone();
         save_persisted_session(&s);
     }
+
+    // Automatically start background sw-host upon login so this PC is immediately reachable over public sw-relay!
+    ensure_host_running_default(&state);
+
+    // Send immediate heartbeat so other devices see this machine as `v5 受控在线` within 1s
+    let _ = client
+        .post(format!("{}/api/devices/heartbeat", updated.api_url))
+        .bearer_auth(&updated.token)
+        .json(&serde_json::json!({
+            "device_id": updated.device_id,
+            "name": updated.device_name,
+            "os": std::env::consts::OS,
+            "gpu": "SilkWarp v5 Native Hardware Engine",
+            "is_host": true,
+            "apollo_ready": true,
+            "route_type": if updated.relay_endpoints.is_empty() { "direct" } else { "sw5_public" },
+        }))
+        .send()
+        .await;
 
     Ok(updated)
 }
@@ -838,7 +940,7 @@ async fn v5_download_and_install_update(
                         hasher.update(&bytes);
                         let actual = format!("{:X}", hasher.finalize());
                         if actual != params.sha256.trim().to_ascii_uppercase() {
-                            last_err = format!("SHA-256 校验不匹配（下载源可能异常）");
+                            last_err = "SHA-256 校验不匹配（下载源可能异常）".to_string();
                             continue;
                         }
                     }
@@ -881,53 +983,7 @@ fn v5_start_host(
     params: StartHostParams,
     state: State<'_, NativeAppState>,
 ) -> Result<String, String> {
-    let bin = resolve_native_bin("sw-host")
-        .ok_or_else(|| "未找到 sw-host 原生核心可执行文件，请检查安装包完整性".to_string())?;
-    let sess = state.session.lock().unwrap().clone();
-
-    stop_managed_host(&state);
-
-    let mut cmd = Command::new(&bin);
-    configure_hidden_cmd(&mut cmd);
-    cmd.args([
-        "--bind",
-        &params.bind,
-        "--codec",
-        &params.codec,
-        "--fps",
-        &params.fps.to_string(),
-        "--bitrate-kbps",
-        &params.bitrate_kbps.to_string(),
-    ]);
-    if !sess.relay_endpoints.is_empty() && !sess.device_id.is_empty() {
-        cmd.args(["--relay", &sess.relay_endpoints.join(",")]);
-        cmd.args(["--host-id", &sess.device_id]);
-        if !sess.network_secret.is_empty() {
-            cmd.env("SILKWARP_NETWORK_SECRET", &sess.network_secret);
-        }
-    }
-    if !params.audio_enabled {
-        cmd.arg("--no-audio");
-    }
-    if params.mute_host_on_connect {
-        cmd.arg("--mute-host");
-    }
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 sw-host 失败: {e}"))?;
-    *state.host_child.lock().unwrap() = Some(child);
-    *state.host_bind.lock().unwrap() = params.bind.clone();
-
-    if !sess.relay_endpoints.is_empty() {
-        Ok(format!(
-            "受控内核已静默后台启动 ({}) · 已接入 {} 个公网中继节点",
-            params.bind,
-            sess.relay_endpoints.len()
-        ))
-    } else {
-        Ok(format!("受控内核已静默后台启动 ({})", params.bind))
-    }
+    spawn_host_internal(&state, &params)
 }
 
 #[tauri::command]
@@ -937,7 +993,7 @@ fn v5_stop_host(state: State<'_, NativeAppState>) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn v5_launch_viewer(
+async fn v5_launch_viewer(
     params: LaunchClientParams,
     state: State<'_, NativeAppState>,
 ) -> Result<String, String> {
@@ -947,6 +1003,8 @@ fn v5_launch_viewer(
 
     let mut cmd = Command::new(&bin);
     configure_hidden_cmd(&mut cmd);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
 
     let direct_clean = params.host.trim();
     if !direct_clean.is_empty() && params.port > 0 {
@@ -995,22 +1053,123 @@ fn v5_launch_viewer(
         &params.bitrate_kbps.to_string(),
     ]);
 
-    cmd.spawn()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("拉起 sw-client 失败: {e}"))?;
 
-    if !target_host_id.is_empty() && !relay_csv.is_empty() {
-        Ok("已拉起原生 D3D11 远控窗口（直连/P2P打洞/公网高速中继三路竞速）".into())
-    } else {
-        Ok(format!(
-            "已拉起原生 D3D11 远控窗口 -> {direct_clean}:{}",
-            params.port
-        ))
-    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let log_path = logs_dir_path().join("sw-client.log");
+
+    // Wait up to 8s in background thread to confirm real connection or surface exact actionable error to UI!
+    let outcome = tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+
+        let log_writer = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .ok()
+            .map(Mutex::new);
+        let shared_log = std::sync::Arc::new(log_writer);
+
+        if let Some(out) = stdout {
+            let tx_out = tx.clone();
+            let log_ref = shared_log.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(f_mu) = log_ref.as_ref() {
+                        if let Ok(mut f) = f_mu.lock() {
+                            let _ = writeln!(f, "{line}");
+                        }
+                    }
+                    let _ = tx_out.send(line);
+                }
+            });
+        }
+        if let Some(err) = stderr {
+            let tx_err = tx.clone();
+            let log_ref = shared_log.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(f_mu) = log_ref.as_ref() {
+                        if let Ok(mut f) = f_mu.lock() {
+                            let _ = writeln!(f, "{line}");
+                        }
+                    }
+                    let _ = tx_err.send(line);
+                }
+            });
+        }
+        drop(tx);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let mut last_error_line = String::new();
+
+        while std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(120)) {
+                Ok(line) => {
+                    if line.contains("Connected via SilkWarp v5 AEAD UDP") {
+                        let route_cn = if line.contains("public_relay") {
+                            "公网高速加密中继"
+                        } else if line.contains("public_p2p") {
+                            "公网 P2P 打洞直连"
+                        } else {
+                            "局域网 / 虚拟网直连"
+                        };
+                        return Ok(format!("已连通远控窗口（{route_cn}）"));
+                    }
+                    if line.contains("Error:") || line.contains("ERROR") || line.contains("offline") {
+                        last_error_line = line;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            if let Ok(Some(status)) = child.try_wait() {
+                if !status.success() {
+                    let friendly = if last_error_line.contains("currently offline on public sw-relay") {
+                        "连接失败：对方电脑尚未启动 SilkWarp v5 受控内核（请在对方电脑升级至 v5.0.0-beta.3 或点击「启动本机受控」）".to_string()
+                    } else if last_error_line.contains("network secret mismatch") {
+                        "连接失败：公网中继集群密钥不一致，请重新登录控制中心".to_string()
+                    } else if last_error_line.contains("timed out") {
+                        "连接超时：未能连通对方端口与公网中继，请检查本机防火墙或对方是否在线".to_string()
+                    } else if !last_error_line.is_empty() {
+                        format!("远控连接失败：{last_error_line}")
+                    } else {
+                        format!("远控渲染进程提前退出（代码 {status}），详细日志位于 %APPDATA%\\SilkWarpV5\\logs\\sw-client.log")
+                    };
+                    return Err(friendly);
+                }
+                return Ok("远控会话已关闭".into());
+            }
+        }
+
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                return Err(if !last_error_line.is_empty() {
+                    format!("远控连接失败：{last_error_line}")
+                } else {
+                    "远控连接失败，请确认对方电脑已运行 SilkWarp v5 受控".into()
+                });
+            }
+        }
+        Ok("远控窗口已拉起，正在持续同步画面...".into())
+    })
+    .await
+    .map_err(|e| format!("监控连接线程异常: {e}"))?;
+
+    outcome
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let persisted = load_persisted_session();
+    let auto_start_on_boot = !persisted.token.is_empty();
     let app_state = NativeAppState {
         host_child: Mutex::new(None),
         host_bind: Mutex::new(format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}")),
@@ -1019,7 +1178,11 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(app_state)
-        .setup(|app| {
+        .setup(move |app| {
+            if auto_start_on_boot {
+                let st = app.state::<NativeAppState>();
+                ensure_host_running_default(&st);
+            }
             let show_item = MenuItem::with_id(app, "show", "打开 SilkWarp v5", true, None::<&str>)?;
             let stop_host_item =
                 MenuItem::with_id(app, "stop_host", "停止后台本机受控", true, None::<&str>)?;

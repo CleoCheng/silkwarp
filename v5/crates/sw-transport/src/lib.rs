@@ -359,12 +359,12 @@ pub async fn connect_client_smart(
     target_bitrate_kbps: u32,
     timeout: Duration,
 ) -> Result<EncryptedUdpSession> {
-    // 1. Try Direct LAN / EasyTier Mesh candidates first (quick race)
+    // 1. Try Direct LAN / EasyTier Mesh candidates first (ultra-fast 250ms LAN/Mesh head start)
     if !force_relay_only && !direct_addrs.is_empty() {
         let direct_budget = if relay_addrs.is_empty() {
             timeout
         } else {
-            timeout.min(Duration::from_millis(850))
+            timeout.min(Duration::from_millis(250))
         };
         for &addr in direct_addrs {
             if let Ok(sess) = connect_client(
@@ -670,10 +670,17 @@ async fn finish_host_handshake(
     let mut host_nonce = [0u8; 16];
     OsRng.fill_bytes(&mut host_nonce);
 
+    // Honor client fallback to H.264 (e.g. Windows PCs without HEVC Video Extensions installed).
+    let negotiated_codec = if hello.preferred_codec == VideoCodec::H264 {
+        VideoCodec::H264
+    } else {
+        host_codec
+    };
+
     let ack = HandshakePayload {
         ephemeral_pubkey: kp.public,
         session_nonce: host_nonce,
-        preferred_codec: host_codec,
+        preferred_codec: negotiated_codec,
         max_width: host_width,
         max_height: host_height,
         target_fps: host_fps.min(hello.target_fps.max(30)),
