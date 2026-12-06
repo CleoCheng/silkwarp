@@ -11,8 +11,11 @@
 //! extraction uploaded to a GPU `ID3D11Texture2D` on the same hardware D3D11 device,
 //! so the Media Foundation hardware encoder pipeline keeps working uninterrupted.
 
+pub mod virtual_display;
+
 #[cfg(windows)]
 mod win_impl {
+    use crate::virtual_display::VirtualDisplayGuard;
     use anyhow::{anyhow, Context, Result};
     use std::time::{Duration, Instant};
     use sw_proto::{
@@ -25,10 +28,10 @@ mod win_impl {
         core::Interface,
         Win32::{
             Devices::Display::{
-                SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_INTERNAL,
-                SDC_USE_DATABASE_CURRENT,
+                SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND,
+                SDC_TOPOLOGY_EXTERNAL, SDC_TOPOLOGY_INTERNAL,
             },
-            Foundation::{HMODULE, POINT},
+            Foundation::{HMODULE, LUID, POINT},
             Graphics::{
                 Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
                 Direct3D11::{
@@ -40,10 +43,10 @@ mod win_impl {
                 Dxgi::{
                     Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
-                    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
-                    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-                    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
-                    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+                    IDXGIOutputDuplication, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_ACCESS_LOST,
+                    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND,
+                    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
                     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
                     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
                 },
@@ -121,6 +124,7 @@ mod win_impl {
         dxgi_empty_timeouts: u32,
         consecutive_black_frames: u32,
         last_reprobe_at: Instant,
+        virtual_display: Option<VirtualDisplayGuard>,
         pub backend_name: &'static str,
     }
 
@@ -239,6 +243,7 @@ mod win_impl {
                         dxgi_empty_timeouts: 0,
                         consecutive_black_frames: 0,
                         last_reprobe_at: Instant::now(),
+                        virtual_display: None,
                         backend_name: "dxgi_duplication",
                     });
                 }
@@ -275,6 +280,7 @@ mod win_impl {
                 dxgi_empty_timeouts: 0,
                 consecutive_black_frames: 0,
                 last_reprobe_at: Instant::now(),
+                virtual_display: None,
                 backend_name: "gdi_gpu_fallback",
             };
             cap.ensure_copy_texture_dims(width, height)?;
@@ -378,6 +384,73 @@ mod win_impl {
             }
         }
 
+        /// Picks the strongest hardware GPU adapter LUID (skipping Microsoft Basic Render Driver)
+        /// so on-demand virtual displays bind directly to the real GPU for zero-copy DXGI + HW encode.
+        fn pick_best_hardware_gpu_luid() -> Option<LUID> {
+            unsafe {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+                let mut best: Option<(usize, usize, LUID)> = None;
+                let mut idx = 0u32;
+                loop {
+                    let adapter = match factory.EnumAdapters1(idx) {
+                        Ok(a) => a,
+                        Err(_) => break,
+                    };
+                    idx += 1;
+                    let Ok(desc) = adapter.GetDesc1() else {
+                        continue;
+                    };
+                    if (desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0 {
+                        continue;
+                    }
+                    let name = utf16z_to_string(&desc.Description);
+                    if name.contains("Basic Render Driver") {
+                        continue;
+                    }
+                    let cand = (desc.DedicatedVideoMemory, desc.SharedSystemMemory, desc.AdapterLuid);
+                    let better = match best {
+                        None => true,
+                        Some((best_ded, best_sh, _)) => {
+                            cand.0 > best_ded || (cand.0 == best_ded && cand.1 > best_sh)
+                        }
+                    };
+                    if better {
+                        best = Some(cand);
+                    }
+                }
+                best.map(|(_, _, luid)| luid)
+            }
+        }
+
+        /// Cycles Windows CCD topologies (`INTERNAL` -> `EXTERNAL` -> `EXTEND` -> `CLONE`) when 0
+        /// desktop outputs are attached (e.g. after UU 超级屏 detached and left physical screens disabled).
+        /// Returns `true` as soon as at least one attached DXGI output appears.
+        fn restore_physical_display_topology() -> bool {
+            let topologies = [
+                ("INTERNAL", SDC_TOPOLOGY_INTERNAL),
+                ("EXTERNAL", SDC_TOPOLOGY_EXTERNAL),
+                ("EXTEND", SDC_TOPOLOGY_EXTEND),
+                ("CLONE", SDC_TOPOLOGY_CLONE),
+            ];
+            for (label, flag) in topologies {
+                let rc = unsafe { SetDisplayConfig(None, None, SDC_APPLY | flag) };
+                if rc == 0 {
+                    std::thread::sleep(Duration::from_millis(150));
+                    if let Ok(found) = Self::collect_dxgi_outputs() {
+                        if !found.is_empty() {
+                            tracing::info!(
+                                topology = label,
+                                outputs = found.len(),
+                                "Restored Windows physical display topology via SetDisplayConfig"
+                            );
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+
         fn try_open_dxgi(
             target_output_index: u32,
         ) -> Result<(
@@ -390,20 +463,8 @@ mod win_impl {
         )> {
             let mut outputs = Self::collect_dxgi_outputs()?;
             if outputs.is_empty() {
-                // Emergency headless recovery: when a third-party virtual display (e.g. UU 超级屏)
-                // detached and left 0 active outputs on a laptop/desktop, ask Windows CCD to restore
-                // the built-in / last active display topology so capture can proceed cleanly!
                 tracing::warn!("0 attached desktop DXGI outputs detected; requesting Windows CCD to restore display topology");
-                unsafe {
-                    let r1 = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL);
-                    if r1 != 0 {
-                        let r2 = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
-                        if r2 != 0 {
-                            let _ = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_CLONE);
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(180));
+                let _ = Self::restore_physical_display_topology();
                 outputs = Self::collect_dxgi_outputs()?;
                 if outputs.is_empty() {
                     return Err(anyhow!("no attached desktop DXGI output found"));
@@ -555,6 +616,148 @@ mod win_impl {
                 return Ok(true);
             }
             Ok(false)
+        }
+
+        /// True when Windows currently has at least one desktop-attached DXGI output.
+        pub fn has_attached_dxgi_output(&self) -> bool {
+            Self::collect_dxgi_outputs()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        }
+
+        /// True when SilkWarp v5 has an active session-scoped SudoVDA virtual display plugged in.
+        pub fn virtual_display_active(&self) -> bool {
+            self.virtual_display.is_some()
+        }
+
+        /// Unplugs any session-scoped SudoVDA virtual display on client disconnect (zero ghost monitors!).
+        pub fn release_virtual_display(&mut self) {
+            if self.virtual_display.take().is_some() {
+                // Drop triggers IOCTL_REMOVE_VIRTUAL_DISPLAY + stops watchdog ping thread cleanly.
+                let _ = self.reinitialize(self.target_output_index);
+            }
+        }
+
+        /// Guarantees the remote host has at least one live, desktop-attached display for an incoming
+        /// (or mid-session headless) remote control session:
+        /// 1. If a real/existing attached DXGI output already exists -> refresh capture cleanly (never touches SudoVDA).
+        /// 2. If 0 outputs exist (lid-closed laptop / headless PC / UU 超级屏 detached) -> try Windows CCD topologies first.
+        /// 3. If still 0 outputs -> hot-plug a session-scoped SudoVDA virtual display bound to the hardware GPU,
+        ///    wait for Windows WDDM/DWM to attach it, and bind DXGI Desktop Duplication directly to it!
+        pub fn ensure_live_display_for_session(
+            &mut self,
+            output_index: u32,
+            desired_w: u32,
+            desired_h: u32,
+            desired_fps: u16,
+        ) {
+            if self.has_attached_dxgi_output() {
+                self.refresh_for_new_session(output_index);
+                return;
+            }
+
+            tracing::warn!(
+                desired_w,
+                desired_h,
+                desired_fps,
+                "Host has 0 attached desktop displays; attempting CCD physical topology + SudoVDA virtual display recovery"
+            );
+
+            if Self::restore_physical_display_topology() {
+                let _ = self.reinitialize(output_index);
+                return;
+            }
+
+            // Helper to wait for Windows WDDM + CCD to attach the newly plugged SudoVDA monitor.
+            let wait_for_attach = |cap: &DxgiCapture, max_steps: usize| -> bool {
+                for step in 0..max_steps {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if cap.has_attached_dxgi_output() {
+                        return true;
+                    }
+                    if step == 5 || step == 11 || step == 17 {
+                        unsafe {
+                            let _ = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND);
+                            let _ = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTERNAL);
+                        }
+                    }
+                }
+                false
+            };
+
+            let (target_w, target_h) = if desired_w >= 1280 && desired_h >= 720 {
+                (
+                    desired_w.clamp(1280, 3840) & !1,
+                    desired_h.clamp(720, 2160) & !1,
+                )
+            } else {
+                (1920, 1080)
+            };
+
+            let mut used_explicit_luid = false;
+            if self.virtual_display.is_none() {
+                let gpu_luid = Self::pick_best_hardware_gpu_luid();
+                used_explicit_luid = gpu_luid.is_some();
+                let activated = VirtualDisplayGuard::activate(target_w, target_h, desired_fps, gpu_luid)
+                    .or_else(|err| {
+                        if target_w > 1920 || target_h > 1080 {
+                            tracing::warn!(
+                                %err,
+                                target_w,
+                                target_h,
+                                "High-res SudoVDA activation failed; retrying at 1920x1080@60"
+                            );
+                            VirtualDisplayGuard::activate(1920, 1080, 60, gpu_luid)
+                        } else {
+                            Err(err)
+                        }
+                    });
+                match activated {
+                    Ok(guard) => {
+                        self.virtual_display = Some(guard);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            "On-demand SudoVDA virtual display unavailable on headless host; staying on fallback capture"
+                        );
+                        self.refresh_for_new_session(output_index);
+                        return;
+                    }
+                }
+            }
+
+            let mut attached = wait_for_attach(self, 20);
+            // Multi-GPU / Optimus safety net: if explicit dGPU LUID failed to attach an active desktop path,
+            // fall back once to Windows default WDDM adapter (render_adapter_luid = None) at 1920x1080@60!
+            if !attached && used_explicit_luid {
+                tracing::warn!("SudoVDA did not attach output on preferred GPU LUID; retrying on Windows default WDDM adapter");
+                self.virtual_display = None;
+                std::thread::sleep(Duration::from_millis(120));
+                if let Ok(guard) = VirtualDisplayGuard::activate(1920, 1080, 60, None) {
+                    self.virtual_display = Some(guard);
+                    attached = wait_for_attach(self, 20);
+                }
+            }
+
+            if attached {
+                // Give DWM a brief beat to create the desktop scanout surface before opening DuplicateOutput1.
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = self.reinitialize(0);
+                if self.backend_name != "dxgi_duplication" {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let _ = self.reinitialize(0);
+                }
+                tracing::info!(
+                    backend = self.backend_name,
+                    width = self.width,
+                    height = self.height,
+                    "Headless virtual display attached and capture bound successfully"
+                );
+            } else {
+                tracing::warn!("SudoVDA virtual display plugged in, but Windows did not attach a DXGI output in time");
+                self.refresh_for_new_session(output_index);
+            }
         }
 
         /// Called when a new remote client connects so stale boot-time display topology / resolution

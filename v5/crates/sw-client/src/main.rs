@@ -845,6 +845,7 @@ async fn main() -> Result<()> {
                         tracing::info!(
                             active = dl.active_index,
                             displays = display_count,
+                            details = ?dl.displays,
                             "Received host multi-monitor display list"
                         );
                     }

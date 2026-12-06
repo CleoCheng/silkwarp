@@ -427,23 +427,32 @@ async fn main() -> Result<()> {
             }
         };
 
-        // Wake sleeping display / virtual display immediately upon client connection & keep display awake!
+        let neg = session.negotiated.clone();
+        // Wake sleeping display / recover headless 0-monitor host (e.g. closed lid or UU 超级屏 detached)
+        // immediately upon client connection, plugging in a session-scoped SudoVDA virtual display if needed!
         #[cfg(windows)]
         {
             set_display_awake_guard(true);
             wake_remote_display(!args.no_input_inject);
         }
-        capture.refresh_for_new_session(args.monitor);
+        capture.ensure_live_display_for_session(args.monitor, width, height, neg.target_fps);
+        #[cfg(windows)]
+        if capture.virtual_display_active() {
+            wake_remote_display(!args.no_input_inject);
+        }
         let (nw, nh) = capture.dimensions();
         width = nw;
         height = nh;
         let mut encoder_dev_gen = capture.device_generation();
 
-        let neg = session.negotiated.clone();
         tracing::info!(
             peer = %session.peer_addr(),
             route = session.route_mode().label(),
             codec = neg.preferred_codec.name(),
+            width,
+            height,
+            backend = capture.backend_name,
+            virtual_display = capture.virtual_display_active(),
             fps = neg.target_fps,
             bitrate_kbps = neg.target_bitrate_kbps,
             cursor_channel = neg.supports_independent_cursor,
@@ -515,6 +524,9 @@ async fn main() -> Result<()> {
                 if let Some(t) = audio_task {
                     let _ = t.join();
                 }
+                #[cfg(windows)]
+                set_display_awake_guard(false);
+                capture.release_virtual_display();
                 if args.oneshot {
                     return Err(err);
                 }
@@ -802,7 +814,20 @@ async fn main() -> Result<()> {
             #[cfg(windows)]
             if capture.is_likely_black_screen() && last_black_wake.elapsed() >= Duration::from_secs(3) {
                 last_black_wake = Instant::now();
-                tracing::warn!(backend = capture.backend_name, "Sustained black/empty capture detected; waking remote display");
+                tracing::warn!(
+                    backend = capture.backend_name,
+                    attached = capture.has_attached_dxgi_output(),
+                    virtual_display = capture.virtual_display_active(),
+                    "Sustained black/empty capture detected; recovering remote display"
+                );
+                if !capture.has_attached_dxgi_output() {
+                    capture.ensure_live_display_for_session(
+                        u32::from(active_monitor_idx),
+                        width,
+                        height,
+                        neg.target_fps,
+                    );
+                }
                 wake_remote_display(!args.no_input_inject);
                 displays = capture.list_displays();
                 if displays.len() > 1 {
@@ -916,6 +941,7 @@ async fn main() -> Result<()> {
         }
         #[cfg(windows)]
         set_display_awake_guard(false);
+        capture.release_virtual_display();
         tracing::info!(frames_sent = frame_id.saturating_sub(1), "Client session ended");
         if args.oneshot {
             break;
