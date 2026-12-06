@@ -115,12 +115,16 @@ mod win_impl {
         backend: CaptureBackend,
         width: u32,
         height: u32,
+        monitor_left: i32,
+        monitor_top: i32,
         target_output_index: u32,
         device_generation: u64,
         copy_tex: Option<ID3D11Texture2D>,
         last_shape_id: u64,
         last_pos: POINT,
         last_visible: bool,
+        last_os_hcursor: isize,
+        last_os_cursor_poll: Instant,
         dxgi_empty_timeouts: u32,
         dxgi_reinit_no_frame: u32,
         dxgi_prefer_legacy_v1: bool,
@@ -219,10 +223,12 @@ mod win_impl {
 
             // Try multi-adapter DXGI Desktop Duplication first (with Primary display sorted to index 0).
             match Self::try_open_dxgi(output_index, false) {
-                Ok((device, context, duplication, width, height, desc_label)) => {
+                Ok((device, context, duplication, width, height, left, top, desc_label)) => {
                     tracing::info!(
                         width,
                         height,
+                        left,
+                        top,
                         output_index,
                         display = %desc_label,
                         backend = "dxgi_duplication",
@@ -238,12 +244,16 @@ mod win_impl {
                         },
                         width,
                         height,
+                        monitor_left: left,
+                        monitor_top: top,
                         target_output_index: output_index,
                         device_generation: 1,
                         copy_tex: None,
                         last_shape_id: 0,
                         last_pos: POINT { x: 0, y: 0 },
                         last_visible: false,
+                        last_os_hcursor: 0,
+                        last_os_cursor_poll: Instant::now() - Duration::from_secs(1),
                         dxgi_empty_timeouts: 0,
                         dxgi_reinit_no_frame: 0,
                         dxgi_prefer_legacy_v1: false,
@@ -279,12 +289,16 @@ mod win_impl {
                 },
                 width,
                 height,
+                monitor_left: 0,
+                monitor_top: 0,
                 target_output_index: output_index,
                 device_generation: 1,
                 copy_tex: None,
                 last_shape_id: 0,
                 last_pos: POINT { x: 0, y: 0 },
                 last_visible: false,
+                last_os_hcursor: 0,
+                last_os_cursor_poll: Instant::now() - Duration::from_secs(1),
                 dxgi_empty_timeouts: 0,
                 dxgi_reinit_no_frame: 0,
                 dxgi_prefer_legacy_v1: false,
@@ -463,6 +477,7 @@ mod win_impl {
             false
         }
 
+        #[allow(clippy::type_complexity)]
         fn try_open_dxgi(
             target_output_index: u32,
             prefer_legacy_v1: bool,
@@ -472,6 +487,8 @@ mod win_impl {
             IDXGIOutputDuplication,
             u32,
             u32,
+            i32,
+            i32,
             String,
         )> {
             let mut outputs = Self::collect_dxgi_outputs()?;
@@ -526,7 +543,16 @@ mod win_impl {
                             "{} [{}] {}x{} primary={}",
                             cand.device_name, cand.adapter_name, cand.width, cand.height, cand.is_primary
                         );
-                        return Ok((device, context, dupl, cand.width, cand.height, label));
+                        return Ok((
+                            device,
+                            context,
+                            dupl,
+                            cand.width,
+                            cand.height,
+                            cand.left,
+                            cand.top,
+                            label,
+                        ));
                     }
                     Err(e) => {
                         tracing::debug!(
@@ -559,6 +585,11 @@ mod win_impl {
 
         pub fn dimensions(&self) -> (u32, u32) {
             (self.width, self.height)
+        }
+
+        /// Active captured monitor desktop rectangle `(left, top, width, height)` in virtual screen pixels.
+        pub fn active_monitor_rect(&self) -> (i32, i32, u32, u32) {
+            (self.monitor_left, self.monitor_top, self.width, self.height)
         }
 
         /// Monotonically increments whenever the underlying D3D11 device or capture backend is recreated
@@ -602,6 +633,8 @@ mod win_impl {
                 };
                 self.width = live_w;
                 self.height = live_h;
+                self.monitor_left = 0;
+                self.monitor_top = 0;
                 self.copy_tex = None;
                 self.ensure_copy_texture_dims(live_w, live_h)?;
                 self.backend_name = "gdi_gpu_fallback";
@@ -664,7 +697,7 @@ mod win_impl {
                 .unwrap_or(false);
 
             if !in_cooldown {
-                if let Ok((device, context, duplication, width, height, desc_label)) =
+                if let Ok((device, context, duplication, width, height, left, top, desc_label)) =
                     Self::try_open_dxgi(output_index, self.dxgi_prefer_legacy_v1)
                 {
                     self.device = device;
@@ -676,6 +709,8 @@ mod win_impl {
                     };
                     self.width = width;
                     self.height = height;
+                    self.monitor_left = left;
+                    self.monitor_top = top;
                     self.copy_tex = None;
                     self.device_generation = self.device_generation.wrapping_add(1);
                     self.consecutive_black_frames = 0;
@@ -914,7 +949,7 @@ mod win_impl {
             if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
                 duplication.take();
             }
-            if let Ok((device, context, duplication, width, height, desc_label)) =
+            if let Ok((device, context, duplication, width, height, left, top, desc_label)) =
                 Self::try_open_dxgi(target_index, self.dxgi_prefer_legacy_v1)
             {
                 self.device = device;
@@ -926,6 +961,8 @@ mod win_impl {
                 };
                 self.width = width;
                 self.height = height;
+                self.monitor_left = left;
+                self.monitor_top = top;
                 self.target_output_index = target_index;
                 self.copy_tex = None;
                 self.device_generation = self.device_generation.wrapping_add(1);
@@ -1023,6 +1060,54 @@ mod win_impl {
             })
         }
 
+        /// Polls Win32 `GetCursorInfo` as a hybrid fallback when DXGI Desktop Duplication on an Indirect
+        /// Virtual Display (e.g. `GameViewer` / `SudoVDA` / Intel Iris Xe) leaves `LastMouseUpdateTime == 0`.
+        fn poll_os_cursor_hybrid(&mut self, force_initial: bool) -> (Option<CursorShape>, Option<CursorState>) {
+            if !force_initial && self.last_os_cursor_poll.elapsed() < Duration::from_millis(16) {
+                return (None, None);
+            }
+            self.last_os_cursor_poll = Instant::now();
+            unsafe {
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetCursorInfo(&mut ci).is_err() {
+                    return (None, None);
+                }
+                let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
+                let hcur_val = ci.hCursor.0 as isize;
+                let mut shape_out = None;
+                if visible && hcur_val != 0 && (hcur_val != self.last_os_hcursor || self.last_shape_id == 0) {
+                    if let Some(shape) = extract_hcursor_shape(ci.hCursor) {
+                        self.last_os_hcursor = hcur_val;
+                        self.last_shape_id = shape.shape_id;
+                        shape_out = Some(shape);
+                    }
+                }
+                let moved = ci.ptScreenPos.x != self.last_pos.x
+                    || ci.ptScreenPos.y != self.last_pos.y
+                    || visible != self.last_visible
+                    || shape_out.is_some()
+                    || force_initial;
+                if moved {
+                    self.last_pos = ci.ptScreenPos;
+                    self.last_visible = visible;
+                    let rel_x = ci.ptScreenPos.x - self.monitor_left;
+                    let rel_y = ci.ptScreenPos.y - self.monitor_top;
+                    let st = CursorState {
+                        shape_id: self.last_shape_id,
+                        x: rel_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        y: rel_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        visible,
+                    };
+                    (shape_out, Some(st))
+                } else {
+                    (shape_out, None)
+                }
+            }
+        }
+
         fn capture_next_dxgi(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -1055,6 +1140,18 @@ mod win_impl {
                                 return Ok(Some(seeded));
                             }
                         }
+                    }
+                    // Even on static frames / virtual displays where DXGI doesn't emit mouse updates,
+                    // keep cursor shape & position responsive via Win32 GetCursorInfo!
+                    let (os_shape, os_state) = self.poll_os_cursor_hybrid(self.last_shape_id == 0);
+                    if os_shape.is_some() || os_state.is_some() {
+                        return Ok(Some(CapturedFrame {
+                            texture: None,
+                            width: self.width,
+                            height: self.height,
+                            cursor_shape: os_shape,
+                            cursor_state: os_state,
+                        }));
                     }
                     return Ok(None);
                 }
@@ -1166,6 +1263,16 @@ mod win_impl {
                     y: self.last_pos.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                     visible: self.last_visible,
                 });
+            } else {
+                // Indirect virtual displays (GameViewer / SudoVDA / iGPU) often leave LastMouseUpdateTime == 0;
+                // fall back smoothly to Win32 GetCursorInfo so cursor shapes (I-beam/Hand/Resize) always sync!
+                let (os_shape, os_state) = self.poll_os_cursor_hybrid(self.last_shape_id == 0);
+                if cursor_shape.is_none() {
+                    cursor_shape = os_shape;
+                }
+                if cursor_state.is_none() {
+                    cursor_state = os_state;
+                }
             }
 
             let mut out_tex = None;

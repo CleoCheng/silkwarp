@@ -79,6 +79,7 @@ struct NativeRuntimeInfo {
     os: String,
     arch: String,
     host_running: bool,
+    host_elevated: bool,
     host_bind: String,
     native_binaries_ready: bool,
     suggested_api_url: String,
@@ -527,6 +528,93 @@ fn is_newer_version(candidate: &str, current: &str) -> bool {
     parse_version_tuple(candidate) > parse_version_tuple(current)
 }
 
+#[cfg(windows)]
+fn is_process_elevated() -> bool {
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION_CLASS: u32 = 20;
+    #[repr(C)]
+    struct TokenElevation {
+        token_is_elevated: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(h: isize) -> i32;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(proc_h: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut core::ffi::c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token == 0 {
+            return false;
+        }
+        let mut elev = TokenElevation { token_is_elevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION_CLASS,
+            (&mut elev as *mut TokenElevation).cast(),
+            std::mem::size_of::<TokenElevation>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elev.token_is_elevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+fn is_process_elevated() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn relaunch_self_elevated() -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let res = unsafe {
+        ShellExecuteW(
+            0,
+            verb.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if res > 32 {
+        Ok(())
+    } else {
+        Err("管理员权限授权已取消或失败，请点击 Windows UAC 弹窗中的「是」".to_string())
+    }
+}
+
+#[cfg(not(windows))]
+fn relaunch_self_elevated() -> Result<(), String> {
+    Err("当前平台无需 Windows 管理员提权".to_string())
+}
+
 #[tauri::command]
 fn v5_get_runtime_info(state: State<'_, NativeAppState>) -> NativeRuntimeInfo {
     let mut guard = state.host_child.lock().unwrap();
@@ -547,6 +635,7 @@ fn v5_get_runtime_info(state: State<'_, NativeAppState>) -> NativeRuntimeInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         host_running: running,
+        host_elevated: is_process_elevated(),
         host_bind: if bind.is_empty() {
             format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}")
         } else {
@@ -558,6 +647,21 @@ fn v5_get_runtime_info(state: State<'_, NativeAppState>) -> NativeRuntimeInfo {
         legacy_apollo_running: is_legacy_apollo_running(),
         session: sess,
     }
+}
+
+#[tauri::command]
+fn v5_restart_elevated(app: tauri::AppHandle, state: State<'_, NativeAppState>) -> Result<String, String> {
+    if is_process_elevated() {
+        return Ok("当前已处于管理员权限受控模式，可直接操作管理员窗口与任务管理器".to_string());
+    }
+    stop_managed_host(&state);
+    relaunch_self_elevated()?;
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        handle.exit(0);
+    });
+    Ok("正在以管理员权限重启 SilkWarp v5 受控内核...".to_string())
 }
 
 #[tauri::command]
@@ -1492,11 +1596,23 @@ pub fn run() {
                 ensure_host_running_default(&st);
             }
             let show_item = MenuItem::with_id(app, "show", "打开 SilkWarp v5", true, None::<&str>)?;
+            let elevate_label = if is_process_elevated() {
+                "✓ 已启用管理员权限受控"
+            } else {
+                "以管理员权限重启受控（支持操作管理员窗口）"
+            };
+            let elevate_item = MenuItem::with_id(
+                app,
+                "elevate",
+                elevate_label,
+                !is_process_elevated(),
+                None::<&str>,
+            )?;
             let stop_host_item =
                 MenuItem::with_id(app, "stop_host", "停止后台本机受控", true, None::<&str>)?;
             let quit_item =
                 MenuItem::with_id(app, "quit", "完全退出 SilkWarp v5", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &stop_host_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &elevate_item, &stop_host_item, &quit_item])?;
 
             let mut tray = TrayIconBuilder::with_id("silkwarp-v5-tray")
                 .menu(&menu)
@@ -1508,6 +1624,17 @@ pub fn run() {
                             let _ = w.show();
                             let _ = w.unminimize();
                             let _ = w.set_focus();
+                        }
+                    }
+                    "elevate" => {
+                        if !is_process_elevated() {
+                            let st = app.state::<NativeAppState>();
+                            stop_managed_host(&st);
+                            if relaunch_self_elevated().is_ok() {
+                                app.exit(0);
+                            } else {
+                                ensure_host_running_default(&st);
+                            }
                         }
                     }
                     "stop_host" => {
@@ -1551,6 +1678,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             v5_get_runtime_info,
+            v5_restart_elevated,
             v5_set_auto_update,
             v5_stop_legacy_apollo,
             v5_login,

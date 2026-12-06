@@ -211,9 +211,49 @@ async fn main() -> Result<()> {
     let mut telemetry = ReceiverTelemetry::new();
     let mut rx_buf = vec![0u8; 65536];
 
-    // Flush any packets that queued during GUI window / D3D11 / decoder init (~300-800ms)
-    // and request an immediate fresh IDR + cursor shape so the first frame paints in ~35ms with zero fake loss!
-    while session.try_recv_packet(&mut rx_buf).is_some() {}
+    // Flush stale VideoShard/AudioFrame packets that queued during GUI window / D3D11 / decoder init (~300-800ms),
+    // while preserving initial DisplayList & CursorShape/CursorState metadata!
+    let mut initial_display_list: Option<DisplayListPacket> = None;
+    while let Some((hdr, body)) = session.try_recv_packet(&mut rx_buf) {
+        match hdr.kind {
+            PacketKind::DisplayList => {
+                if let Ok(dl) = DisplayListPacket::decode(&body) {
+                    initial_display_list = Some(dl);
+                }
+            }
+            PacketKind::CursorShape => {
+                if let Ok(shape) = CursorShape::decode(&body) {
+                    if let Some(v) = viewer.as_ref() {
+                        v.update_cursor_shape(&shape);
+                    }
+                }
+            }
+            PacketKind::CursorState => {
+                if let Ok(cs) = CursorState::decode(&body) {
+                    if let Some(v) = viewer.as_ref() {
+                        v.update_cursor_state(cs.shape_id, cs.visible);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut initial_display_count: usize = 0;
+    if let Some(dl) = initial_display_list {
+        initial_display_count = dl.displays.len();
+        let uipi = dl.displays.iter().any(|d| d.name.contains("[UIPI]"));
+        tracing::info!(
+            active = dl.active_index,
+            displays = dl.displays.len(),
+            details = ?dl.displays,
+            "Received initial host multi-monitor display list"
+        );
+        if uipi {
+            if let Some(v) = viewer.as_mut() {
+                v.show_hud_toast("⚠ 远端前景窗口为管理员权限，请在被控端开启「管理员权限受控」");
+            }
+        }
+    }
     {
         let init_rc = ControlReconfig {
             target_bitrate_kbps: 0,
@@ -254,7 +294,7 @@ async fn main() -> Result<()> {
     let mut pending_pli = false;
     let mut decoded_frames: u64 = 0;
     let mut audio_frames_rx: u64 = 0;
-    let mut display_count: usize = 0;
+    let mut display_count: usize = initial_display_count;
     let mut cursor_separated_frames: u64 = 0;
     let mut cursor_shapes_received: u64 = 0;
     let mut cursor_states_received: u64 = 0;
@@ -842,12 +882,18 @@ async fn main() -> Result<()> {
                 PacketKind::DisplayList => {
                     if let Ok(dl) = DisplayListPacket::decode(&body) {
                         display_count = dl.displays.len();
+                        let uipi = dl.displays.iter().any(|d| d.name.contains("[UIPI]"));
                         tracing::info!(
                             active = dl.active_index,
                             displays = display_count,
                             details = ?dl.displays,
                             "Received host multi-monitor display list"
                         );
+                        if uipi {
+                            if let Some(v) = viewer.as_mut() {
+                                v.show_hud_toast("⚠ 远端前景窗口为管理员权限，请在被控端开启「管理员权限受控」");
+                            }
+                        }
                     }
                 }
                 PacketKind::CursorShape => {

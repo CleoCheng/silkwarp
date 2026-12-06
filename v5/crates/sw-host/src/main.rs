@@ -11,7 +11,7 @@
 use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sw_audio_win::{get_host_master_mute, set_host_master_mute, WasapiLoopbackCapture};
@@ -22,8 +22,8 @@ use sw_proto::{
     cursor::CursorShapeCache,
     frame_flags,
     relay::{hash_auth_secret, hash_host_id, RelayMessage},
-    ClipboardTextPacket, ControlReconfig, DisplayListPacket, FeedbackReport, InputEvent,
-    PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
+    ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, FeedbackReport,
+    InputEvent, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
     accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us, HostRelayConfig,
@@ -81,26 +81,205 @@ enum HostControlMsg {
 }
 
 #[cfg(windows)]
-fn inject_win_input(ev: InputEvent) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-        KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT,
+static ACTIVE_MON_LEFT: AtomicI32 = AtomicI32::new(0);
+#[cfg(windows)]
+static ACTIVE_MON_TOP: AtomicI32 = AtomicI32::new(0);
+#[cfg(windows)]
+static ACTIVE_MON_W: AtomicU32 = AtomicU32::new(1920);
+#[cfg(windows)]
+static ACTIVE_MON_H: AtomicU32 = AtomicU32::new(1080);
+#[cfg(windows)]
+static INPUT_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static INPUT_LAST_ERR: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static HOST_ELEVATED_CACHE: AtomicBool = AtomicBool::new(false);
+
+#[cfg(windows)]
+fn sync_active_monitor_rect(rect: (i32, i32, u32, u32)) {
+    ACTIVE_MON_LEFT.store(rect.0, Ordering::Relaxed);
+    ACTIVE_MON_TOP.store(rect.1, Ordering::Relaxed);
+    ACTIVE_MON_W.store(rect.2.max(1), Ordering::Relaxed);
+    ACTIVE_MON_H.store(rect.3.max(1), Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn query_token_elevated(proc_handle: windows::Win32::Foundation::HANDLE) -> Option<bool> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY},
+        System::Threading::OpenProcessToken,
     };
-    let input = match ev {
-        InputEvent::MouseMoveAbs { x, y } => INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: i32::from(x),
-                    dy: i32::from(y),
-                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
-                    ..Default::default()
-                },
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(proc_handle, TOKEN_QUERY, &mut token).is_err() {
+            return None;
+        }
+        let mut elev = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+        .is_ok();
+        let _ = CloseHandle(token);
+        if ok {
+            Some(elev.TokenIsElevated != 0)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_current_process_elevated() -> bool {
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe { query_token_elevated(GetCurrentProcess()).unwrap_or(false) }
+}
+
+/// Detects whether the current foreground window belongs to a higher-privilege (Administrator / SYSTEM)
+/// process, which causes Windows UIPI to silently block non-elevated `SendInput()` calls.
+#[cfg(windows)]
+fn is_foreground_window_elevated() -> bool {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(hproc) => {
+                let elev = query_token_elevated(hproc).unwrap_or(true);
+                let _ = CloseHandle(hproc);
+                elev
+            }
+            // ERROR_ACCESS_DENIED opening a foreground process from medium integrity indicates
+            // a higher-privilege / protected / SYSTEM window (e.g. UU 远程, Taskmgr, UAC).
+            Err(_) => true,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn current_input_status_tag() -> Option<String> {
+    let host_elev = HOST_ELEVATED_CACHE.load(Ordering::Relaxed);
+    if !host_elev && is_foreground_window_elevated() {
+        return Some(" [UIPI]".to_string());
+    }
+    let fails = INPUT_FAIL_COUNT.load(Ordering::Relaxed);
+    if fails > 0 {
+        let err = INPUT_LAST_ERR.load(Ordering::Relaxed);
+        return Some(format!(" [inE{err}]"));
+    }
+    if host_elev {
+        return Some(" [adm]".to_string());
+    }
+    None
+}
+
+#[cfg(windows)]
+fn decorate_displays_with_input_status(displays: &mut [DisplayInfo]) {
+    let Some(tag) = current_input_status_tag() else {
+        return;
+    };
+    if let Some(first) = displays.first_mut() {
+        if !first.name.contains(tag.trim()) {
+            let max_base = 64usize.saturating_sub(tag.len());
+            if first.name.len() > max_base {
+                let mut cut = max_base;
+                while cut > 0 && !first.name.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                first.name.truncate(cut);
+            }
+            first.name.push_str(&tag);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn inject_win_input(ev: InputEvent) {
+    use windows::Win32::{
+        Foundation::{GetLastError, POINT},
+        UI::{
+            Input::KeyboardAndMouse::{
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
+                MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+                MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+                MOUSEEVENTF_WHEEL, MOUSEINPUT,
+            },
+            WindowsAndMessaging::{
+                GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
             },
         },
+    };
+    let mut target_pixel: Option<(i32, i32)> = None;
+    let input = match ev {
+        InputEvent::MouseMoveAbs { x, y } => {
+            // Map normalized (0..=65535) onto the exact captured monitor rectangle, then into
+            // Windows Virtual Desktop coordinates so multi-monitor & virtual display clicks hit pixel-exact!
+            let mon_l = ACTIVE_MON_LEFT.load(Ordering::Relaxed);
+            let mon_t = ACTIVE_MON_TOP.load(Ordering::Relaxed);
+            let mon_w = ACTIVE_MON_W.load(Ordering::Relaxed).max(1) as f64;
+            let mon_h = ACTIVE_MON_H.load(Ordering::Relaxed).max(1) as f64;
+            let px = mon_l + ((f64::from(x) / 65535.0) * (mon_w - 1.0)).round() as i32;
+            let py = mon_t + ((f64::from(y) / 65535.0) * (mon_h - 1.0)).round() as i32;
+            target_pixel = Some((px, py));
+
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let (dx, dy, flags) = if vw > 1 && vh > 1 {
+                let norm_x = (((f64::from(px - vx) + 0.5) * 65535.0) / f64::from(vw))
+                    .clamp(0.0, 65535.0)
+                    .round() as i32;
+                let norm_y = (((f64::from(py - vy) + 0.5) * 65535.0) / f64::from(vh))
+                    .clamp(0.0, 65535.0)
+                    .round() as i32;
+                (
+                    norm_x,
+                    norm_y,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )
+            } else {
+                (
+                    i32::from(x),
+                    i32::from(y),
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
+                )
+            };
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        dwFlags: flags,
+                        ..Default::default()
+                    },
+                },
+            }
+        }
         InputEvent::MouseMoveRel { dx, dy } => INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -174,7 +353,21 @@ fn inject_win_input(ev: InputEvent) {
         }
     };
     unsafe {
-        let _ = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent == 0 {
+            let err = GetLastError().0;
+            INPUT_LAST_ERR.store(err, Ordering::Relaxed);
+            INPUT_FAIL_COUNT.fetch_add(1, Ordering::Relaxed);
+        } else if let Some((px, py)) = target_pixel {
+            // Secondary pixel-exact placement sync for multi-DPI / virtual display coordinate quirks
+            // (still strictly subject to Windows UIPI).
+            let mut cur = POINT::default();
+            if GetCursorPos(&mut cur).is_ok()
+                && ((cur.x - px).abs() > 8 || (cur.y - py).abs() > 8)
+            {
+                let _ = SetCursorPos(px, py);
+            }
+        }
     }
 }
 
@@ -317,7 +510,10 @@ fn enable_high_res_timer() {
 #[tokio::main]
 async fn main() -> Result<()> {
     #[cfg(windows)]
-    enable_high_res_timer();
+    {
+        enable_high_res_timer();
+        HOST_ELEVATED_CACHE.store(is_current_process_elevated(), Ordering::Relaxed);
+    }
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -459,6 +655,12 @@ async fn main() -> Result<()> {
         let (nw, nh) = capture.dimensions();
         width = nw;
         height = nh;
+        #[cfg(windows)]
+        {
+            sync_active_monitor_rect(capture.active_monitor_rect());
+            INPUT_FAIL_COUNT.store(0, Ordering::Relaxed);
+            INPUT_LAST_ERR.store(0, Ordering::Relaxed);
+        }
         let mut encoder_dev_gen = capture.device_generation();
 
         tracing::info!(
@@ -483,7 +685,13 @@ async fn main() -> Result<()> {
 
         // Send initial host display list for multi-monitor switcher on Win/macOS/Android/HarmonyOS
         let mut displays = capture.list_displays();
+        #[cfg(windows)]
+        decorate_displays_with_input_status(&mut displays);
         let mut active_monitor_idx = args.monitor as u8;
+        #[cfg(windows)]
+        let mut last_input_status_tag = current_input_status_tag();
+        #[cfg(windows)]
+        let mut last_input_status_check = Instant::now();
         {
             let pkt = DisplayListPacket {
                 active_index: active_monitor_idx,
@@ -654,6 +862,23 @@ async fn main() -> Result<()> {
                 last_display_keepawake = Instant::now();
                 set_display_awake_guard(true);
             }
+            #[cfg(windows)]
+            if last_input_status_check.elapsed() >= Duration::from_millis(500) {
+                last_input_status_check = Instant::now();
+                let cur_tag = current_input_status_tag();
+                if cur_tag != last_input_status_tag {
+                    last_input_status_tag = cur_tag;
+                    displays = capture.list_displays();
+                    decorate_displays_with_input_status(&mut displays);
+                    let pkt = DisplayListPacket {
+                        active_index: active_monitor_idx,
+                        displays: displays.clone(),
+                    };
+                    let mut dl_buf = Vec::new();
+                    pkt.encode(&mut dl_buf);
+                    let _ = session.send_packet(PacketKind::DisplayList, 0, &dl_buf).await;
+                }
+            }
             if last_clipboard_poll.elapsed() >= Duration::from_millis(450) {
                 last_clipboard_poll = Instant::now();
                 if let Some(cp) = clipboard_sync.poll_local_change() {
@@ -717,6 +942,8 @@ async fn main() -> Result<()> {
                             && capture.switch_monitor(u32::from(rc.monitor_index)).unwrap_or(false)
                         {
                             active_monitor_idx = rc.monitor_index;
+                            #[cfg(windows)]
+                            sync_active_monitor_rect(capture.active_monitor_rect());
                             next_force_idr = true;
                             tracing::info!(monitor = active_monitor_idx, "Switched active host monitor live");
                         }
@@ -746,6 +973,8 @@ async fn main() -> Result<()> {
                                     let next_mon = (active_monitor_idx + 1) % (displays.len() as u8);
                                     if capture.switch_monitor(u32::from(next_mon)).unwrap_or(false) {
                                         active_monitor_idx = next_mon;
+                                        #[cfg(windows)]
+                                        sync_active_monitor_rect(capture.active_monitor_rect());
                                         next_force_idr = true;
                                     }
                                 }
@@ -807,10 +1036,14 @@ async fn main() -> Result<()> {
                         encoder = rebuilt;
                         width = live_w;
                         height = live_h;
+                        #[cfg(windows)]
+                        sync_active_monitor_rect(capture.active_monitor_rect());
                         encoder_dev_gen = live_gen;
                         consecutive_encode_errors = 0;
                         next_force_idr = true;
                         displays = capture.list_displays();
+                        #[cfg(windows)]
+                        decorate_displays_with_input_status(&mut displays);
                         let pkt = DisplayListPacket {
                             active_index: active_monitor_idx,
                             displays: displays.clone(),

@@ -40,6 +40,7 @@ import {
   loginControlPlane,
   logoutControlPlane,
   NativeRuntimeInfo,
+  restartElevatedHost,
   sendControlPlaneHeartbeat,
   setAutoUpdateEnabled,
   startNativeHost,
@@ -275,6 +276,17 @@ export default function App() {
       const refreshed = await getRuntimeInfo();
       setRuntime(refreshed);
     } catch (err) {
+      setBannerMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRestartElevated = async () => {
+    try {
+      const msg = await restartElevatedHost();
+      setBannerKind('ok');
+      setBannerMsg(msg);
+    } catch (err) {
+      setBannerKind('err');
       setBannerMsg(err instanceof Error ? err.message : String(err));
     }
   };
@@ -881,7 +893,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.10'}
+                v{runtime?.appVersion || '5.0.0-beta.11'}
               </span>
               <button
                 type="button"
@@ -998,7 +1010,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.10'}
+                v{runtime?.appVersion || '5.0.0-beta.11'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1425,6 +1437,42 @@ export default function App() {
                 {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
               </button>
             </header>
+
+            {runtime?.os === 'windows' && (
+              <div
+                className="sw-quick-bar"
+                style={{
+                  borderColor: runtime.hostElevated
+                    ? 'rgba(16, 185, 129, 0.35)'
+                    : 'rgba(56, 189, 248, 0.32)',
+                  background: runtime.hostElevated
+                    ? 'rgba(16, 185, 129, 0.08)'
+                    : 'rgba(56, 189, 248, 0.08)',
+                  justifyContent: 'space-between',
+                }}
+              >
+                <span
+                  style={{
+                    fontSize: 12.5,
+                    color: runtime.hostElevated ? '#6ee7b7' : '#bae6fd',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <Shield size={15} />
+                  {runtime.hostElevated
+                    ? '当前已以管理员权限运行受控内核 — 支持远程操控任务管理器、UU 远程及所有管理员权限窗口。'
+                    : '当前为标准用户权限受控：若远端打开了管理员权限窗口（如 UU 远程、任务管理器、安装程序），Windows UIPI 会拦截鼠标点击。'}
+                </span>
+                {!runtime.hostElevated && (
+                  <button type="button" className="sw-btn-primary" onClick={handleRestartElevated}>
+                    <Shield size={14} />
+                    管理员权限受控
+                  </button>
+                )}
+              </div>
+            )}
 
             {runtime?.legacyApolloRunning && (
               <div

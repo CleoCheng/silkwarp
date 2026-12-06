@@ -18,6 +18,7 @@ export interface NativeRuntimeInfo {
   os: string;
   arch: string;
   hostRunning: boolean;
+  hostElevated: boolean;
   hostBind: string;
   nativeBinariesReady: boolean;
   suggestedApiUrl: string;
@@ -126,10 +127,11 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : EMPTY_SESSION;
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.10',
+    appVersion: '5.0.0-beta.11',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
+    hostElevated: false,
     hostBind: '0.0.0.0:19850',
     nativeBinariesReady: true,
     suggestedApiUrl: session.apiUrl,
@@ -350,6 +352,13 @@ export async function stopLegacyApollo(): Promise<string> {
   return '已停止旧版 Apollo 进程';
 }
 
+export async function restartElevatedHost(): Promise<string> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<string>('v5_restart_elevated');
+  }
+  return 'Web 预览模式不支持管理员提权重启';
+}
+
 export async function setAutoUpdateEnabled(enabled: boolean): Promise<boolean> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<boolean>('v5_set_auto_update', { enabled });
@@ -368,8 +377,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.10',
-    latestVersion: '5.0.0-beta.10',
+    currentVersion: '5.0.0-beta.11',
+    latestVersion: '5.0.0-beta.11',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',
