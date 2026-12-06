@@ -245,6 +245,9 @@ async fn main() -> Result<()> {
     let mut reconnect_rx: Option<std::sync::mpsc::Receiver<Result<sw_transport::EncryptedUdpSession>>> = None;
     let mut last_reconnect_attempt = Instant::now() - Duration::from_secs(10);
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
+    let mut stream_w: u16 = neg.max_width;
+    let mut stream_h: u16 = neg.max_height;
+    let mut wake_toast_shown = false;
     let mut host_muted = false;
     let mut window_frames_in_period: u64 = 0;
     let mut acked_frame_id: u32 = 0;
@@ -543,6 +546,33 @@ async fn main() -> Result<()> {
                 }
             }
 
+            // First-frame wake guard: if connected cleanly yet 0 frames decoded after 1.6s (remote display waking up /
+            // UU 超级屏 switching), show reassuring HUD status & re-request IDR every 1s until first frame arrives!
+            if decoded_frames == 0
+                && reconnect_rx.is_none()
+                && started.elapsed() >= Duration::from_millis(1600)
+                && last_pli_sent.elapsed() >= Duration::from_millis(1000)
+            {
+                last_pli_sent = Instant::now();
+                if !wake_toast_shown {
+                    wake_toast_shown = true;
+                    if let Some(v) = viewer.as_mut() {
+                        v.show_hud_toast("正在唤醒远程屏幕，请稍候...");
+                    }
+                }
+                let rc = ControlReconfig {
+                    target_bitrate_kbps: 0,
+                    target_fps: 0,
+                    force_keyframe: true,
+                    request_cursor_shape: true,
+                    monitor_index: 0xFF,
+                    host_mute_mode: 0,
+                };
+                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                rc.encode(&mut pli_buf);
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+            }
+
             // Video-stall watchdog: even if Pong still arrives, recover frozen frames via instant PLI + decoder flush
             if decoded_frames > 0
                 && reconnect_rx.is_none()
@@ -647,8 +677,8 @@ async fn main() -> Result<()> {
                 v.set_title(&format!(
                     "SilkWarp v5 | {} {}x{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
                     route_cn,
-                    neg.max_width,
-                    neg.max_height,
+                    stream_w,
+                    stream_h,
                     fps_recent,
                     current_rx_kbps as f64 / 1000.0,
                     rtt_ms
@@ -704,6 +734,34 @@ async fn main() -> Result<()> {
                                     continue;
                                 }
                             }
+                            // Live mid-session resolution switch (e.g. remote host toggled UU 超级屏 or changed monitor mode!):
+                            // seamlessly rebuild MF hardware decoder at the new resolution with zero disconnect!
+                            if frame.width >= 64
+                                && frame.height >= 64
+                                && (frame.width != stream_w || frame.height != stream_h)
+                            {
+                                tracing::info!(
+                                    old_w = stream_w,
+                                    old_h = stream_h,
+                                    new_w = frame.width,
+                                    new_h = frame.height,
+                                    "Remote host resolution changed mid-session; rebuilding hardware decoder live"
+                                );
+                                if let Ok(rebuilt) = MfHardwareDecoder::new(
+                                    viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                    neg.preferred_codec,
+                                    u32::from(frame.width),
+                                    u32::from(frame.height),
+                                ) {
+                                    decoder = rebuilt;
+                                    stream_w = frame.width;
+                                    stream_h = frame.height;
+                                    consecutive_decode_errors = 0;
+                                    if let Some(v) = viewer.as_mut() {
+                                        v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
+                                    }
+                                }
+                            }
                             let dec_t0 = Instant::now();
                             match decoder.decode(&frame.bytes) {
                                 Ok(nv12_frames) => {
@@ -732,8 +790,8 @@ async fn main() -> Result<()> {
                                         if let Ok(rebuilt) = MfHardwareDecoder::new(
                                             viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
                                             neg.preferred_codec,
-                                            u32::from(neg.max_width),
-                                            u32::from(neg.max_height),
+                                            u32::from(stream_w),
+                                            u32::from(stream_h),
                                         ) {
                                             decoder = rebuilt;
                                             consecutive_decode_errors = 0;

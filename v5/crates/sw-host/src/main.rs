@@ -242,6 +242,54 @@ fn execute_system_action(action: RemoteSystemAction, host_muted: &mut bool) {
 }
 
 #[cfg(windows)]
+fn set_display_awake_guard(active: bool) {
+    use windows::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+    unsafe {
+        if active {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        } else {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+/// Actively wakes sleeping displays, DPMS-off monitors, and virtual display pipelines (e.g. UU 超级屏 /
+/// closed-lid laptops) so DWM immediately renders a live desktop instead of a black screen.
+#[cfg(windows)]
+fn wake_remote_display(allow_input_nudge: bool) {
+    use windows::Win32::{
+        Foundation::{LPARAM, WPARAM},
+        Graphics::Gdi::InvalidateRect,
+        System::Power::{SetThreadExecutionState, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED},
+        UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, WM_SYSCOMMAND,
+        },
+    };
+    unsafe {
+        let _ = SetThreadExecutionState(ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        let mut res: usize = 0;
+        // SC_MONITORPOWER with lParam = -1 powers ON sleeping displays without stealing focus
+        let _ = SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SYSCOMMAND,
+            WPARAM(SC_MONITORPOWER as usize),
+            LPARAM(-1),
+            SMTO_ABORTIFHUNG,
+            120,
+            Some(&mut res),
+        );
+        let _ = InvalidateRect(None, None, false);
+    }
+    if allow_input_nudge {
+        // Net-zero 1px/-1px relative mouse wake impulse wakes Modern Standby & screensavers reliably
+        inject_win_input(InputEvent::MouseMoveRel { dx: 1, dy: 0 });
+        inject_win_input(InputEvent::MouseMoveRel { dx: -1, dy: 0 });
+    }
+}
+
+#[cfg(windows)]
 fn enable_high_res_timer() {
     #[link(name = "winmm")]
     extern "system" {
@@ -354,6 +402,12 @@ async fn main() -> Result<()> {
     );
 
     loop {
+        // Refresh capture dimensions while idle if display topology / UU 超级屏 changed before client dial
+        capture.refresh_for_new_session(args.monitor);
+        let (cur_w, cur_h) = capture.dimensions();
+        width = cur_w;
+        height = cur_h;
+
         let session = match accept_client_with_relay(
             socket.clone(),
             relay_cfg.as_ref(),
@@ -372,6 +426,19 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
+
+        // Wake sleeping display / virtual display immediately upon client connection & keep display awake!
+        #[cfg(windows)]
+        {
+            set_display_awake_guard(true);
+            wake_remote_display(!args.no_input_inject);
+        }
+        capture.refresh_for_new_session(args.monitor);
+        let (nw, nh) = capture.dimensions();
+        width = nw;
+        height = nh;
+        let mut encoder_dev_gen = capture.device_generation();
+
         let neg = session.negotiated.clone();
         tracing::info!(
             peer = %session.peer_addr(),
@@ -390,7 +457,7 @@ async fn main() -> Result<()> {
         }
 
         // Send initial host display list for multi-monitor switcher on Win/macOS/Android/HarmonyOS
-        let displays = capture.list_displays();
+        let mut displays = capture.list_displays();
         let mut active_monitor_idx = args.monitor as u8;
         {
             let pkt = DisplayListPacket {
@@ -548,10 +615,17 @@ async fn main() -> Result<()> {
         let mut disconnect = false;
         let mut last_encode_at = Instant::now();
         let mut last_relay_keepalive = Instant::now();
+        let mut last_display_keepawake = Instant::now();
+        let mut last_black_wake = Instant::now() - Duration::from_secs(10);
         let mut consecutive_encode_errors: u32 = 0;
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
         while !disconnect {
+            #[cfg(windows)]
+            if last_display_keepawake.elapsed() >= Duration::from_secs(20) {
+                last_display_keepawake = Instant::now();
+                set_display_awake_guard(true);
+            }
             if last_clipboard_poll.elapsed() >= Duration::from_millis(450) {
                 last_clipboard_poll = Instant::now();
                 if let Some(cp) = clipboard_sync.poll_local_change() {
@@ -615,22 +689,8 @@ async fn main() -> Result<()> {
                             && capture.switch_monitor(u32::from(rc.monitor_index)).unwrap_or(false)
                         {
                             active_monitor_idx = rc.monitor_index;
-                            let (nw, nh) = capture.dimensions();
-                            if nw != width || nh != height {
-                                width = nw;
-                                height = nh;
-                                encoder = MfHardwareEncoder::new(
-                                    capture.device().clone(),
-                                    capture.context().clone(),
-                                    neg.preferred_codec,
-                                    width,
-                                    height,
-                                    u32::from(neg.target_fps.max(1)),
-                                    abr.current_bitrate_kbps(),
-                                )?;
-                            }
                             next_force_idr = true;
-                            tracing::info!(monitor = active_monitor_idx, width, height, "Switched active host monitor live");
+                            tracing::info!(monitor = active_monitor_idx, "Switched active host monitor live");
                         }
                         if rc.force_keyframe {
                             next_force_idr = true;
@@ -652,11 +712,14 @@ async fn main() -> Result<()> {
                     }
                     HostControlMsg::SystemAction(act) => {
                         if !args.no_input_inject {
-                            if act == RemoteSystemAction::SwitchNextMonitor && displays.len() > 1 {
-                                let next_mon = (active_monitor_idx + 1) % (displays.len() as u8);
-                                if capture.switch_monitor(u32::from(next_mon)).unwrap_or(false) {
-                                    active_monitor_idx = next_mon;
-                                    next_force_idr = true;
+                            if act == RemoteSystemAction::SwitchNextMonitor {
+                                displays = capture.list_displays();
+                                if displays.len() > 1 {
+                                    let next_mon = (active_monitor_idx + 1) % (displays.len() as u8);
+                                    if capture.switch_monitor(u32::from(next_mon)).unwrap_or(false) {
+                                        active_monitor_idx = next_mon;
+                                        next_force_idr = true;
+                                    }
                                 }
                             } else {
                                 #[cfg(windows)]
@@ -682,10 +745,75 @@ async fn main() -> Result<()> {
             let captured = match capture.capture_next(timeout_ms) {
                 Ok(c) => c,
                 Err(err) => {
-                    tracing::warn!(%err, "Transient capture error; skipping frame");
+                    tracing::warn!(%err, "Transient capture error; self-healing capture backend");
+                    let _ = capture.reinitialize(u32::from(active_monitor_idx));
                     None
                 }
             };
+
+            // Live hot-plug resilience: whenever UU 超级屏 attaches/detaches, monitor resolution changes,
+            // or DXGI <-> GDI switches adapters, immediately rebuild the hardware encoder on the new device & size!
+            let (live_w, live_h) = capture.dimensions();
+            let live_gen = capture.device_generation();
+            if live_w != width || live_h != height || live_gen != encoder_dev_gen {
+                tracing::info!(
+                    old_w = width,
+                    old_h = height,
+                    live_w,
+                    live_h,
+                    old_gen = encoder_dev_gen,
+                    live_gen,
+                    backend = capture.backend_name,
+                    "Display topology / resolution changed live; rebuilding hardware encoder seamlessly"
+                );
+                match MfHardwareEncoder::new(
+                    capture.device().clone(),
+                    capture.context().clone(),
+                    neg.preferred_codec,
+                    live_w,
+                    live_h,
+                    u32::from(neg.target_fps.max(1)),
+                    abr.current_bitrate_kbps().max(2_500),
+                ) {
+                    Ok(rebuilt) => {
+                        encoder = rebuilt;
+                        width = live_w;
+                        height = live_h;
+                        encoder_dev_gen = live_gen;
+                        consecutive_encode_errors = 0;
+                        next_force_idr = true;
+                        displays = capture.list_displays();
+                        let pkt = DisplayListPacket {
+                            active_index: active_monitor_idx,
+                            displays: displays.clone(),
+                        };
+                        let mut dl_buf = Vec::new();
+                        pkt.encode(&mut dl_buf);
+                        let _ = session.send_packet(PacketKind::DisplayList, 0, &dl_buf).await;
+                    }
+                    Err(err) => {
+                        tracing::warn!(%err, live_w, live_h, "Failed to rebuild encoder on topology change; retrying next tick");
+                    }
+                }
+            }
+
+            // If capture detects a sustained solid-black / sleeping output (e.g. closed lid or sleeping virtual screen),
+            // fire a gentle display-wake impulse every 3 seconds and probe alternate attached displays if present!
+            #[cfg(windows)]
+            if capture.is_likely_black_screen() && last_black_wake.elapsed() >= Duration::from_secs(3) {
+                last_black_wake = Instant::now();
+                tracing::warn!(backend = capture.backend_name, "Sustained black/empty capture detected; waking remote display");
+                wake_remote_display(!args.no_input_inject);
+                displays = capture.list_displays();
+                if displays.len() > 1 {
+                    let alt = (active_monitor_idx + 1) % (displays.len() as u8);
+                    if capture.switch_monitor(u32::from(alt)).unwrap_or(false) {
+                        active_monitor_idx = alt;
+                        next_force_idr = true;
+                        tracing::info!(monitor = alt, "Auto-switched away from black/inactive output to alternate display");
+                    }
+                }
+            }
             let mut tex_to_encode = None;
 
             if let Some(frame) = captured {
@@ -786,6 +914,8 @@ async fn main() -> Result<()> {
                 let _ = set_host_master_mute(orig);
             }
         }
+        #[cfg(windows)]
+        set_display_awake_guard(false);
         tracing::info!(frames_sent = frame_id.saturating_sub(1), "Client session ended");
         if args.oneshot {
             break;

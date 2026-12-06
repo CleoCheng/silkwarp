@@ -126,7 +126,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : EMPTY_SESSION;
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.7',
+    appVersion: '5.0.0-beta.8',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -368,8 +368,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.7',
-    latestVersion: '5.0.0-beta.7',
+    currentVersion: '5.0.0-beta.8',
+    latestVersion: '5.0.0-beta.8',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

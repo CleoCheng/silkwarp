@@ -14,6 +14,7 @@
 #[cfg(windows)]
 mod win_impl {
     use anyhow::{anyhow, Context, Result};
+    use std::time::{Duration, Instant};
     use sw_proto::{
         cursor::{
             hash_cursor_shape, normalize_dxgi_cursor, CursorShape, CursorState, RawCursorFormat,
@@ -23,6 +24,10 @@ mod win_impl {
     use windows::{
         core::Interface,
         Win32::{
+            Devices::Display::{
+                SetDisplayConfig, SDC_APPLY, SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_INTERNAL,
+                SDC_USE_DATABASE_CURRENT,
+            },
             Foundation::{HMODULE, POINT},
             Graphics::{
                 Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
@@ -34,10 +39,11 @@ mod win_impl {
                 },
                 Dxgi::{
                     Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1,
-                    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_FOUND,
-                    DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-                    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+                    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
+                    IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+                    DXGI_ERROR_INVALID_CALL, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
+                    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+                    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
                     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
                     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
                 },
@@ -106,11 +112,95 @@ mod win_impl {
         backend: CaptureBackend,
         width: u32,
         height: u32,
+        target_output_index: u32,
+        device_generation: u64,
         copy_tex: Option<ID3D11Texture2D>,
         last_shape_id: u64,
         last_pos: POINT,
         last_visible: bool,
+        dxgi_empty_timeouts: u32,
+        consecutive_black_frames: u32,
+        last_reprobe_at: Instant,
         pub backend_name: &'static str,
+    }
+
+    struct DiscoveredOutput {
+        adapter: IDXGIAdapter1,
+        output: windows::Win32::Graphics::Dxgi::IDXGIOutput,
+        adapter_name: String,
+        device_name: String,
+        width: u32,
+        height: u32,
+        left: i32,
+        top: i32,
+        is_primary: bool,
+    }
+
+    fn utf16z_to_string(slice: &[u16]) -> String {
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..end])
+    }
+
+    /// Samples a sparse 16x16 grid across a 32-bit BGRA DIB to detect all-black frames
+    /// (e.g. display powered off / sleeping / detached virtual display privacy state).
+    unsafe fn dib_is_solid_black(bits_ptr: *const u8, width: u32, height: u32) -> bool {
+        if bits_ptr.is_null() || width < 16 || height < 16 {
+            return true;
+        }
+        let step_x = (width / 16).max(1) as usize;
+        let step_y = (height / 16).max(1) as usize;
+        let stride = (width as usize) * 4;
+        for gy in 0..16 {
+            let y = (gy * step_y).min(height as usize - 1);
+            let row = bits_ptr.add(y * stride);
+            for gx in 0..16 {
+                let x = (gx * step_x).min(width as usize - 1);
+                let px = row.add(x * 4);
+                if *px != 0 || *px.add(1) != 0 || *px.add(2) != 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn create_gdi_dib_section(
+        width: u32,
+        height: u32,
+    ) -> Result<(
+        windows::Win32::Graphics::Gdi::HDC,
+        windows::Win32::Graphics::Gdi::HBITMAP,
+        *mut u8,
+    )> {
+        unsafe {
+            let hdc_screen = GetDC(None);
+            let hdc_mem = CreateCompatibleDC(hdc_screen);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut raw_bits: *mut core::ffi::c_void = std::ptr::null_mut();
+            let hbm = windows::Win32::Graphics::Gdi::CreateDIBSection(
+                hdc_screen,
+                &bmi,
+                DIB_RGB_COLORS,
+                &mut raw_bits,
+                None,
+                0,
+            )
+            .context("CreateDIBSection for GDI fallback failed")?;
+            ReleaseDC(None, hdc_screen);
+            SelectObject(hdc_mem, hbm);
+            Ok((hdc_mem, hbm, raw_bits.cast::<u8>()))
+        }
     }
 
     impl DxgiCapture {
@@ -119,61 +209,52 @@ mod win_impl {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
 
-            // Try multi-adapter DXGI Desktop Duplication first across all active outputs.
-            if let Ok((device, context, duplication, width, height)) = Self::try_open_dxgi(output_index) {
-                tracing::info!(width, height, output_index, backend = "dxgi_duplication", "Desktop capture initialized");
-                return Ok(Self {
-                    device,
-                    context,
-                    backend: CaptureBackend::Dxgi {
-                        duplication,
+            // Try multi-adapter DXGI Desktop Duplication first (with Primary display sorted to index 0).
+            match Self::try_open_dxgi(output_index) {
+                Ok((device, context, duplication, width, height, desc_label)) => {
+                    tracing::info!(
+                        width,
+                        height,
                         output_index,
-                        pointer_buf: Vec::with_capacity(64 * 1024),
-                    },
-                    width,
-                    height,
-                    copy_tex: None,
-                    last_shape_id: 0,
-                    last_pos: POINT { x: 0, y: 0 },
-                    last_visible: false,
-                    backend_name: "dxgi_duplication",
-                });
+                        display = %desc_label,
+                        backend = "dxgi_duplication",
+                        "Desktop capture initialized"
+                    );
+                    return Ok(Self {
+                        device,
+                        context,
+                        backend: CaptureBackend::Dxgi {
+                            duplication,
+                            output_index,
+                            pointer_buf: Vec::with_capacity(64 * 1024),
+                        },
+                        width,
+                        height,
+                        target_output_index: output_index,
+                        device_generation: 1,
+                        copy_tex: None,
+                        last_shape_id: 0,
+                        last_pos: POINT { x: 0, y: 0 },
+                        last_visible: false,
+                        dxgi_empty_timeouts: 0,
+                        consecutive_black_frames: 0,
+                        last_reprobe_at: Instant::now(),
+                        backend_name: "dxgi_duplication",
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "DXGI Desktop Duplication unavailable; falling back to GPU-backed GDI capture + GetCursorInfo"
+                    );
+                }
             }
 
             // Resilient fallback: create hardware D3D11 device + persistent zero-alloc DIBSection BitBlt + GetCursorInfo!
-            tracing::warn!("DXGI Desktop Duplication unavailable (access denied / restricted desktop); falling back to GPU-backed GDI capture + GetCursorInfo");
             let (device, context) = Self::create_d3d11_device(None)?;
             let width = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
             let height = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
-            let (hdc_mem, hbm, bits_ptr) = unsafe {
-                let hdc_screen = GetDC(None);
-                let hdc_mem = CreateCompatibleDC(hdc_screen);
-                let bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: width as i32,
-                        biHeight: -(height as i32),
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-                let mut raw_bits: *mut core::ffi::c_void = std::ptr::null_mut();
-                let hbm = windows::Win32::Graphics::Gdi::CreateDIBSection(
-                    hdc_screen,
-                    &bmi,
-                    DIB_RGB_COLORS,
-                    &mut raw_bits,
-                    None,
-                    0,
-                )
-                .context("CreateDIBSection for GDI fallback failed")?;
-                ReleaseDC(None, hdc_screen);
-                SelectObject(hdc_mem, hbm);
-                (hdc_mem, hbm, raw_bits.cast::<u8>())
-            };
+            let (hdc_mem, hbm, bits_ptr) = create_gdi_dib_section(width, height)?;
             let mut cap = Self {
                 device,
                 context,
@@ -185,10 +266,15 @@ mod win_impl {
                 },
                 width,
                 height,
+                target_output_index: output_index,
+                device_generation: 1,
                 copy_tex: None,
                 last_shape_id: 0,
                 last_pos: POINT { x: 0, y: 0 },
                 last_visible: false,
+                dxgi_empty_timeouts: 0,
+                consecutive_black_frames: 0,
+                last_reprobe_at: Instant::now(),
                 backend_name: "gdi_gpu_fallback",
             };
             cap.ensure_copy_texture_dims(width, height)?;
@@ -230,14 +316,11 @@ mod win_impl {
             Ok((device, context))
         }
 
-        fn try_open_dxgi(
-            target_output_index: u32,
-        ) -> Result<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication, u32, u32)> {
+        fn collect_dxgi_outputs() -> Result<Vec<DiscoveredOutput>> {
             unsafe {
                 let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-                let mut seen_outputs = 0u32;
+                let mut outputs = Vec::new();
                 let mut adapter_idx = 0u32;
-                let mut last_err = anyhow!("no attached desktop DXGI output found");
                 loop {
                     let adapter = match factory.EnumAdapters1(adapter_idx) {
                         Ok(a) => a,
@@ -245,62 +328,143 @@ mod win_impl {
                         Err(e) => return Err(e.into()),
                     };
                     adapter_idx += 1;
+                    let adapter_name = adapter
+                        .GetDesc1()
+                        .map(|d| utf16z_to_string(&d.Description))
+                        .unwrap_or_else(|_| format!("Adapter#{adapter_idx}"));
+
                     let mut out_idx = 0u32;
                     loop {
                         let output = match adapter.EnumOutputs(out_idx) {
                             Ok(o) => o,
                             Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                            Err(e) => {
-                                last_err = e.into();
-                                break;
-                            }
+                            Err(_) => break,
                         };
                         out_idx += 1;
-                        let desc = match output.GetDesc() {
-                            Ok(d) => d,
-                            Err(_) => continue,
+                        let Ok(desc) = output.GetDesc() else {
+                            continue;
                         };
                         if !desc.AttachedToDesktop.as_bool() {
                             continue;
                         }
-                        if seen_outputs < target_output_index {
-                            seen_outputs += 1;
-                            continue;
-                        }
                         let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
                         let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
-                        let Ok((device, context)) = Self::create_d3d11_device(Some(&adapter)) else {
-                            continue;
-                        };
-                        let output1: IDXGIOutput1 = output.cast()?;
-                        match output1.DuplicateOutput(&device) {
-                            Ok(dupl) => return Ok((device, context, dupl, width, height)),
-                            Err(e) => {
-                                last_err = anyhow!("DuplicateOutput failed on output {seen_outputs}: {e}");
-                                seen_outputs += 1;
-                            }
-                        }
+                        let left = desc.DesktopCoordinates.left;
+                        let top = desc.DesktopCoordinates.top;
+                        let is_primary = left == 0 && top == 0;
+                        let device_name = utf16z_to_string(&desc.DeviceName);
+                        outputs.push(DiscoveredOutput {
+                            adapter: adapter.clone(),
+                            output,
+                            adapter_name: adapter_name.clone(),
+                            device_name,
+                            width,
+                            height,
+                            left,
+                            top,
+                            is_primary,
+                        });
                     }
                 }
-                Err(last_err)
+                // Always sort Primary desktop (`0,0`) first so virtual/extended displays (e.g. UU 超级屏)
+                // never steal monitor #0 from the real active desktop!
+                outputs.sort_by(|a, b| {
+                    b.is_primary
+                        .cmp(&a.is_primary)
+                        .then_with(|| a.left.cmp(&b.left))
+                        .then_with(|| a.top.cmp(&b.top))
+                });
+                Ok(outputs)
             }
         }
 
-        fn recreate_duplication(
-            device: &ID3D11Device,
-            output_index: u32,
-        ) -> Result<(IDXGIOutputDuplication, u32, u32)> {
-            unsafe {
-                let dxgi_device: IDXGIDevice = device.cast()?;
-                let adapter = dxgi_device.GetAdapter()?;
-                let output = adapter.EnumOutputs(output_index)?;
-                let desc = output.GetDesc()?;
-                let width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u32;
-                let height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u32;
-                let output1: IDXGIOutput1 = output.cast()?;
-                let dupl = output1.DuplicateOutput(device)?;
-                Ok((dupl, width, height))
+        fn try_open_dxgi(
+            target_output_index: u32,
+        ) -> Result<(
+            ID3D11Device,
+            ID3D11DeviceContext,
+            IDXGIOutputDuplication,
+            u32,
+            u32,
+            String,
+        )> {
+            let mut outputs = Self::collect_dxgi_outputs()?;
+            if outputs.is_empty() {
+                // Emergency headless recovery: when a third-party virtual display (e.g. UU 超级屏)
+                // detached and left 0 active outputs on a laptop/desktop, ask Windows CCD to restore
+                // the built-in / last active display topology so capture can proceed cleanly!
+                tracing::warn!("0 attached desktop DXGI outputs detected; requesting Windows CCD to restore display topology");
+                unsafe {
+                    let r1 = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_INTERNAL);
+                    if r1 != 0 {
+                        let r2 = SetDisplayConfig(None, None, SDC_APPLY | SDC_USE_DATABASE_CURRENT);
+                        if r2 != 0 {
+                            let _ = SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_CLONE);
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(180));
+                outputs = Self::collect_dxgi_outputs()?;
+                if outputs.is_empty() {
+                    return Err(anyhow!("no attached desktop DXGI output found"));
+                }
             }
+            let preferred = (target_output_index as usize).min(outputs.len() - 1);
+            let mut order: Vec<usize> = Vec::with_capacity(outputs.len());
+            order.push(preferred);
+            for i in 0..outputs.len() {
+                if i != preferred {
+                    order.push(i);
+                }
+            }
+
+            let mut last_err = anyhow!("no DXGI output allowed DuplicateOutput");
+            for idx in order {
+                let cand = &outputs[idx];
+                let Ok((device, context)) = Self::create_d3d11_device(Some(&cand.adapter)) else {
+                    last_err = anyhow!("D3D11CreateDevice failed on adapter {}", cand.adapter_name);
+                    continue;
+                };
+                let dupl_res = if let Ok(output5) = cand.output.cast::<IDXGIOutput5>() {
+                    // Prefer DuplicateOutput1 first: handles HDR / 10-bit / WCG & Indirect Virtual Displays (e.g. UU 超级屏)!
+                    let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+                    unsafe { output5.DuplicateOutput1(&device, 0, &formats) }.or_else(|_| {
+                        let output1: IDXGIOutput1 = cand.output.cast()?;
+                        unsafe { output1.DuplicateOutput(&device) }
+                    })
+                } else {
+                    let Ok(output1) = cand.output.cast::<IDXGIOutput1>() else {
+                        continue;
+                    };
+                    unsafe { output1.DuplicateOutput(&device) }
+                };
+                match dupl_res {
+                    Ok(dupl) => {
+                        let label = format!(
+                            "{} [{}] {}x{} primary={}",
+                            cand.device_name, cand.adapter_name, cand.width, cand.height, cand.is_primary
+                        );
+                        return Ok((device, context, dupl, cand.width, cand.height, label));
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            adapter = %cand.adapter_name,
+                            output = %cand.device_name,
+                            width = cand.width,
+                            height = cand.height,
+                            primary = cand.is_primary,
+                            %e,
+                            "DXGI DuplicateOutput failed on candidate output"
+                        );
+                        last_err = anyhow!(
+                            "DuplicateOutput failed on {} [{}]: {e}",
+                            cand.device_name,
+                            cand.adapter_name
+                        );
+                    }
+                }
+            }
+            Err(last_err)
         }
 
         pub fn device(&self) -> &ID3D11Device {
@@ -315,38 +479,111 @@ mod win_impl {
             (self.width, self.height)
         }
 
-        /// Enumerates all desktop-attached DXGI displays for multi-monitor switching.
+        /// Monotonically increments whenever the underlying D3D11 device or capture backend is recreated
+        /// (e.g., cross-adapter hot-plug when UU 超级屏 attaches/detaches), signaling `sw-host` to rebuild the encoder.
+        pub fn device_generation(&self) -> u64 {
+            self.device_generation
+        }
+
+        /// True when recent captured frames appear completely solid-black (e.g. monitor asleep / privacy screen).
+        pub fn is_likely_black_screen(&self) -> bool {
+            self.consecutive_black_frames >= 12 || (self.copy_tex.is_none() && self.dxgi_empty_timeouts >= 20)
+        }
+
+        /// Re-probes live Windows display topology across ALL adapters (handling UU 超级屏 attach/detach,
+        /// monitor sleep wake-up, resolution switches, and seamless DXGI <-> GDI hot-switching).
+        pub fn reinitialize(&mut self, output_index: u32) -> Result<bool> {
+            self.target_output_index = output_index;
+            self.last_reprobe_at = Instant::now();
+            self.dxgi_empty_timeouts = 0;
+
+            if let Ok((device, context, duplication, width, height, desc_label)) =
+                Self::try_open_dxgi(output_index)
+            {
+                self.device = device;
+                self.context = context;
+                self.backend = CaptureBackend::Dxgi {
+                    duplication,
+                    output_index,
+                    pointer_buf: Vec::with_capacity(64 * 1024),
+                };
+                self.width = width;
+                self.height = height;
+                self.copy_tex = None;
+                self.device_generation = self.device_generation.wrapping_add(1);
+                self.consecutive_black_frames = 0;
+                self.backend_name = "dxgi_duplication";
+                tracing::info!(
+                    width,
+                    height,
+                    display = %desc_label,
+                    gen = self.device_generation,
+                    "Reinitialized DXGI capture across live display topology"
+                );
+                return Ok(true);
+            }
+
+            // Fallback / refresh GDI capture at LIVE screen dimensions!
+            let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+            let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+            let need_new_device = !matches!(self.backend, CaptureBackend::GdiFallback { .. });
+            if need_new_device {
+                let (device, context) = Self::create_d3d11_device(None)?;
+                self.device = device;
+                self.context = context;
+                self.device_generation = self.device_generation.wrapping_add(1);
+            }
+            if need_new_device || live_w != self.width || live_h != self.height {
+                let (hdc_mem, hbm, bits_ptr) = create_gdi_dib_section(live_w, live_h)?;
+                self.backend = CaptureBackend::GdiFallback {
+                    hdc_mem,
+                    hbm,
+                    bits_ptr,
+                    last_hcursor: 0,
+                };
+                self.width = live_w;
+                self.height = live_h;
+                self.copy_tex = None;
+                self.ensure_copy_texture_dims(live_w, live_h)?;
+                self.backend_name = "gdi_gpu_fallback";
+                tracing::info!(
+                    width = live_w,
+                    height = live_h,
+                    gen = self.device_generation,
+                    "Reinitialized GDI GPU fallback capture at live display resolution"
+                );
+                return Ok(true);
+            }
+            Ok(false)
+        }
+
+        /// Called when a new remote client connects so stale boot-time display topology / resolution
+        /// (e.g. UU 超级屏 attached/detached while host was idle) is refreshed before encoding starts.
+        pub fn refresh_for_new_session(&mut self, output_index: u32) {
+            let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+            let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+            let should_reprobe = matches!(self.backend, CaptureBackend::GdiFallback { .. })
+                || self.copy_tex.is_none()
+                || live_w != self.width
+                || live_h != self.height;
+            if should_reprobe {
+                let _ = self.reinitialize(output_index);
+            }
+        }
+
+        /// Enumerates all desktop-attached DXGI displays (Primary first) for multi-monitor switching.
         pub fn list_displays(&self) -> Vec<DisplayInfo> {
             let mut displays = Vec::new();
-            unsafe {
-                if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-                    let mut a_idx = 0u32;
-                    while let Ok(adapter) = factory.EnumAdapters1(a_idx) {
-                        a_idx += 1;
-                        let mut o_idx = 0u32;
-                        while let Ok(output) = adapter.EnumOutputs(o_idx) {
-                            o_idx += 1;
-                            if let Ok(desc) = output.GetDesc() {
-                                if !desc.AttachedToDesktop.as_bool() {
-                                    continue;
-                                }
-                                let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(1) as u16;
-                                let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(1) as u16;
-                                let primary = desc.DesktopCoordinates.left == 0 && desc.DesktopCoordinates.top == 0;
-                                let end = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(desc.DeviceName.len());
-                                let name = String::from_utf16_lossy(&desc.DeviceName[..end]);
-                                let index = displays.len() as u8;
-                                displays.push(DisplayInfo {
-                                    index,
-                                    width: w,
-                                    height: h,
-                                    refresh_hz: 60,
-                                    primary,
-                                    name,
-                                });
-                            }
-                        }
-                    }
+            if let Ok(found) = Self::collect_dxgi_outputs() {
+                for (i, out) in found.into_iter().enumerate() {
+                    displays.push(DisplayInfo {
+                        index: i as u8,
+                        width: out.width as u16,
+                        height: out.height as u16,
+                        refresh_hz: 60,
+                        primary: out.is_primary,
+                        name: format!("{} ({})", out.device_name, out.adapter_name),
+                    });
                 }
             }
             if displays.is_empty() {
@@ -364,7 +601,9 @@ mod win_impl {
 
         /// Switches active DXGI monitor output live (falls back gracefully if unavailable).
         pub fn switch_monitor(&mut self, target_index: u32) -> Result<bool> {
-            if let Ok((device, context, duplication, width, height)) = Self::try_open_dxgi(target_index) {
+            if let Ok((device, context, duplication, width, height, desc_label)) =
+                Self::try_open_dxgi(target_index)
+            {
                 self.device = device;
                 self.context = context;
                 self.backend = CaptureBackend::Dxgi {
@@ -374,8 +613,13 @@ mod win_impl {
                 };
                 self.width = width;
                 self.height = height;
+                self.target_output_index = target_index;
                 self.copy_tex = None;
+                self.device_generation = self.device_generation.wrapping_add(1);
+                self.dxgi_empty_timeouts = 0;
+                self.consecutive_black_frames = 0;
                 self.backend_name = "dxgi_duplication";
+                tracing::info!(monitor = target_index, display = %desc_label, "Switched active DXGI monitor");
                 return Ok(true);
             }
             Ok(false)
@@ -423,6 +667,48 @@ mod win_impl {
             }
         }
 
+        /// Seeds `copy_tex` once via GDI BitBlt when DXGI starts on a 100% static desktop
+        /// so the connecting client receives an instant visible desktop frame instead of black!
+        fn seed_first_frame_from_gdi(&mut self) -> Option<CapturedFrame> {
+            let w = self.width.max(64);
+            let h = self.height.max(64);
+            let Ok((hdc_mem, hbm, bits_ptr)) = create_gdi_dib_section(w, h) else {
+                return None;
+            };
+            let result = unsafe {
+                let hdc_screen = GetDC(None);
+                let ok = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, SRCCOPY).is_ok();
+                ReleaseDC(None, hdc_screen);
+                let black = !ok || dib_is_solid_black(bits_ptr, w, h);
+                let tex = if ok && !bits_ptr.is_null() {
+                    if let Ok(dst_tex) = self.ensure_copy_texture_dims(w, h) {
+                        self.context
+                            .UpdateSubresource(&dst_tex, 0, None, bits_ptr.cast(), w * 4, 0);
+                        Some(dst_tex)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let _ = DeleteObject(hbm);
+                let _ = DeleteDC(hdc_mem);
+                (tex, black)
+            };
+            if result.1 {
+                self.consecutive_black_frames = self.consecutive_black_frames.saturating_add(1);
+            } else {
+                self.consecutive_black_frames = 0;
+            }
+            result.0.map(|tex| CapturedFrame {
+                texture: Some(tex),
+                width: w,
+                height: h,
+                cursor_shape: None,
+                cursor_state: None,
+            })
+        }
+
         fn capture_next_dxgi(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
@@ -435,26 +721,39 @@ mod win_impl {
 
             if let Err(err) = acquire_res {
                 if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    if self.copy_tex.is_none() {
+                        self.dxgi_empty_timeouts = self.dxgi_empty_timeouts.saturating_add(1);
+                        // Static desktop or freshly hot-plugged virtual display: seed first frame immediately via GDI!
+                        if self.dxgi_empty_timeouts >= 4 {
+                            self.dxgi_empty_timeouts = 0;
+                            if let Some(seeded) = self.seed_first_frame_from_gdi() {
+                                return Ok(Some(seeded));
+                            }
+                        }
+                    }
                     return Ok(None);
                 }
-                if err.code() == DXGI_ERROR_ACCESS_LOST {
+                if err.code() == DXGI_ERROR_ACCESS_LOST
+                    || err.code() == DXGI_ERROR_INVALID_CALL
+                    || err.code() == DXGI_ERROR_DEVICE_REMOVED
+                {
                     let out_idx = match self.backend {
                         CaptureBackend::Dxgi { output_index, .. } => output_index,
-                        _ => 0,
+                        _ => self.target_output_index,
                     };
-                    if let Ok((dupl, w, h)) = Self::recreate_duplication(&self.device, out_idx) {
-                        if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
-                            *duplication = dupl;
-                        }
-                        self.width = w;
-                        self.height = h;
-                        self.copy_tex = None;
-                    }
+                    tracing::warn!(
+                        code = ?err.code(),
+                        out_idx,
+                        "DXGI duplication lost (display sleep / resolution switch / virtual display hot-plug); self-healing across all adapters"
+                    );
+                    let _ = self.reinitialize(out_idx);
                     return Ok(None);
                 }
                 return Err(err).context("AcquireNextFrame failed");
             }
 
+            self.dxgi_empty_timeouts = 0;
+            self.consecutive_black_frames = 0;
             let res = self.extract_dxgi_contents(&frame_info, resource);
             if let CaptureBackend::Dxgi { duplication, .. } = &self.backend {
                 unsafe {
@@ -563,6 +862,33 @@ mod win_impl {
         }
 
         fn capture_next_gdi(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+            // Live resolution hot-plug check: if UU 超级屏 or display mode switched resolution,
+            // rebuild DIBSection + GPU copy texture immediately!
+            let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+            let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+            if live_w != self.width || live_h != self.height {
+                tracing::info!(
+                    old_w = self.width,
+                    old_h = self.height,
+                    live_w,
+                    live_h,
+                    "Live display resolution changed while on GDI fallback; reinitializing capture"
+                );
+                let _ = self.reinitialize(self.target_output_index);
+                return Ok(None);
+            }
+
+            // If recent GDI captures are solid black (e.g. monitor was asleep or locked/IDD transition),
+            // periodically probe DXGI across all adapters to recover a live GPU output immediately!
+            if self.consecutive_black_frames >= 15
+                && self.last_reprobe_at.elapsed() >= Duration::from_secs(2)
+            {
+                let _ = self.reinitialize(self.target_output_index);
+                if matches!(self.backend, CaptureBackend::Dxgi { .. }) {
+                    return Ok(None);
+                }
+            }
+
             let w = self.width;
             let h = self.height;
             let dst_tex = self.ensure_copy_texture_dims(w, h)?;
@@ -580,13 +906,17 @@ mod win_impl {
                 unreachable!();
             };
 
+            let bitblt_ok;
+            let is_black;
             unsafe {
                 let hdc_screen = GetDC(None);
                 // SRCCOPY without CAPTUREBLT excludes hardware cursor cleanly and writes directly into persistent DIB.
-                let _ = BitBlt(*hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, SRCCOPY);
+                bitblt_ok = BitBlt(*hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, SRCCOPY).is_ok();
                 ReleaseDC(None, hdc_screen);
 
-                if !bits_ptr.is_null() {
+                is_black = !bitblt_ok || dib_is_solid_black(*bits_ptr, w, h);
+
+                if bitblt_ok && !bits_ptr.is_null() {
                     self.context
                         .UpdateSubresource(&dst_tex, 0, None, (*bits_ptr).cast(), w * 4, 0);
                 }
@@ -615,6 +945,12 @@ mod win_impl {
                         visible,
                     });
                 }
+            }
+
+            if is_black {
+                self.consecutive_black_frames = self.consecutive_black_frames.saturating_add(1);
+            } else {
+                self.consecutive_black_frames = 0;
             }
 
             Ok(Some(CapturedFrame {
@@ -804,3 +1140,27 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{CapturedFrame, DxgiCapture};
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_enumerates_primary_first_and_initializes_cleanly() {
+        let mut cap = DxgiCapture::new(0).expect("capture must initialize via DXGI or GDI fallback");
+        let displays = cap.list_displays();
+        assert!(!displays.is_empty(), "must enumerate at least 1 display");
+        if displays.iter().any(|d| d.primary) {
+            assert!(displays[0].primary, "Primary display must always be sorted to index 0");
+        }
+        let (w, h) = cap.dimensions();
+        assert!(w >= 640 && h >= 480);
+        println!(
+            "CAPTURE_DIAG backend={} dims={}x{} gen={} displays={:?}",
+            cap.backend_name, w, h, cap.device_generation(), displays
+        );
+        // Verify refresh_for_new_session and capture_next never panic
+        cap.refresh_for_new_session(0);
+        let _ = cap.capture_next(50).expect("capture_next must not fail");
+    }
+}
