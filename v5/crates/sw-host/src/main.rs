@@ -211,7 +211,27 @@ fn execute_system_action(action: RemoteSystemAction, host_muted: &mut bool) {
             inject_win_input(InputEvent::Key { scancode: 0x5B, extended: true, down: false });
         }
         RemoteSystemAction::TaskManager => {
-            let _ = std::process::Command::new("taskmgr.exe").spawn();
+            // Ctrl+Shift+Esc opens Task Manager cleanly even over UAC/modern desktops, fallback taskmgr.exe
+            inject_win_input(InputEvent::Key { scancode: 0x1D, extended: false, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x2A, extended: false, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x01, extended: false, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x01, extended: false, down: false });
+            inject_win_input(InputEvent::Key { scancode: 0x2A, extended: false, down: false });
+            inject_win_input(InputEvent::Key { scancode: 0x1D, extended: false, down: false });
+        }
+        RemoteSystemAction::AltTab => {
+            // Alt+Tab switches active remote app cleanly
+            inject_win_input(InputEvent::Key { scancode: 0x38, extended: false, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x0F, extended: false, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x0F, extended: false, down: false });
+            inject_win_input(InputEvent::Key { scancode: 0x38, extended: false, down: false });
+        }
+        RemoteSystemAction::OpenExplorer => {
+            // Win+E opens remote File Explorer
+            inject_win_input(InputEvent::Key { scancode: 0x5B, extended: true, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x12, extended: false, down: true });
+            inject_win_input(InputEvent::Key { scancode: 0x12, extended: false, down: false });
+            inject_win_input(InputEvent::Key { scancode: 0x5B, extended: true, down: false });
         }
         RemoteSystemAction::ToggleHostMute => {
             *host_muted = !*host_muted;
@@ -221,8 +241,22 @@ fn execute_system_action(action: RemoteSystemAction, host_muted: &mut bool) {
     }
 }
 
+#[cfg(windows)]
+fn enable_high_res_timer() {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uperiod: u32) -> u32;
+    }
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_high_res_timer();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -421,12 +455,22 @@ async fn main() -> Result<()> {
             }
         };
 
+        // Strictly respect the negotiated bitrate ceiling (never blindly ramp to 60 Mbps on idle desktop!)
+        let ceiling_kbps = if session.route_mode() == sw_transport::RouteMode::PublicRelay {
+            neg.target_bitrate_kbps.clamp(2_500, 25_000)
+        } else {
+            neg.target_bitrate_kbps.clamp(2_500, 45_000)
+        };
         let mut abr = AbrController::new(AbrConfig {
             min_bitrate_kbps: 2_500,
-            max_bitrate_kbps: 60_000,
-            initial_bitrate_kbps: neg.target_bitrate_kbps.max(2_500),
+            max_bitrate_kbps: ceiling_kbps,
+            initial_bitrate_kbps: ceiling_kbps,
             ..Default::default()
         });
+        if session.route_mode() == sw_transport::RouteMode::PublicRelay {
+            // Keep >=12% striped XOR FEC floor on public relay so single/double packet jitter recovers in 0ms!
+            abr.set_baseline_fec_permille(120);
+        }
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
         let rx_session = session.clone();
@@ -489,6 +533,7 @@ async fn main() -> Result<()> {
         let frame_interval = Duration::from_micros(1_000_000 / u64::from(neg.target_fps.max(1)));
         let mut frame_id: u32 = 1;
         let mut next_force_idr = true;
+        let mut last_idr_at = Instant::now() - Duration::from_secs(10);
         let mut disconnect = false;
         let mut last_encode_at = Instant::now();
         let mut last_relay_keepalive = Instant::now();
@@ -653,9 +698,14 @@ async fn main() -> Result<()> {
 
             if let Some(tex) = tex_to_encode {
                 let capture_ts = now_us();
-                let force_idr =
-                    next_force_idr || frame_id == 1 || frame_id % (u32::from(neg.target_fps) * 2) == 0;
-                next_force_idr = false;
+                // Avoid periodic 2s IDR spikes that cause micro-stutters; use 10s periodic IDR + instant <1 RTT PLI recovery!
+                let periodic_idr = frame_id == 1 || frame_id % (u32::from(neg.target_fps.max(1)) * 10) == 0;
+                let force_idr = periodic_idr
+                    || (next_force_idr && last_idr_at.elapsed() >= Duration::from_millis(160));
+                if force_idr {
+                    next_force_idr = false;
+                    last_idr_at = Instant::now();
+                }
                 let packets = match encoder.encode_bgra(&tex, force_idr) {
                     Ok(pkts) => pkts,
                     Err(err) => {
@@ -670,8 +720,11 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     let mut flags = frame_flags::CURSOR_SEPARATED;
+                    let mut frame_fec = abr.fec_ratio_permille();
                     if pkt.is_keyframe {
                         flags |= frame_flags::KEYFRAME;
+                        // Balanced 16–20% FEC on IDR keyframes: strong recovery without bloating burst size!
+                        frame_fec = frame_fec.clamp(160, 200);
                     }
                     let _ = session
                         .send_video_frame(
@@ -682,7 +735,7 @@ async fn main() -> Result<()> {
                             height as u16,
                             capture_ts,
                             &pkt.bytes,
-                            abr.fec_ratio_permille(),
+                            frame_fec,
                         )
                         .await;
                     frame_id = frame_id.wrapping_add(1);

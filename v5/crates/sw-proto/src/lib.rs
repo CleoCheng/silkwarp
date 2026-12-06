@@ -472,6 +472,8 @@ pub enum RemoteSystemAction {
     CtrlAltDel = 4,
     ToggleHostMute = 5,
     SwitchNextMonitor = 6,
+    AltTab = 7,
+    OpenExplorer = 8,
 }
 
 impl RemoteSystemAction {
@@ -483,6 +485,8 @@ impl RemoteSystemAction {
             4 => Ok(Self::CtrlAltDel),
             5 => Ok(Self::ToggleHostMute),
             6 => Ok(Self::SwitchNextMonitor),
+            7 => Ok(Self::AltTab),
+            8 => Ok(Self::OpenExplorer),
             _ => Err(ProtoError::Corrupted("unknown system action")),
         }
     }

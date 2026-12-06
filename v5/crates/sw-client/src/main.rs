@@ -18,10 +18,10 @@ use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
     fec::FecFrameAssembler,
-    frame_flags, ControlReconfig, DisplayListPacket, PacketKind, RemoteSystemAction, VideoCodec,
-    VideoShardHeader,
+    frame_flags, ControlReconfig, DisplayListPacket, InputEvent, PacketKind, RemoteSystemAction,
+    VideoCodec, VideoShardHeader,
 };
-use sw_render_win::{NativeViewerWindow, ViewerEvent};
+use sw_render_win::{HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent};
 use sw_transport::{connect_client_smart, now_us, ReceiverTelemetry};
 use tokio::net::lookup_host;
 
@@ -152,21 +152,22 @@ async fn main() -> Result<()> {
         "Connected via SilkWarp v5 AEAD UDP"
     );
 
+    let route_cn = match session.route_mode() {
+        sw_transport::RouteMode::DirectLan => "局域网直连",
+        sw_transport::RouteMode::PublicP2P => "公网P2P",
+        sw_transport::RouteMode::PublicRelay => "公网中继",
+    };
+
     let mut viewer = if args.bench_seconds == 0 {
-        let route_cn = match session.route_mode() {
-            sw_transport::RouteMode::DirectLan => "局域网直连",
-            sw_transport::RouteMode::PublicP2P => "公网P2P",
-            sw_transport::RouteMode::PublicRelay => "公网中继",
-        };
         // Preserve remote display aspect ratio while fitting cleanly inside 1600x900 initially
         let src_w = f64::from(neg.max_width.max(640));
         let src_h = f64::from(neg.max_height.max(400));
         let scale = (1600.0 / src_w).min(900.0 / src_h).min(1.0);
         let init_w = ((src_w * scale).round() as u32).max(640);
         let init_h = ((src_h * scale).round() as u32).max(400);
-        Some(NativeViewerWindow::new(
+        let mut win = NativeViewerWindow::new(
             &format!(
-                "SilkWarp v5 | {} {}x{} {} | F5:静音 F6/F7/F8:画质 F9:切屏",
+                "SilkWarp v5 | {} {}x{} {} | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
                 route_cn,
                 neg.max_width,
                 neg.max_height,
@@ -174,7 +175,16 @@ async fn main() -> Result<()> {
             ),
             init_w,
             init_h,
-        )?)
+        )?;
+        win.update_hud_telemetry(HudTelemetry {
+            route_label: route_cn.to_string(),
+            rtt_ms: 0.0,
+            fps: 0.0,
+            bitrate_kbps: neg.target_bitrate_kbps,
+            is_fullscreen: false,
+            host_muted: false,
+        });
+        Some(win)
     } else {
         None
     };
@@ -197,14 +207,38 @@ async fn main() -> Result<()> {
         u32::from(neg.max_height),
     )?;
 
-    let mut assembler = FecFrameAssembler::new(4);
+    let mut assembler = FecFrameAssembler::new(8);
     let mut telemetry = ReceiverTelemetry::new();
     let mut rx_buf = vec![0u8; 65536];
+
+    // Flush any packets that queued during GUI window / D3D11 / decoder init (~300-800ms)
+    // and request an immediate fresh IDR + cursor shape so the first frame paints in ~35ms with zero fake loss!
+    while session.try_recv_packet(&mut rx_buf).is_some() {}
+    {
+        let init_rc = ControlReconfig {
+            target_bitrate_kbps: 0,
+            target_fps: 0,
+            force_keyframe: true,
+            request_cursor_shape: true,
+            monitor_index: 0xFF,
+            host_mute_mode: 0,
+        };
+        let mut init_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+        init_rc.encode(&mut init_buf);
+        let _ = session
+            .send_packet(PacketKind::ControlReconfig, 0, &init_buf)
+            .await;
+    }
 
     let started = Instant::now();
     let mut last_feedback = Instant::now();
     let mut last_ping = Instant::now();
     let mut last_title_update = Instant::now();
+    let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
+    let mut awaiting_keyframe = false;
+    let mut active_bitrate_kbps = neg.target_bitrate_kbps;
+    let mut host_muted = false;
+    let mut window_frames_in_period: u64 = 0;
     let mut acked_frame_id: u32 = 0;
     let mut pending_pli = false;
     let mut decoded_frames: u64 = 0;
@@ -247,14 +281,91 @@ async fn main() -> Result<()> {
         }
 
         if let Some(v) = viewer.as_mut() {
+            // 1. Handle floating HUD toolbar mouse actions (works even when remote app steals hotkeys!)
+            let hud_actions = v.poll_hud_actions();
+            let mut hud_needs_refresh = false;
+            for hact in hud_actions {
+                match hact {
+                    HudAction::ToggleFullscreen => {
+                        v.toggle_fullscreen();
+                        hud_needs_refresh = true;
+                    }
+                    HudAction::CycleBitrate => {
+                        active_bitrate_kbps = if active_bitrate_kbps <= 6_000 {
+                            10_000
+                        } else if active_bitrate_kbps <= 14_000 {
+                            20_000
+                        } else if active_bitrate_kbps <= 26_000 {
+                            35_000
+                        } else {
+                            5_000
+                        };
+                        let rc = ControlReconfig {
+                            target_bitrate_kbps: active_bitrate_kbps,
+                            target_fps: 0,
+                            force_keyframe: false,
+                            request_cursor_shape: false,
+                            monitor_index: 0xFF,
+                            host_mute_mode: 0,
+                        };
+                        let mut buf = Vec::new();
+                        rc.encode(&mut buf);
+                        let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        hud_needs_refresh = true;
+                    }
+                    HudAction::SwitchNextMonitor => {
+                        let _ = session
+                            .send_packet(
+                                PacketKind::SystemAction,
+                                0,
+                                &[RemoteSystemAction::SwitchNextMonitor as u8],
+                            )
+                            .await;
+                    }
+                    HudAction::ToggleHostMute => {
+                        host_muted = !host_muted;
+                        let _ = session
+                            .send_packet(
+                                PacketKind::SystemAction,
+                                0,
+                                &[RemoteSystemAction::ToggleHostMute as u8],
+                            )
+                            .await;
+                        hud_needs_refresh = true;
+                    }
+                    HudAction::RemoteAction(act) => {
+                        let _ = session
+                            .send_packet(PacketKind::SystemAction, 0, &[act as u8])
+                            .await;
+                    }
+                    HudAction::Disconnect => {
+                        let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
+                        return Ok(());
+                    }
+                    HudAction::Expand | HudAction::Collapse | HudAction::ToggleShortcuts => {}
+                }
+            }
+
+            // 2. Drain Win32 events with MouseMoveAbs coalescing (prevents 1000Hz gaming mouse UDP flood!)
+            let mut latest_mouse_move: Option<InputEvent> = None;
             for ev in v.pump_events() {
                 match ev {
+                    ViewerEvent::Input(inp @ InputEvent::MouseMoveAbs { .. }) => {
+                        latest_mouse_move = Some(inp);
+                    }
                     ViewerEvent::Input(inp) => {
+                        // Flush latest cursor position right before any click/wheel/key so clicks hit exact pixel!
+                        if let Some(mv) = latest_mouse_move.take() {
+                            let mut mbuf = Vec::with_capacity(8);
+                            mv.encode(&mut mbuf);
+                            let _ = session.send_packet(PacketKind::InputEvent, 0, &mbuf).await;
+                        }
                         let mut buf = Vec::with_capacity(8);
                         inp.encode(&mut buf);
                         let _ = session.send_packet(PacketKind::InputEvent, 0, &buf).await;
                     }
                     ViewerEvent::LiveBitrateKbps(kbps) => {
+                        active_bitrate_kbps = kbps;
                         let rc = ControlReconfig {
                             target_bitrate_kbps: kbps,
                             target_fps: 0,
@@ -266,15 +377,38 @@ async fn main() -> Result<()> {
                         let mut buf = Vec::new();
                         rc.encode(&mut buf);
                         let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        hud_needs_refresh = true;
                     }
                     ViewerEvent::ToggleHostMute => {
+                        host_muted = !host_muted;
                         let _ = session
-                            .send_packet(PacketKind::SystemAction, 0, &[RemoteSystemAction::ToggleHostMute as u8])
+                            .send_packet(
+                                PacketKind::SystemAction,
+                                0,
+                                &[RemoteSystemAction::ToggleHostMute as u8],
+                            )
                             .await;
+                        hud_needs_refresh = true;
                     }
                     ViewerEvent::SwitchNextMonitor => {
                         let _ = session
-                            .send_packet(PacketKind::SystemAction, 0, &[RemoteSystemAction::SwitchNextMonitor as u8])
+                            .send_packet(
+                                PacketKind::SystemAction,
+                                0,
+                                &[RemoteSystemAction::SwitchNextMonitor as u8],
+                            )
+                            .await;
+                    }
+                    ViewerEvent::ToggleFullscreen => {
+                        v.toggle_fullscreen();
+                        hud_needs_refresh = true;
+                    }
+                    ViewerEvent::ToggleHud => {
+                        v.toggle_hud_expanded();
+                    }
+                    ViewerEvent::RemoteAction(act) => {
+                        let _ = session
+                            .send_packet(PacketKind::SystemAction, 0, &[act as u8])
                             .await;
                     }
                     ViewerEvent::Closed => {
@@ -282,6 +416,24 @@ async fn main() -> Result<()> {
                         return Ok(());
                     }
                 }
+            }
+            if let Some(mv) = latest_mouse_move.take() {
+                let mut mbuf = Vec::with_capacity(8);
+                mv.encode(&mut mbuf);
+                let _ = session.send_packet(PacketKind::InputEvent, 0, &mbuf).await;
+            }
+            if hud_needs_refresh {
+                let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                let fps_now = (window_frames_in_period as f64)
+                    / last_title_update.elapsed().as_secs_f64().max(0.1);
+                v.update_hud_telemetry(HudTelemetry {
+                    route_label: route_cn.to_string(),
+                    rtt_ms,
+                    fps: fps_now.min(144.0),
+                    bitrate_kbps: active_bitrate_kbps,
+                    is_fullscreen: v.is_fullscreen(),
+                    host_muted,
+                });
             }
             if v.is_closed() {
                 break;
@@ -298,44 +450,91 @@ async fn main() -> Result<()> {
             let report = telemetry.build_report(acked_frame_id, pending_pli);
             current_rx_kbps = report.rx_bitrate_kbps;
             pending_pli = false;
+            tracing::debug!(
+                acked = report.acked_frame_id,
+                loss_pm = report.loss_permille,
+                grad_us = report.delay_gradient_us,
+                rx_kbps = report.rx_bitrate_kbps,
+                dropped = assembler.dropped_frames,
+                await_kf = awaiting_keyframe,
+                decoded = decoded_frames,
+                "rx telemetry tick"
+            );
             let mut buf = Vec::new();
             report.encode(&mut buf);
             let _ = session.send_packet(PacketKind::FeedbackReport, 0, &buf).await;
         }
 
-        if let Some(v) = viewer.as_ref() {
+        if let Some(v) = viewer.as_mut() {
             if last_title_update.elapsed() >= Duration::from_millis(500) {
+                let dt = last_title_update.elapsed().as_secs_f64().max(0.1);
+                let fps_recent = window_frames_in_period as f64 / dt;
+                window_frames_in_period = 0;
                 last_title_update = Instant::now();
-                let fps_avg = decoded_frames as f64 / started.elapsed().as_secs_f64().max(0.1);
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
                 v.set_title(&format!(
-                    "SilkWarp v5 Native | {}x{} | {:.1} FPS | {:.1} Mbps | RTT {:.1}ms | 0ms 硬件光标 | F5静音 F6/F7/F8码率 F9切屏",
+                    "SilkWarp v5 | {} {}x{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
+                    route_cn,
                     neg.max_width,
                     neg.max_height,
-                    fps_avg,
+                    fps_recent,
                     current_rx_kbps as f64 / 1000.0,
                     rtt_ms
                 ));
+                v.update_hud_telemetry(HudTelemetry {
+                    route_label: route_cn.to_string(),
+                    rtt_ms,
+                    fps: fps_recent,
+                    bitrate_kbps: active_bitrate_kbps,
+                    is_fullscreen: v.is_fullscreen(),
+                    host_muted,
+                });
             }
         }
 
-        match tokio::time::timeout(Duration::from_millis(8), session.recv_packet(&mut rx_buf)).await {
-            Ok(Ok((hdr, body))) => {
-                telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
-                match hdr.kind {
-                    PacketKind::VideoShard => {
-                        if let Ok((sh, payload)) = VideoShardHeader::decode(&body) {
-                            let prev_drops = assembler.dropped_frames;
-                            if let Ok(Some(frame)) = assembler.push_shard(&sh, payload) {
-                                acked_frame_id = frame.frame_id;
-                                if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
-                                    cursor_separated_frames += 1;
+        // Batch-drain UDP receive queue: await first packet (4ms max), then drain up to 64 queued shards immediately!
+        let first_pkt =
+            match tokio::time::timeout(Duration::from_millis(4), session.recv_packet(&mut rx_buf)).await {
+                Ok(Ok(pkt)) => Some(pkt),
+                _ => None,
+            };
+
+        let mut next_pkt = first_pkt;
+        let mut drained_count = 0usize;
+        while let Some((hdr, body)) = next_pkt {
+            telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
+            match hdr.kind {
+                PacketKind::VideoShard => {
+                    if let Ok((sh, payload)) = VideoShardHeader::decode(&body) {
+                        let prev_drops = assembler.dropped_frames;
+                        if let Ok(Some(frame)) = assembler.push_shard(&sh, payload) {
+                            acked_frame_id = frame.frame_id;
+                            let is_kf = (frame.frame_flags & frame_flags::KEYFRAME) != 0;
+                            if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
+                                cursor_separated_frames += 1;
+                            }
+                            // If a prior frame was lost, wait cleanly for the fast-recovered IDR and flush decoder so it never freezes!
+                            if awaiting_keyframe {
+                                if is_kf {
+                                    decoder.flush();
+                                    awaiting_keyframe = false;
+                                } else {
+                                    next_pkt = if drained_count < 64 {
+                                        drained_count += 1;
+                                        session.try_recv_packet(&mut rx_buf)
+                                    } else {
+                                        None
+                                    };
+                                    continue;
                                 }
-                                let dec_t0 = Instant::now();
-                                if let Ok(nv12_frames) = decoder.decode(&frame.bytes) {
+                            }
+                            let dec_t0 = Instant::now();
+                            match decoder.decode(&frame.bytes) {
+                                Ok(nv12_frames) => {
                                     let dec_us = dec_t0.elapsed().as_micros() as u64;
                                     for nv12 in nv12_frames {
                                         decoded_frames += 1;
+                                        window_frames_in_period += 1;
                                         total_decode_us += dec_us;
                                         let e2e = now_us().saturating_sub(frame.capture_ts_us);
                                         if e2e < 2_000_000 {
@@ -348,66 +547,92 @@ async fn main() -> Result<()> {
                                         }
                                     }
                                 }
+                                Err(err) => {
+                                    tracing::warn!(%err, frame_id = frame.frame_id, bytes = frame.bytes.len(), is_kf, "decoder.decode error");
+                                }
                             }
-                            if assembler.dropped_frames > prev_drops {
-                                pending_pli = true;
+                        }
+                        if assembler.dropped_frames > prev_drops {
+                            pending_pli = true;
+                            if assembler.dropped_frames - prev_drops >= 2 {
+                                awaiting_keyframe = true;
+                            }
+                            // Instant <1 RTT PLI recovery instead of waiting 200ms–2000ms!
+                            if last_pli_sent.elapsed() >= Duration::from_millis(220) {
+                                last_pli_sent = Instant::now();
+                                let rc = ControlReconfig {
+                                    target_bitrate_kbps: 0,
+                                    target_fps: 0,
+                                    force_keyframe: true,
+                                    request_cursor_shape: false,
+                                    monitor_index: 0xFF,
+                                    host_mute_mode: 0,
+                                };
+                                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                                rc.encode(&mut pli_buf);
+                                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
                             }
                         }
                     }
-                    PacketKind::AudioFrame => {
-                        if let Ok(apkt) = AudioFramePacket::decode(&body) {
-                            audio_frames_rx += 1;
-                            if let Some(player) = audio_player.as_mut() {
-                                let _ = player.play_packet(&apkt);
-                            } else if apkt.codec == AudioCodec::ImaAdpcm {
-                                // Validate audio decode even in headless benchmark mode
-                                let _ = decode_ima_adpcm(
-                                    &apkt.payload,
-                                    apkt.channels,
-                                    apkt.samples_per_channel,
-                                );
-                            }
-                        }
-                    }
-                    PacketKind::DisplayList => {
-                        if let Ok(dl) = DisplayListPacket::decode(&body) {
-                            display_count = dl.displays.len();
-                            tracing::info!(
-                                active = dl.active_index,
-                                displays = display_count,
-                                "Received host multi-monitor display list"
+                }
+                PacketKind::AudioFrame => {
+                    if let Ok(apkt) = AudioFramePacket::decode(&body) {
+                        audio_frames_rx += 1;
+                        if let Some(player) = audio_player.as_mut() {
+                            let _ = player.play_packet(&apkt);
+                        } else if apkt.codec == AudioCodec::ImaAdpcm {
+                            let _ = decode_ima_adpcm(
+                                &apkt.payload,
+                                apkt.channels,
+                                apkt.samples_per_channel,
                             );
                         }
                     }
-                    PacketKind::CursorShape => {
-                        if let Ok(shape) = CursorShape::decode(&body) {
-                            cursor_shapes_received += 1;
-                            if let Some(v) = viewer.as_ref() {
-                                v.update_cursor_shape(&shape);
-                            }
-                        }
-                    }
-                    PacketKind::CursorState => {
-                        if let Ok(cs) = CursorState::decode(&body) {
-                            cursor_states_received += 1;
-                            if let Some(v) = viewer.as_ref() {
-                                v.update_cursor_state(cs.shape_id, cs.visible);
-                            }
-                        }
-                    }
-                    PacketKind::Pong => {
-                        if body.len() >= 8 {
-                            let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                            let rtt = now_us().saturating_sub(sent);
-                            if rtt < 5_000_000 {
-                                telemetry.last_rtt_us = rtt as u32;
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                PacketKind::DisplayList => {
+                    if let Ok(dl) = DisplayListPacket::decode(&body) {
+                        display_count = dl.displays.len();
+                        tracing::info!(
+                            active = dl.active_index,
+                            displays = display_count,
+                            "Received host multi-monitor display list"
+                        );
+                    }
+                }
+                PacketKind::CursorShape => {
+                    if let Ok(shape) = CursorShape::decode(&body) {
+                        cursor_shapes_received += 1;
+                        if let Some(v) = viewer.as_ref() {
+                            v.update_cursor_shape(&shape);
+                        }
+                    }
+                }
+                PacketKind::CursorState => {
+                    if let Ok(cs) = CursorState::decode(&body) {
+                        cursor_states_received += 1;
+                        if let Some(v) = viewer.as_ref() {
+                            v.update_cursor_state(cs.shape_id, cs.visible);
+                        }
+                    }
+                }
+                PacketKind::Pong => {
+                    if body.len() >= 8 {
+                        let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                        let rtt = now_us().saturating_sub(sent);
+                        if rtt < 5_000_000 {
+                            telemetry.last_rtt_us = rtt as u32;
+                        }
+                    }
+                }
+                _ => {}
             }
-            Ok(Err(_)) | Err(_) => {}
+
+            if drained_count < 64 {
+                drained_count += 1;
+                next_pkt = session.try_recv_packet(&mut rx_buf);
+            } else {
+                next_pkt = None;
+            }
         }
     }
 

@@ -10,7 +10,7 @@
 use crate::{ProtoError, VideoCodec, VideoShardHeader};
 use std::collections::BTreeMap;
 
-pub const MAX_PARITY_SHARDS: u16 = 16;
+pub const MAX_PARITY_SHARDS: u16 = 64;
 
 #[derive(Debug, Clone)]
 pub struct EncodedShard {
@@ -293,12 +293,18 @@ impl FecFrameAssembler {
             let completed = self.frames.remove(&hdr.frame_id).unwrap().finalize(hdr.frame_id);
             self.total_recovered_shards += u64::from(completed.recovered_shards);
             self.highest_completed_frame = hdr.frame_id;
-            // Drop any incomplete older frames so live streaming stays ultra-low-latency.
+            // Drop incomplete older P-frames so live streaming stays ultra-low-latency,
+            // BUT never prematurely evict an older in-flight KEYFRAME just because a tiny P-frame arrived first!
+            let completed_is_kf = (completed.frame_flags & crate::frame_flags::KEYFRAME) != 0;
             let stale: Vec<u32> = self
                 .frames
-                .keys()
-                .copied()
-                .filter(|&fid| fid < hdr.frame_id)
+                .iter()
+                .filter(|(&fid, pf)| {
+                    fid < hdr.frame_id
+                        && (completed_is_kf
+                            || (pf.frame_flags & crate::frame_flags::KEYFRAME) == 0)
+                })
+                .map(|(&fid, _)| fid)
                 .collect();
             for fid in stale {
                 self.frames.remove(&fid);

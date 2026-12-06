@@ -53,6 +53,7 @@ pub struct AbrController {
     cfg: AbrConfig,
     current_bitrate_kbps: u32,
     last_applied_bitrate_kbps: u32,
+    min_fec_permille: u16,
     fec_ratio_permille: u16,
     smoothed_gradient_ms: f32,
     state: CongestionState,
@@ -68,10 +69,20 @@ impl AbrController {
             cfg,
             current_bitrate_kbps: initial,
             last_applied_bitrate_kbps: initial,
+            min_fec_permille: 80,
             fec_ratio_permille: 80, // light 8% baseline protection (1 parity shard on most frames)
             smoothed_gradient_ms: 0.0,
             state: CongestionState::Normal,
             clean_ticks: 0,
+        }
+    }
+
+    /// Raises baseline FEC floor (e.g. `120` permille on public relay links) so burst drops recover in 0ms.
+    pub fn set_baseline_fec_permille(&mut self, floor: u16) {
+        let clamped = floor.clamp(60, 220);
+        self.min_fec_permille = clamped;
+        if self.fec_ratio_permille < clamped {
+            self.fec_ratio_permille = clamped;
         }
     }
 
@@ -83,10 +94,10 @@ impl AbrController {
         self.fec_ratio_permille
     }
 
-    /// Applies an explicit user quality profile ceiling without restarting the stream.
+    /// Applies an explicit user quality profile ceiling (up or down) without restarting the stream.
     pub fn set_user_target_bitrate(&mut self, target_kbps: u32) -> AbrDecision {
-        let clamped = target_kbps.clamp(self.cfg.min_bitrate_kbps, self.cfg.max_bitrate_kbps);
-        self.cfg.max_bitrate_kbps = clamped.max(self.cfg.min_bitrate_kbps);
+        let clamped = target_kbps.clamp(self.cfg.min_bitrate_kbps, 50_000);
+        self.cfg.max_bitrate_kbps = clamped;
         self.current_bitrate_kbps = clamped;
         self.last_applied_bitrate_kbps = clamped;
         self.clean_ticks = 0;
@@ -148,8 +159,11 @@ impl AbrController {
                         .min(self.cfg.max_bitrate_kbps);
                 }
                 // Relax FEC overhead once link has been clean for >2.5s.
-                if self.clean_ticks >= 12 && self.fec_ratio_permille > 80 {
-                    self.fec_ratio_permille = self.fec_ratio_permille.saturating_sub(20).max(80);
+                if self.clean_ticks >= 12 && self.fec_ratio_permille > self.min_fec_permille {
+                    self.fec_ratio_permille = self
+                        .fec_ratio_permille
+                        .saturating_sub(20)
+                        .max(self.min_fec_permille);
                 }
             } else if self.state == CongestionState::Overusing {
                 self.state = CongestionState::Recovering;

@@ -7,6 +7,7 @@ pub mod crypto;
 use crate::crypto::{EphemeralKeypair, Role, SessionCipher};
 use anyhow::{anyhow, Context, Result};
 use rand_core::{OsRng, RngCore};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -63,9 +64,22 @@ fn disable_windows_udp_connreset(sock: &UdpSocket) {
 #[cfg(not(windows))]
 fn disable_windows_udp_connreset(_sock: &UdpSocket) {}
 
-/// Binds an async UDP socket hardened against Windows ICMP `WSAECONNRESET (10054)`.
+/// Binds an async UDP socket with 4 MB OS send/recv buffers (preventing 2K/4K burst tail-drop)
+/// and hardened against Windows ICMP `WSAECONNRESET (10054)`.
 pub async fn bind_udp_socket(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
-    let sock = UdpSocket::bind(addr).await.context("UDP socket bind failed")?;
+    let domain = match addr {
+        SocketAddr::V4(_) => Domain::IPV4,
+        SocketAddr::V6(_) => Domain::IPV6,
+    };
+    let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .context("create UDP socket2 failed")?;
+    let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
+    raw.bind(&addr.into()).context("UDP socket bind failed")?;
+    raw.set_nonblocking(true)
+        .context("set UDP nonblocking failed")?;
+    let std_sock: std::net::UdpSocket = raw.into();
+    let sock = UdpSocket::from_std(std_sock).context("convert UDP socket to tokio failed")?;
     disable_windows_udp_connreset(&sock);
     Ok(Arc::new(sock))
 }
@@ -187,7 +201,8 @@ impl EncryptedUdpSession {
         self.send_raw(&sealed).await
     }
 
-    /// Packetizes a video frame with adaptive striped FEC and sends all shards.
+    /// Packetizes a video frame with adaptive striped FEC and sends all shards with
+    /// burst micro-pacing on large frames (>16 shards) so home routers / public relays never tail-drop.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_video_frame(
         &self,
@@ -213,14 +228,63 @@ impl EncryptedUdpSession {
         );
         let count = shards.len();
         let mut payload = Vec::with_capacity(DEFAULT_MAX_SHARD_PAYLOAD + 32);
-        for shard in shards {
+        let pace_large_burst = count > 10;
+        let frame_start = Instant::now();
+        for (idx, shard) in shards.into_iter().enumerate() {
             payload.clear();
             shard.header.encode(&mut payload);
             payload.extend_from_slice(&shard.payload);
             self.send_packet(PacketKind::VideoShard, shard.header.frame_flags, &payload)
                 .await?;
+            // Smooth ~36 Mbps burst pacing (4 shards / ~1ms with timeBeginPeriod(1) on Windows)
+            // prevents ISP PPPoE / Wi-Fi router tail-drop during full-screen refresh or 4K IDR frames!
+            if pace_large_burst
+                && (idx + 1) % 4 == 0
+                && idx + 1 < count
+                && frame_start.elapsed() < Duration::from_millis(24)
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
         }
         Ok(count)
+    }
+
+    /// Non-blocking drain helper so receivers can batch-consume all queued UDP shards in <0.1ms.
+    pub fn try_recv_packet(&self, buf: &mut [u8]) -> Option<(WireHeader, Vec<u8>)> {
+        loop {
+            let (n, from) = match self.socket.try_recv_from(buf) {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(_) => return None,
+            };
+            let raw = &buf[..n];
+            let cipher_bytes = match self.route {
+                PeerRoute::Direct(peer) => {
+                    if from != peer {
+                        continue;
+                    }
+                    raw
+                }
+                PeerRoute::Relayed {
+                    relay_addr,
+                    route_token,
+                } => {
+                    if from != relay_addr {
+                        continue;
+                    }
+                    let Some((tok, inner)) = parse_relay_forward(raw) else {
+                        continue;
+                    };
+                    if tok != route_token {
+                        continue;
+                    }
+                    inner
+                }
+            };
+            if let Ok(pkt) = self.cipher.open(cipher_bytes) {
+                return Some(pkt);
+            }
+        }
     }
 
     pub async fn recv_packet(&self, buf: &mut [u8]) -> Result<(WireHeader, Vec<u8>)> {

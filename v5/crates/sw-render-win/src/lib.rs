@@ -2,16 +2,18 @@
 //! 0ms hardware `HCURSOR`, live no-restart bitrate hotkeys, and zero-overhead
 //! D3D11 VideoProcessor NV12 -> BGRA presentation.
 
+pub mod hud_toolbar;
 pub mod native_cursor;
 
 #[cfg(windows)]
 mod win_impl {
+    use crate::hud_toolbar::{FloatingHudToolbar, HudAction, HudTelemetry};
     use crate::native_cursor::NativeCursorManager;
     use anyhow::{anyhow, Context, Result};
     use std::cell::RefCell;
     use std::sync::mpsc::{self, Receiver, Sender};
     use sw_codec_win::{create_gpu_texture, upload_nv12_to_texture, DecodedNv12Frame, GpuColorConverter};
-    use sw_proto::{cursor::CursorShape, InputEvent};
+    use sw_proto::{cursor::CursorShape, InputEvent, RemoteSystemAction};
     use windows::{
         core::{w, Interface, HSTRING},
         Win32::{
@@ -34,19 +36,27 @@ mod win_impl {
                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 },
+                Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
             },
             System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
             UI::{
-                Input::KeyboardAndMouse::{VK_F5, VK_F6, VK_F7, VK_F8, VK_F9},
+                Input::KeyboardAndMouse::{
+                    GetKeyState, VK_BACK, VK_CONTROL, VK_END, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
+                    VK_MENU, VK_RETURN,
+                },
                 WindowsAndMessaging::{
                     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-                    GetClientRect, PeekMessageW, PostQuitMessage, RegisterClassW, SendMessageW,
-                    SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-                    CW_USEDEFAULT, HICON, HTCLIENT, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG,
-                    PM_REMOVE, SW_SHOW, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
+                    GetClientRect, GetWindowLongW, GetWindowPlacement, PeekMessageW,
+                    PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongW,
+                    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+                    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON, HTCLIENT, HWND_TOP,
+                    ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SC_KEYMENU,
+                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                    SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
                     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
                     WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-                    WM_SETICON, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                    WM_SETICON, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+                    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
                 },
             },
         },
@@ -55,12 +65,18 @@ mod win_impl {
     #[derive(Debug, Clone)]
     pub enum ViewerEvent {
         Input(InputEvent),
-        /// Live no-restart bitrate switch triggered by F6/F7/F8.
+        /// Live no-restart bitrate switch triggered by F6/F7/F8, Ctrl+Alt+1..4, or floating HUD.
         LiveBitrateKbps(u32),
-        /// Toggle host speaker mute (F5).
+        /// Toggle host speaker mute (F5 / Ctrl+Alt+M / HUD).
         ToggleHostMute,
-        /// Switch next remote monitor (F9).
+        /// Switch next remote monitor (F9 / Ctrl+Alt+S / HUD).
         SwitchNextMonitor,
+        /// Toggle UU-style borderless fullscreen (Alt+Enter / Ctrl+Alt+F / HUD).
+        ToggleFullscreen,
+        /// Toggle floating HUD toolbar expansion (Ctrl+Alt+T).
+        ToggleHud,
+        /// Send a remote system shortcut (Win+D, Alt+Tab, TaskManager, Win+E, LockScreen).
+        RemoteAction(RemoteSystemAction),
         Closed,
     }
 
@@ -132,9 +148,118 @@ mod win_impl {
                 emit_event(ViewerEvent::Input(InputEvent::MouseWheel { dx: 0, dy: delta }));
                 return LRESULT(0);
             }
-            WM_KEYDOWN | WM_KEYUP => {
-                let down = msg == WM_KEYDOWN;
+            WM_SYSCOMMAND => {
+                // Suppress Alt-activated native window menu beep so Alt shortcuts work seamlessly
+                if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize {
+                    return LRESULT(0);
+                }
+            }
+            WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
                 let vk = wparam.0 as u16;
+                let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                    || msg == WM_SYSKEYDOWN
+                    || msg == WM_SYSKEYUP;
+
+                // Alt+Enter -> Borderless Fullscreen toggle (suppress beep on both down & up!)
+                if alt_down && vk == VK_RETURN.0 {
+                    if down {
+                        emit_event(ViewerEvent::ToggleFullscreen);
+                    }
+                    return LRESULT(0);
+                }
+
+                // In-screen Ctrl+Alt+* local anti-intercept shortcuts (work reliably even in fullscreen!)
+                if ctrl_down && alt_down {
+                    let handled = match vk {
+                        0x46 => {
+                            // Ctrl+Alt+F: Toggle Fullscreen
+                            if down {
+                                emit_event(ViewerEvent::ToggleFullscreen);
+                            }
+                            true
+                        }
+                        0x54 => {
+                            // Ctrl+Alt+T: Expand/Collapse Floating HUD Toolbar
+                            if down {
+                                emit_event(ViewerEvent::ToggleHud);
+                            }
+                            true
+                        }
+                        0x4D => {
+                            // Ctrl+Alt+M: Toggle Remote Host Mute
+                            if down {
+                                emit_event(ViewerEvent::ToggleHostMute);
+                            }
+                            true
+                        }
+                        0x53 => {
+                            // Ctrl+Alt+S: Switch Remote Monitor
+                            if down {
+                                emit_event(ViewerEvent::SwitchNextMonitor);
+                            }
+                            true
+                        }
+                        0x31 => {
+                            if down {
+                                emit_event(ViewerEvent::LiveBitrateKbps(5_000));
+                            }
+                            true
+                        }
+                        0x32 => {
+                            if down {
+                                emit_event(ViewerEvent::LiveBitrateKbps(10_000));
+                            }
+                            true
+                        }
+                        0x33 => {
+                            if down {
+                                emit_event(ViewerEvent::LiveBitrateKbps(20_000));
+                            }
+                            true
+                        }
+                        0x34 => {
+                            if down {
+                                emit_event(ViewerEvent::LiveBitrateKbps(35_000));
+                            }
+                            true
+                        }
+                        0x44 => {
+                            // Ctrl+Alt+D: Remote Win+D Show Desktop
+                            if down {
+                                emit_event(ViewerEvent::RemoteAction(RemoteSystemAction::ShowDesktop));
+                            }
+                            true
+                        }
+                        0x4C => {
+                            // Ctrl+Alt+L: Lock Remote PC
+                            if down {
+                                emit_event(ViewerEvent::RemoteAction(RemoteSystemAction::LockScreen));
+                            }
+                            true
+                        }
+                        x if x == VK_END.0 => {
+                            // Ctrl+Alt+End: Open Remote Task Manager
+                            if down {
+                                emit_event(ViewerEvent::RemoteAction(RemoteSystemAction::TaskManager));
+                            }
+                            true
+                        }
+                        x if x == VK_BACK.0 => {
+                            // Ctrl+Alt+Backspace: Disconnect cleanly
+                            if down {
+                                emit_event(ViewerEvent::Closed);
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        return LRESULT(0);
+                    }
+                }
+
                 if down && vk == VK_F5.0 {
                     emit_event(ViewerEvent::ToggleHostMute);
                     return LRESULT(0);
@@ -199,6 +324,11 @@ mod win_impl {
         bb_w: u32,
         bb_h: u32,
         events_rx: Receiver<ViewerEvent>,
+        hud_rx: Receiver<HudAction>,
+        hud: Option<FloatingHudToolbar>,
+        is_fullscreen: bool,
+        saved_style: i32,
+        saved_placement: WINDOWPLACEMENT,
         closed: bool,
     }
 
@@ -351,6 +481,9 @@ mod win_impl {
                 (sc, waitable)
             };
 
+            let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
+            let hud = FloatingHudToolbar::new(hwnd, hud_tx, HudTelemetry::default()).ok();
+
             Ok(Self {
                 hwnd,
                 device,
@@ -364,8 +497,122 @@ mod win_impl {
                 bb_w: width.max(64),
                 bb_h: height.max(64),
                 events_rx: rx,
+                hud_rx,
+                hud,
+                is_fullscreen: false,
+                saved_style: WS_OVERLAPPEDWINDOW.0 as i32,
+                saved_placement: WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                },
                 closed: false,
             })
+        }
+
+        pub fn is_fullscreen(&self) -> bool {
+            self.is_fullscreen
+        }
+
+        /// Toggles UU-style borderless fullscreen on the active monitor with zero restart.
+        pub fn toggle_fullscreen(&mut self) -> bool {
+            unsafe {
+                if !self.is_fullscreen {
+                    self.saved_placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+                    let _ = GetWindowPlacement(self.hwnd, &mut self.saved_placement);
+                    self.saved_style = GetWindowLongW(self.hwnd, GWL_STYLE);
+
+                    let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                        let rc = mi.rcMonitor;
+                        let _ = SetWindowLongW(
+                            self.hwnd,
+                            GWL_STYLE,
+                            (WS_POPUP | WS_VISIBLE).0 as i32,
+                        );
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            HWND_TOP,
+                            rc.left,
+                            rc.top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                        );
+                        self.is_fullscreen = true;
+                        // Show floating toolbar immediately on entering fullscreen so exit/shortcuts are unmistakable!
+                        if let Some(hud) = self.hud.as_mut() {
+                            hud.set_expanded(true);
+                        }
+                    }
+                } else {
+                    let _ = SetWindowLongW(self.hwnd, GWL_STYLE, self.saved_style);
+                    let _ = SetWindowPlacement(self.hwnd, &self.saved_placement);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOOWNERZORDER
+                            | SWP_FRAMECHANGED,
+                    );
+                    self.is_fullscreen = false;
+                    if let Some(hud) = self.hud.as_mut() {
+                        hud.set_expanded(false);
+                    }
+                }
+            }
+            self.is_fullscreen
+        }
+
+        pub fn toggle_hud_expanded(&mut self) {
+            if let Some(hud) = self.hud.as_mut() {
+                hud.toggle_expanded();
+            }
+        }
+
+        pub fn update_hud_telemetry(&mut self, mut telemetry: HudTelemetry) {
+            telemetry.is_fullscreen = self.is_fullscreen;
+            if let Some(hud) = self.hud.as_mut() {
+                hud.update_telemetry(telemetry);
+            }
+        }
+
+        /// Drains all mouse clicks from the floating HUD toolbar and translates them cleanly.
+        pub fn poll_hud_actions(&mut self) -> Vec<HudAction> {
+            let mut actions = Vec::new();
+            while let Ok(act) = self.hud_rx.try_recv() {
+                match act {
+                    HudAction::Expand => {
+                        if let Some(hud) = self.hud.as_mut() {
+                            hud.set_expanded(true);
+                        }
+                    }
+                    HudAction::Collapse => {
+                        if let Some(hud) = self.hud.as_mut() {
+                            hud.set_expanded(false);
+                        }
+                    }
+                    HudAction::ToggleShortcuts => {
+                        if let Some(hud) = self.hud.as_mut() {
+                            hud.toggle_shortcuts();
+                        }
+                    }
+                    other => actions.push(other),
+                }
+            }
+            if let Some(hud) = self.hud.as_mut() {
+                hud.sync_to_owner(false);
+            }
+            actions
         }
 
         pub fn device(&self) -> &ID3D11Device {
@@ -457,7 +704,8 @@ mod win_impl {
             }
 
             unsafe {
-                let _ = WaitForSingleObject(self.waitable, 16);
+                // Non-blocking 1ms wait so SwapChain never stalls incoming UDP shard draining!
+                let _ = WaitForSingleObject(self.waitable, 1);
             }
             let backbuffer: ID3D11Texture2D = unsafe { self.swap_chain.GetBuffer(0)? };
             let mut bb_desc = D3D11_TEXTURE2D_DESC::default();
@@ -589,3 +837,5 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{NativeViewerWindow, ViewerEvent};
+#[cfg(windows)]
+pub use hud_toolbar::{HudAction, HudTelemetry};
