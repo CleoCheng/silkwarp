@@ -32,6 +32,7 @@ mod win_hud {
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
+                HiDpi::GetDpiForWindow,
                 Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON},
                 WindowsAndMessaging::{
                     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
@@ -121,8 +122,14 @@ mod win_hud {
         position_dirty: bool,
         toast_text: Option<String>,
         toast_until: Option<Instant>,
+        dpi_scale: f32,
         font_regular: HFONT,
         font_small: HFONT,
+    }
+
+    #[inline]
+    fn dp(scale: f32, px: i32) -> i32 {
+        ((px as f32) * scale).round() as i32
     }
 
     impl Drop for HudRuntimeState {
@@ -170,13 +177,14 @@ mod win_hud {
 
     fn rebuild_buttons(st: &mut HudRuntimeState) {
         st.buttons.clear();
+        let sc = st.dpi_scale;
         if !st.expanded {
             st.buttons.push(HudButton {
                 rect: RECT {
                     left: 0,
                     top: 0,
-                    right: PILL_W,
-                    bottom: PILL_H,
+                    right: dp(sc, PILL_W),
+                    bottom: dp(sc, PILL_H),
                 },
                 label: String::new(),
                 action: HudAction::Expand,
@@ -185,12 +193,13 @@ mod win_hud {
             return;
         }
 
-        // Top action row aligned cleanly to the right of the draggable telemetry area (x = 248..808)
-        let top = 7;
-        let bottom = 37;
-        let mut x = 248;
-        let gap = 6;
-        let mut push_btn = |w: i32, label: String, action: HudAction, accent: ButtonAccent| {
+        // Top action row aligned cleanly to the right of the draggable telemetry area (x = 248..808 logical)
+        let top = dp(sc, 7);
+        let bottom = dp(sc, 37);
+        let mut x = dp(sc, 248);
+        let gap = dp(sc, 6);
+        let mut push_btn = |w_log: i32, label: String, action: HudAction, accent: ButtonAccent| {
+            let w = dp(sc, w_log);
             st.buttons.push(HudButton {
                 rect: RECT {
                     left: x,
@@ -258,8 +267,8 @@ mod win_hud {
         push_btn(74, "断开 ×".into(), HudAction::Disconnect, ButtonAccent::Danger);
 
         if st.shortcuts_open {
-            let row_top = 50;
-            let row_bottom = 82;
+            let row_top = dp(sc, 50);
+            let row_bottom = dp(sc, 82);
             let items: [(&str, HudAction, ButtonAccent); 7] = [
                 (
                     "显示桌面",
@@ -297,9 +306,9 @@ mod win_hud {
                     ButtonAccent::Primary,
                 ),
             ];
-            let pad_x = 12;
-            let total_w = BAR_W - pad_x * 2;
-            let item_gap = 6;
+            let pad_x = dp(sc, 12);
+            let total_w = dp(sc, BAR_W) - pad_x * 2;
+            let item_gap = dp(sc, 6);
             let item_w = (total_w - item_gap * 6) / 7;
             for (idx, (lbl, act, acc)) in items.into_iter().enumerate() {
                 let left = pad_x + (idx as i32) * (item_w + item_gap);
@@ -361,6 +370,7 @@ mod win_hud {
                 return;
             };
             let toast = active_toast(st);
+            let sc = st.dpi_scale;
 
             if !st.expanded {
                 let hovered = st.hover_idx.is_some() || st.dragging;
@@ -369,7 +379,7 @@ mod win_hud {
                     let hp = CreatePen(PS_SOLID, 1, rgb(56, 189, 248));
                     let op = SelectObject(mem_dc, hp);
                     let ob = SelectObject(mem_dc, hb);
-                    let _ = RoundRect(mem_dc, 0, 0, w, h, 12, 12);
+                    let _ = RoundRect(mem_dc, 0, 0, w, h, dp(sc, 12), dp(sc, 12));
                     SelectObject(mem_dc, ob);
                     SelectObject(mem_dc, op);
                     let _ = DeleteObject(hb);
@@ -384,14 +394,22 @@ mod win_hud {
                     rgb(245, 158, 11)
                 };
                 let db = CreateSolidBrush(dot_color);
-                let dp = CreatePen(PS_SOLID, 1, dot_color);
-                let op = SelectObject(mem_dc, dp);
+                let dp_pen = CreatePen(PS_SOLID, 1, dot_color);
+                let op = SelectObject(mem_dc, dp_pen);
                 let ob = SelectObject(mem_dc, db);
-                let _ = RoundRect(mem_dc, 12, 9, 20, 17, 8, 8);
+                let _ = RoundRect(
+                    mem_dc,
+                    dp(sc, 12),
+                    dp(sc, 9),
+                    dp(sc, 20),
+                    dp(sc, 17),
+                    dp(sc, 8),
+                    dp(sc, 8),
+                );
                 SelectObject(mem_dc, ob);
                 SelectObject(mem_dc, op);
                 let _ = DeleteObject(db);
-                let _ = DeleteObject(dp);
+                let _ = DeleteObject(dp_pen);
 
                 let old_font = SelectObject(mem_dc, st.font_small);
                 SetTextColor(
@@ -417,9 +435,9 @@ mod win_hud {
                 };
                 let mut wide: Vec<u16> = HSTRING::from(&pill_txt).as_wide().to_vec();
                 let mut tr = RECT {
-                    left: 24,
+                    left: dp(sc, 24),
                     top: 0,
-                    right: w - 8,
+                    right: w - dp(sc, 8),
                     bottom: h,
                 };
                 DrawTextW(mem_dc, &mut wide, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -427,14 +445,22 @@ mod win_hud {
                 return;
             }
 
-            // Expanded bar: subtle 6-dot horizontal drag grip (x = 10..20)
+            // Expanded bar: subtle 6-dot horizontal drag grip (x = 10..20 logical)
             let grip_brush = CreateSolidBrush(rgb(100, 116, 139));
             let grip_pen = CreatePen(PS_SOLID, 1, rgb(100, 116, 139));
             let op = SelectObject(mem_dc, grip_pen);
             let ob = SelectObject(mem_dc, grip_brush);
             for gy in [15, 21, 27] {
                 for gx in [11, 16] {
-                    let _ = RoundRect(mem_dc, gx, gy, gx + 2, gy + 2, 2, 2);
+                    let _ = RoundRect(
+                        mem_dc,
+                        dp(sc, gx),
+                        dp(sc, gy),
+                        dp(sc, gx + 2),
+                        dp(sc, gy + 2),
+                        dp(sc, 2),
+                        dp(sc, 2),
+                    );
                 }
             }
             SelectObject(mem_dc, ob);
@@ -442,7 +468,7 @@ mod win_hud {
             let _ = DeleteObject(grip_brush);
             let _ = DeleteObject(grip_pen);
 
-            // Live status dot + telemetry OR transient confirmation toast (x = 26..242)
+            // Live status dot + telemetry OR transient confirmation toast (x = 26..242 logical)
             let dot_color = if toast.is_some() {
                 rgb(56, 189, 248)
             } else if st.telemetry.rtt_ms <= 60.0 {
@@ -451,14 +477,22 @@ mod win_hud {
                 rgb(245, 158, 11)
             };
             let db = CreateSolidBrush(dot_color);
-            let dp = CreatePen(PS_SOLID, 1, dot_color);
-            let op2 = SelectObject(mem_dc, dp);
+            let dp_pen = CreatePen(PS_SOLID, 1, dot_color);
+            let op2 = SelectObject(mem_dc, dp_pen);
             let ob2 = SelectObject(mem_dc, db);
-            let _ = RoundRect(mem_dc, 26, 18, 34, 26, 8, 8);
+            let _ = RoundRect(
+                mem_dc,
+                dp(sc, 26),
+                dp(sc, 18),
+                dp(sc, 34),
+                dp(sc, 26),
+                dp(sc, 8),
+                dp(sc, 8),
+            );
             SelectObject(mem_dc, ob2);
             SelectObject(mem_dc, op2);
             let _ = DeleteObject(db);
-            let _ = DeleteObject(dp);
+            let _ = DeleteObject(dp_pen);
 
             let old_font = SelectObject(mem_dc, st.font_small);
             SetTextColor(
@@ -479,10 +513,10 @@ mod win_hud {
             };
             let mut stat_w: Vec<u16> = HSTRING::from(&stat_str).as_wide().to_vec();
             let mut stat_rc = RECT {
-                left: 40,
+                left: dp(sc, 40),
                 top: 0,
-                right: 242,
-                bottom: BAR_H,
+                right: dp(sc, 242),
+                bottom: dp(sc, BAR_H),
             };
             DrawTextW(mem_dc, &mut stat_w, &mut stat_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
@@ -510,8 +544,8 @@ mod win_hud {
                     btn.rect.top,
                     btn.rect.right,
                     btn.rect.bottom,
-                    8,
-                    8,
+                    dp(sc, 8),
+                    dp(sc, 8),
                 );
                 SelectObject(mem_dc, b_old);
                 SelectObject(mem_dc, p_old);
@@ -530,10 +564,10 @@ mod win_hud {
                 let hint = "按住左侧可左右拖动工具条  ·  全屏: Alt+Enter / Ctrl+Alt+F  ·  收起/展开: Ctrl+Alt+T  ·  双向剪贴板已自动开启";
                 let mut hw: Vec<u16> = HSTRING::from(hint).as_wide().to_vec();
                 let mut hrc = RECT {
-                    left: 12,
-                    top: 90,
-                    right: w - 12,
-                    bottom: h - 6,
+                    left: dp(sc, 12),
+                    top: dp(sc, 90),
+                    right: w - dp(sc, 12),
+                    bottom: h - dp(sc, 6),
                 };
                 DrawTextW(mem_dc, &mut hw, &mut hrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
@@ -567,7 +601,7 @@ mod win_hud {
                         let mut pt = POINT::default();
                         if GetCursorPos(&mut pt).is_ok() {
                             let _ = ScreenToClient(hwnd, &mut pt);
-                            return pt.x < 244 && pt.y < BAR_H;
+                            return pt.x < dp(st.dpi_scale, 244) && pt.y < dp(st.dpi_scale, BAR_H);
                         }
                     }
                     false
@@ -639,7 +673,7 @@ mod win_hud {
                         }
                         if let Some(idx) = hit_test(&st.buttons, x, y) {
                             let _ = st.tx.send(st.buttons[idx].action);
-                        } else if x < 244 && y < BAR_H {
+                        } else if x < dp(st.dpi_scale, 244) && y < dp(st.dpi_scale, BAR_H) {
                             // Left grip / telemetry strip drags the bar smoothly horizontally!
                             st.dragging = true;
                             st.drag_moved = true;
@@ -709,9 +743,10 @@ mod win_hud {
 
     impl FloatingHudToolbar {
         pub fn new(owner: HWND, tx: Sender<HudAction>, initial: HudTelemetry) -> Result<Self> {
+            let dpi_scale = unsafe { (GetDpiForWindow(owner).max(96) as f32 / 96.0).clamp(1.0, 2.5) };
             let (font_regular, font_small) = unsafe {
                 let f1 = CreateFontW(
-                    -14,
+                    -dp(dpi_scale, 14),
                     0,
                     0,
                     0,
@@ -727,7 +762,7 @@ mod win_hud {
                     w!("Microsoft YaHei UI"),
                 );
                 let f2 = CreateFontW(
-                    -12,
+                    -dp(dpi_scale, 12),
                     0,
                     0,
                     0,
@@ -761,6 +796,7 @@ mod win_hud {
                     position_dirty: false,
                     toast_text: None,
                     toast_until: None,
+                    dpi_scale,
                     font_regular,
                     font_small,
                 };
@@ -788,8 +824,8 @@ mod win_hud {
                     WS_POPUP,
                     0,
                     0,
-                    PILL_W,
-                    PILL_H,
+                    dp(dpi_scale, PILL_W),
+                    dp(dpi_scale, PILL_H),
                     owner,
                     None,
                     hinstance,
@@ -943,17 +979,23 @@ mod win_hud {
                     let Some(st) = b.as_ref() else {
                         return (PILL_W, PILL_H, 2, 0);
                     };
+                    let sc = st.dpi_scale;
                     if !st.expanded {
                         (
-                            PILL_W,
-                            PILL_H,
-                            if st.telemetry.is_fullscreen { 0 } else { 2 },
+                            dp(sc, PILL_W),
+                            dp(sc, PILL_H),
+                            if st.telemetry.is_fullscreen { 0 } else { dp(sc, 2) },
                             st.drag_offset_x,
                         )
                     } else if st.shortcuts_open {
-                        (BAR_W, BAR_WITH_SHORTCUTS_H, 10, st.drag_offset_x)
+                        (
+                            dp(sc, BAR_W),
+                            dp(sc, BAR_WITH_SHORTCUTS_H),
+                            dp(sc, 10),
+                            st.drag_offset_x,
+                        )
                     } else {
-                        (BAR_W, BAR_H, 10, st.drag_offset_x)
+                        (dp(sc, BAR_W), dp(sc, BAR_H), dp(sc, 10), st.drag_offset_x)
                     }
                 });
 

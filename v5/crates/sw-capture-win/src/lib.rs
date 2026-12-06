@@ -52,8 +52,8 @@ mod win_impl {
                 },
                 Gdi::{
                     BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-                    GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-                    BI_RGB, DIB_RGB_COLORS, SRCCOPY,
+                    GetObjectW, InvalidateRect, ReleaseDC, SelectObject, BITMAP, BITMAPINFO,
+                    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, SRCCOPY,
                 },
             },
             UI::{
@@ -94,6 +94,30 @@ mod win_impl {
     // SAFETY: CaptureBackend is owned and driven exclusively by the single host capture loop.
     unsafe impl Send for CaptureBackend {}
 
+    struct GdiProbeBuffer {
+        hdc_mem: windows::Win32::Graphics::Gdi::HDC,
+        hbm: windows::Win32::Graphics::Gdi::HBITMAP,
+        bits_ptr: *mut u8,
+        width: u32,
+        height: u32,
+    }
+
+    // SAFETY: GdiProbeBuffer is owned and driven exclusively by the single host capture loop.
+    unsafe impl Send for GdiProbeBuffer {}
+
+    impl Drop for GdiProbeBuffer {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hbm.is_invalid() {
+                    let _ = DeleteObject(self.hbm);
+                }
+                if !self.hdc_mem.is_invalid() {
+                    let _ = DeleteDC(self.hdc_mem);
+                }
+            }
+        }
+    }
+
     impl Drop for CaptureBackend {
         fn drop(&mut self) {
             if let CaptureBackend::GdiFallback { hdc_mem, hbm, .. } = self {
@@ -130,6 +154,18 @@ mod win_impl {
         dxgi_prefer_legacy_v1: bool,
         dxgi_cooldown_until: Option<Instant>,
         last_dxgi_hresult: u32,
+        dxgi_real_frames: u64,
+        dxgi_started_at: Instant,
+        last_dxgi_frame_at: Instant,
+        seeded_by_gdi: bool,
+        frozen_dxgi_fallback: bool,
+        nudged_zero_dxgi: bool,
+        last_gdi_hash: u64,
+        last_gdi_probe_at: Instant,
+        last_input_seq: u64,
+        last_input_at: Option<Instant>,
+        input_events_since_dxgi_frame: u32,
+        gdi_probe_buf: Option<GdiProbeBuffer>,
         consecutive_black_frames: u32,
         last_reprobe_at: Instant,
         virtual_display: Option<VirtualDisplayGuard>,
@@ -151,6 +187,52 @@ mod win_impl {
     fn utf16z_to_string(slice: &[u16]) -> String {
         let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
         String::from_utf16_lossy(&slice[..end])
+    }
+
+    /// Fast 64-bit FNV-1a sparse pixel fingerprint across a 32x18 grid + bottom-right taskbar strip
+    /// (<5 microseconds) used to prove DWM/GDI pixels updated while DXGI AcquireNextFrame stayed frozen.
+    pub(crate) unsafe fn hash_dib_sparse(bits_ptr: *const u8, width: u32, height: u32) -> u64 {
+        if bits_ptr.is_null() || width < 16 || height < 16 {
+            return 0;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let step_x = (width / 32).max(1) as usize;
+        let step_y = (height / 18).max(1) as usize;
+        let stride = (width as usize) * 4;
+        for gy in 0..18 {
+            let y = (gy * step_y).min(height as usize - 1);
+            let row = bits_ptr.add(y * stride);
+            for gx in 0..32 {
+                let x = (gx * step_x).min(width as usize - 1);
+                let px = row.add(x * 4);
+                let val = (u32::from(*px))
+                    | (u32::from(*px.add(1)) << 8)
+                    | (u32::from(*px.add(2)) << 16);
+                h ^= u64::from(val);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        // Also sample bottom-right clock/tray strip so even idle minute rollovers are caught cleanly.
+        let br_x0 = width.saturating_sub(260) as usize;
+        let br_y0 = height.saturating_sub(64) as usize;
+        for dy in (0..64).step_by(8) {
+            let y = (br_y0 + dy).min(height as usize - 1);
+            let row = bits_ptr.add(y * stride);
+            for dx in (0..260).step_by(16) {
+                let x = (br_x0 + dx).min(width as usize - 1);
+                let px = row.add(x * 4);
+                let val = (u32::from(*px))
+                    | (u32::from(*px.add(1)) << 8)
+                    | (u32::from(*px.add(2)) << 16);
+                h ^= u64::from(val);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        if h == 0 {
+            1
+        } else {
+            h
+        }
     }
 
     /// Samples a sparse 16x16 grid across a 32-bit BGRA DIB to detect all-black frames
@@ -259,6 +341,18 @@ mod win_impl {
                         dxgi_prefer_legacy_v1: false,
                         dxgi_cooldown_until: None,
                         last_dxgi_hresult: 0,
+                        dxgi_real_frames: 0,
+                        dxgi_started_at: Instant::now(),
+                        last_dxgi_frame_at: Instant::now(),
+                        seeded_by_gdi: false,
+                        frozen_dxgi_fallback: false,
+                        nudged_zero_dxgi: false,
+                        last_gdi_hash: 0,
+                        last_gdi_probe_at: Instant::now() - Duration::from_secs(1),
+                        last_input_seq: 0,
+                        last_input_at: None,
+                        input_events_since_dxgi_frame: 0,
+                        gdi_probe_buf: None,
                         consecutive_black_frames: 0,
                         last_reprobe_at: Instant::now(),
                         virtual_display: None,
@@ -304,6 +398,18 @@ mod win_impl {
                 dxgi_prefer_legacy_v1: false,
                 dxgi_cooldown_until: None,
                 last_dxgi_hresult: 0,
+                dxgi_real_frames: 0,
+                dxgi_started_at: Instant::now(),
+                last_dxgi_frame_at: Instant::now(),
+                seeded_by_gdi: false,
+                frozen_dxgi_fallback: false,
+                nudged_zero_dxgi: false,
+                last_gdi_hash: 0,
+                last_gdi_probe_at: Instant::now() - Duration::from_secs(1),
+                last_input_seq: 0,
+                last_input_at: None,
+                input_events_since_dxgi_frame: 0,
+                gdi_probe_buf: None,
                 consecutive_black_frames: 0,
                 last_reprobe_at: Instant::now(),
                 virtual_display: None,
@@ -603,27 +709,91 @@ mod win_impl {
             self.consecutive_black_frames >= 12 || (self.copy_tex.is_none() && self.dxgi_empty_timeouts >= 20)
         }
 
+        /// Resets cached cursor handle/shape state at the start of every client session so new
+        /// clients and reconnects ALWAYS receive the live initial `CursorShape` & `CursorState`.
+        pub fn reset_cursor_for_new_session(&mut self) {
+            self.last_os_hcursor = 0;
+            self.last_shape_id = 0;
+            self.last_pos = POINT {
+                x: i32::MIN,
+                y: i32::MIN,
+            };
+            self.last_os_cursor_poll = Instant::now() - Duration::from_secs(1);
+            if let CaptureBackend::GdiFallback { last_hcursor, .. } = &mut self.backend {
+                *last_hcursor = 0;
+            }
+        }
+
+        /// Immediately extracts the current OS cursor bitmap via `GetCursorInfo` (used to satisfy
+        /// `ControlReconfig { request_cursor_shape: true }` even before the first cursor change).
+        pub fn extract_current_cursor(&mut self) -> Option<CursorShape> {
+            unsafe {
+                let mut ci = CURSORINFO {
+                    cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetCursorInfo(&mut ci).is_err() {
+                    return None;
+                }
+                let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
+                let hcur_val = ci.hCursor.0 as isize;
+                if !visible || hcur_val == 0 {
+                    return None;
+                }
+                let shape = extract_hcursor_shape(ci.hCursor)?;
+                self.last_os_hcursor = hcur_val;
+                self.last_shape_id = shape.shape_id;
+                if let CaptureBackend::GdiFallback { last_hcursor, .. } = &mut self.backend {
+                    *last_hcursor = hcur_val;
+                }
+                Some(shape)
+            }
+        }
+
+        /// Observes monotonically increasing host input sequence so the Frozen-DXGI watchdog can
+        /// verify within <300ms whether DWM/GDI updated while DXGI delivered zero pixel frames.
+        pub fn observe_input_seq(&mut self, seq: u64) {
+            if seq != self.last_input_seq {
+                self.last_input_seq = seq;
+                self.last_input_at = Some(Instant::now());
+                self.input_events_since_dxgi_frame =
+                    self.input_events_since_dxgi_frame.saturating_add(1);
+            }
+        }
+
         /// Switches directly into GPU-backed GDI BitBlt capture at LIVE display dimensions
-        /// without touching DXGI duplication (used by the zero-frame DXGI thrash circuit breaker).
-        fn switch_to_gdi_fallback(&mut self, output_index: u32) -> Result<bool> {
+        /// without touching DXGI duplication (used by the zero-frame DXGI thrash & frozen-DXGI circuit breakers).
+        fn switch_to_gdi_fallback(&mut self, output_index: u32, frozen_dxgi: bool) -> Result<bool> {
             self.target_output_index = output_index;
             self.last_reprobe_at = Instant::now();
             self.dxgi_empty_timeouts = 0;
+            self.gdi_probe_buf = None;
+            self.frozen_dxgi_fallback = frozen_dxgi;
 
+            let was_dxgi = matches!(self.backend, CaptureBackend::Dxgi { .. });
             if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
                 duplication.take();
             }
 
-            let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
-            let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
-            let need_new_device = !matches!(self.backend, CaptureBackend::GdiFallback { .. });
-            if need_new_device {
+            let is_primary = self.monitor_left == 0 && self.monitor_top == 0;
+            let (live_w, live_h) = if is_primary {
+                let w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+                let h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+                (w, h)
+            } else {
+                (self.width.max(640), self.height.max(480))
+            };
+
+            let need_new_backend = !matches!(self.backend, CaptureBackend::GdiFallback { .. });
+            // Reuse existing hardware D3D11 device when transitioning seamlessly from DXGI -> GDI
+            // at the same resolution so the Media Foundation encoder keeps streaming with 0ms glitch!
+            if need_new_backend && !was_dxgi {
                 let (device, context) = Self::create_d3d11_device(None)?;
                 self.device = device;
                 self.context = context;
                 self.device_generation = self.device_generation.wrapping_add(1);
             }
-            if need_new_device || live_w != self.width || live_h != self.height {
+            if need_new_backend || live_w != self.width || live_h != self.height {
                 let (hdc_mem, hbm, bits_ptr) = create_gdi_dib_section(live_w, live_h)?;
                 self.backend = CaptureBackend::GdiFallback {
                     hdc_mem,
@@ -631,17 +801,30 @@ mod win_impl {
                     bits_ptr,
                     last_hcursor: 0,
                 };
+                let dims_changed = live_w != self.width || live_h != self.height;
                 self.width = live_w;
                 self.height = live_h;
-                self.monitor_left = 0;
-                self.monitor_top = 0;
-                self.copy_tex = None;
-                self.ensure_copy_texture_dims(live_w, live_h)?;
+                if is_primary {
+                    self.monitor_left = 0;
+                    self.monitor_top = 0;
+                }
+                if dims_changed {
+                    self.copy_tex = None;
+                }
+                if self.ensure_copy_texture_dims(live_w, live_h).is_err() {
+                    let (device, context) = Self::create_d3d11_device(None)?;
+                    self.device = device;
+                    self.context = context;
+                    self.device_generation = self.device_generation.wrapping_add(1);
+                    self.copy_tex = None;
+                    self.ensure_copy_texture_dims(live_w, live_h)?;
+                }
                 self.backend_name = "gdi_gpu_fallback";
                 tracing::info!(
                     width = live_w,
                     height = live_h,
                     gen = self.device_generation,
+                    frozen_dxgi,
                     last_dxgi_err = format_args!("0x{:08X}", self.last_dxgi_hresult),
                     "Switched capture cleanly to GPU-backed GDI fallback at live display resolution"
                 );
@@ -667,7 +850,7 @@ mod win_impl {
                     "DXGI AcquireNextFrame failed repeatedly without producing a frame; tripping circuit breaker to GPU-backed GDI capture"
                 );
                 self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(15));
-                let _ = self.switch_to_gdi_fallback(output_index);
+                let _ = self.switch_to_gdi_fallback(output_index, false);
                 return;
             }
             if self.dxgi_reinit_no_frame == 2 {
@@ -714,6 +897,16 @@ mod win_impl {
                     self.copy_tex = None;
                     self.device_generation = self.device_generation.wrapping_add(1);
                     self.consecutive_black_frames = 0;
+                    self.dxgi_real_frames = 0;
+                    self.dxgi_started_at = Instant::now();
+                    self.last_dxgi_frame_at = Instant::now();
+                    self.seeded_by_gdi = false;
+                    self.frozen_dxgi_fallback = false;
+                    self.nudged_zero_dxgi = false;
+                    self.last_gdi_hash = 0;
+                    self.last_gdi_probe_at = Instant::now() - Duration::from_secs(1);
+                    self.input_events_since_dxgi_frame = 0;
+                    self.gdi_probe_buf = None;
                     self.backend_name = "dxgi_duplication";
                     tracing::info!(
                         width,
@@ -727,7 +920,7 @@ mod win_impl {
                 }
             }
 
-            self.switch_to_gdi_fallback(output_index)
+            self.switch_to_gdi_fallback(output_index, self.frozen_dxgi_fallback)
         }
 
         /// True when Windows currently has at least one desktop-attached DXGI output.
@@ -769,13 +962,23 @@ mod win_impl {
         ) {
             self.dxgi_reinit_no_frame = 0;
             self.dxgi_prefer_legacy_v1 = false;
-            self.dxgi_cooldown_until = None;
             self.last_dxgi_hresult = 0;
 
             if self.has_attached_dxgi_output() {
+                // Keep active Frozen-DXGI cooldown on quick reconnects so we don't freeze again on broken IddCx outputs.
+                if !self.frozen_dxgi_fallback
+                    || self
+                        .dxgi_cooldown_until
+                        .is_none_or(|t| Instant::now() >= t)
+                {
+                    self.dxgi_cooldown_until = None;
+                }
                 self.refresh_for_new_session(output_index);
                 return;
             }
+
+            self.dxgi_cooldown_until = None;
+            self.frozen_dxgi_fallback = false;
 
             tracing::warn!(
                 desired_w,
@@ -898,7 +1101,12 @@ mod win_impl {
         pub fn refresh_for_new_session(&mut self, output_index: u32) {
             let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
             let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
-            let should_reprobe = matches!(self.backend, CaptureBackend::GdiFallback { .. })
+            let in_frozen_cooldown = self.frozen_dxgi_fallback
+                && self
+                    .dxgi_cooldown_until
+                    .is_some_and(|t| Instant::now() < t);
+            let should_reprobe = (matches!(self.backend, CaptureBackend::GdiFallback { .. })
+                && !in_frozen_cooldown)
                 || self.copy_tex.is_none()
                 || live_w != self.width
                 || live_h != self.height;
@@ -910,13 +1118,19 @@ mod win_impl {
         /// Enumerates all desktop-attached DXGI displays (Primary first) for multi-monitor switching.
         pub fn list_displays(&self) -> Vec<DisplayInfo> {
             let mut displays = Vec::new();
-            let mode_tag = match (self.backend_name, self.virtual_display.is_some(), self.last_dxgi_hresult) {
-                ("dxgi_duplication", true, _) => " [dxgi-vda]".to_string(),
-                ("dxgi_duplication", false, _) => String::new(),
-                (_, true, 0) => " [gdi-vda]".to_string(),
-                (_, true, code) => format!(" [gdi-vda err=0x{code:08X}]"),
-                (_, false, 0) => " [gdi]".to_string(),
-                (_, false, code) => format!(" [gdi err=0x{code:08X}]"),
+            let mode_tag = match (
+                self.backend_name,
+                self.virtual_display.is_some(),
+                self.frozen_dxgi_fallback,
+                self.last_dxgi_hresult,
+            ) {
+                ("dxgi_duplication", true, _, _) => " [dxgi-vda]".to_string(),
+                ("dxgi_duplication", false, _, _) => String::new(),
+                (_, true, _, 0) => " [gdi-vda]".to_string(),
+                (_, true, _, code) => format!(" [gdi-vda err=0x{code:08X}]"),
+                (_, false, true, _) => " [gdi-live]".to_string(),
+                (_, false, false, 0) => " [gdi]".to_string(),
+                (_, false, false, code) => format!(" [gdi err=0x{code:08X}]"),
             };
             if let Ok(found) = Self::collect_dxgi_outputs() {
                 for (i, out) in found.into_iter().enumerate() {
@@ -969,6 +1183,15 @@ mod win_impl {
                 self.dxgi_empty_timeouts = 0;
                 self.dxgi_reinit_no_frame = 0;
                 self.consecutive_black_frames = 0;
+                self.dxgi_real_frames = 0;
+                self.dxgi_started_at = Instant::now();
+                self.last_dxgi_frame_at = Instant::now();
+                self.seeded_by_gdi = false;
+                self.frozen_dxgi_fallback = false;
+                self.nudged_zero_dxgi = false;
+                self.last_gdi_hash = 0;
+                self.input_events_since_dxgi_frame = 0;
+                self.gdi_probe_buf = None;
                 self.backend_name = "dxgi_duplication";
                 tracing::info!(monitor = target_index, display = %desc_label, "Switched active DXGI monitor");
                 return Ok(true);
@@ -1023,14 +1246,21 @@ mod win_impl {
         fn seed_first_frame_from_gdi(&mut self) -> Option<CapturedFrame> {
             let w = self.width.max(64);
             let h = self.height.max(64);
+            let src_x = self.monitor_left;
+            let src_y = self.monitor_top;
             let Ok((hdc_mem, hbm, bits_ptr)) = create_gdi_dib_section(w, h) else {
                 return None;
             };
             let result = unsafe {
                 let hdc_screen = GetDC(None);
-                let ok = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, SRCCOPY).is_ok();
+                let ok = BitBlt(hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, src_x, src_y, SRCCOPY).is_ok();
                 ReleaseDC(None, hdc_screen);
                 let black = !ok || dib_is_solid_black(bits_ptr, w, h);
+                let hash = if ok && !black {
+                    hash_dib_sparse(bits_ptr, w, h)
+                } else {
+                    0
+                };
                 let tex = if ok && !bits_ptr.is_null() {
                     if let Ok(dst_tex) = self.ensure_copy_texture_dims(w, h) {
                         self.context
@@ -1044,20 +1274,157 @@ mod win_impl {
                 };
                 let _ = DeleteObject(hbm);
                 let _ = DeleteDC(hdc_mem);
-                (tex, black)
+                (tex, black, hash)
             };
             if result.1 {
                 self.consecutive_black_frames = self.consecutive_black_frames.saturating_add(1);
             } else {
                 self.consecutive_black_frames = 0;
+                self.seeded_by_gdi = true;
+                self.last_gdi_hash = result.2;
+                self.last_gdi_probe_at = Instant::now();
             }
+            let (os_shape, os_state) = self.poll_os_cursor_hybrid(true);
             result.0.map(|tex| CapturedFrame {
                 texture: Some(tex),
                 width: w,
                 height: h,
-                cursor_shape: None,
-                cursor_state: None,
+                cursor_shape: os_shape,
+                cursor_state: os_state,
             })
+        }
+
+        /// Detects a **Frozen DXGI Output Duplication** (e.g. UU 超级屏 / GameViewer / IddCx virtual
+        /// displays where `AcquireNextFrame` keeps returning `DXGI_ERROR_WAIT_TIMEOUT` or `AccumulatedFrames == 0`
+        /// forever even while DWM/GDI pixels are changing live on clicks, hovers, or clock ticks!).
+        ///
+        /// Zero overhead on healthy physical DXGI displays (runs only when DXGI has been silent >=350ms,
+        /// and only switches when GDI pixels demonstrably changed OR DXGI delivered 0 real frames even
+        /// after a desktop repaint nudge + timeout/user input).
+        fn check_frozen_dxgi_and_recover(&mut self, out_idx: u32) -> Option<CapturedFrame> {
+            // Fast path: healthy DXGI that delivered a real pixel frame recently incurs 0 overhead!
+            if self.dxgi_real_frames > 0 && self.last_dxgi_frame_at.elapsed() < Duration::from_millis(350) {
+                return None;
+            }
+            let startup_zero = self.dxgi_real_frames == 0
+                && self.dxgi_started_at.elapsed() >= Duration::from_millis(450)
+                && self.last_gdi_probe_at.elapsed() >= Duration::from_millis(250);
+            let input_stalled = self
+                .last_input_at
+                .is_some_and(|t| t > self.last_dxgi_frame_at && t.elapsed() >= Duration::from_millis(240))
+                && self.last_gdi_probe_at.elapsed() >= Duration::from_millis(280);
+            let idle_check = self.last_dxgi_frame_at.elapsed() >= Duration::from_secs(3)
+                && self.last_gdi_probe_at.elapsed() >= Duration::from_secs(2);
+
+            if !startup_zero && !input_stalled && !idle_check {
+                return None;
+            }
+            self.last_gdi_probe_at = Instant::now();
+
+            // Give healthy DXGI one gentle desktop repaint nudge before declaring 0-frame DXGI frozen.
+            if self.dxgi_real_frames == 0
+                && !self.nudged_zero_dxgi
+                && self.dxgi_started_at.elapsed() >= Duration::from_millis(550)
+            {
+                self.nudged_zero_dxgi = true;
+                unsafe {
+                    let _ = InvalidateRect(None, None, false);
+                }
+            }
+
+            let w = self.width.max(64);
+            let h = self.height.max(64);
+            let need_buf = self
+                .gdi_probe_buf
+                .as_ref()
+                .is_none_or(|b| b.width != w || b.height != h);
+            if need_buf {
+                let Ok((hdc_mem, hbm, bits_ptr)) = create_gdi_dib_section(w, h) else {
+                    return None;
+                };
+                self.gdi_probe_buf = Some(GdiProbeBuffer {
+                    hdc_mem,
+                    hbm,
+                    bits_ptr,
+                    width: w,
+                    height: h,
+                });
+            }
+
+            let src_x = self.monitor_left;
+            let src_y = self.monitor_top;
+            let (ok, is_black, cur_hash, bits_ptr) = {
+                let buf = self.gdi_probe_buf.as_ref()?;
+                unsafe {
+                    let hdc_screen = GetDC(None);
+                    let ok = BitBlt(
+                        buf.hdc_mem,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        hdc_screen,
+                        src_x,
+                        src_y,
+                        SRCCOPY,
+                    )
+                    .is_ok();
+                    ReleaseDC(None, hdc_screen);
+                    let is_black = !ok || dib_is_solid_black(buf.bits_ptr, w, h);
+                    let hash = if ok && !is_black {
+                        hash_dib_sparse(buf.bits_ptr, w, h)
+                    } else {
+                        0
+                    };
+                    (ok, is_black, hash, buf.bits_ptr)
+                }
+            };
+            if !ok || is_black || cur_hash == 0 {
+                return None;
+            }
+
+            let gdi_pixels_changed = self.last_gdi_hash != 0 && cur_hash != self.last_gdi_hash;
+            let zero_dxgi_dead = self.dxgi_real_frames == 0
+                && self.seeded_by_gdi
+                && self.nudged_zero_dxgi
+                && (self.dxgi_started_at.elapsed() >= Duration::from_millis(1400)
+                    || (self.input_events_since_dxgi_frame >= 1
+                        && self.dxgi_started_at.elapsed() >= Duration::from_millis(850)));
+
+            if gdi_pixels_changed || zero_dxgi_dead {
+                tracing::warn!(
+                    gdi_pixels_changed,
+                    zero_dxgi_dead,
+                    dxgi_real_frames = self.dxgi_real_frames,
+                    inputs_since_dxgi = self.input_events_since_dxgi_frame,
+                    "Frozen DXGI output duplication detected while DWM/GDI desktop is live; switching seamlessly to GPU-backed GDI capture"
+                );
+                let uploaded = if let Ok(dst_tex) = self.ensure_copy_texture_dims(w, h) {
+                    unsafe {
+                        self.context
+                            .UpdateSubresource(&dst_tex, 0, None, bits_ptr.cast(), w * 4, 0);
+                    }
+                    Some(dst_tex)
+                } else {
+                    None
+                };
+                self.last_gdi_hash = cur_hash;
+                self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+                let _ = self.switch_to_gdi_fallback(out_idx, true);
+                let (os_shape, os_state) = self.poll_os_cursor_hybrid(self.last_shape_id == 0);
+                return uploaded.map(|tex| CapturedFrame {
+                    texture: Some(tex),
+                    width: self.width,
+                    height: self.height,
+                    cursor_shape: os_shape,
+                    cursor_state: os_state,
+                });
+            }
+
+            if self.last_gdi_hash == 0 {
+                self.last_gdi_hash = cur_hash;
+            }
+            None
         }
 
         /// Polls Win32 `GetCursorInfo` as a hybrid fallback when DXGI Desktop Duplication on an Indirect
@@ -1141,6 +1508,10 @@ mod win_impl {
                             }
                         }
                     }
+                    // Check if DXGI duplication is frozen while DWM/GDI desktop is live (e.g. UU 超级屏 IddCx)!
+                    if let Some(recovered) = self.check_frozen_dxgi_and_recover(out_idx) {
+                        return Ok(Some(recovered));
+                    }
                     // Even on static frames / virtual displays where DXGI doesn't emit mouse updates,
                     // keep cursor shape & position responsive via Win32 GetCursorInfo!
                     let (os_shape, os_state) = self.poll_os_cursor_hybrid(self.last_shape_id == 0);
@@ -1187,6 +1558,12 @@ mod win_impl {
             {
                 unsafe {
                     let _ = dupl.ReleaseFrame();
+                }
+            }
+            if frame_info.AccumulatedFrames == 0 {
+                // Mouse-only / zero-pixel DXGI packets must NOT mask a frozen desktop image!
+                if let Some(recovered) = self.check_frozen_dxgi_and_recover(out_idx) {
+                    return Ok(Some(recovered));
                 }
             }
             res.map(Some)
@@ -1287,6 +1664,13 @@ mod win_impl {
                     unsafe {
                         self.context.CopyResource(&dst, &desktop_tex);
                     }
+                    if frame_info.AccumulatedFrames > 0 {
+                        self.dxgi_real_frames = self.dxgi_real_frames.saturating_add(1);
+                        self.last_dxgi_frame_at = Instant::now();
+                        self.seeded_by_gdi = false;
+                        self.input_events_since_dxgi_frame = 0;
+                        self.last_gdi_hash = 0;
+                    }
                     out_tex = Some(dst);
                 }
             }
@@ -1300,21 +1684,27 @@ mod win_impl {
             })
         }
 
-        fn capture_next_gdi(&mut self, _timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+        fn capture_next_gdi(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+            if timeout_ms > 1 {
+                std::thread::sleep(Duration::from_millis(u64::from(timeout_ms - 1).min(12)));
+            }
             // Live resolution hot-plug check: if UU 超级屏 or display mode switched resolution,
             // rebuild DIBSection + GPU copy texture immediately!
-            let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
-            let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
-            if live_w != self.width || live_h != self.height {
-                tracing::info!(
-                    old_w = self.width,
-                    old_h = self.height,
-                    live_w,
-                    live_h,
-                    "Live display resolution changed while on GDI fallback; reinitializing capture"
-                );
-                let _ = self.reinitialize(self.target_output_index);
-                return Ok(None);
+            let is_primary = self.monitor_left == 0 && self.monitor_top == 0;
+            if is_primary {
+                let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+                let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+                if live_w != self.width || live_h != self.height {
+                    tracing::info!(
+                        old_w = self.width,
+                        old_h = self.height,
+                        live_w,
+                        live_h,
+                        "Live display resolution changed while on GDI fallback; reinitializing capture"
+                    );
+                    let _ = self.reinitialize(self.target_output_index);
+                    return Ok(None);
+                }
             }
 
             // If recent GDI captures are solid black (e.g. monitor was asleep or locked/IDD transition)
@@ -1335,6 +1725,8 @@ mod win_impl {
 
             let w = self.width;
             let h = self.height;
+            let src_x = self.monitor_left;
+            let src_y = self.monitor_top;
             let dst_tex = self.ensure_copy_texture_dims(w, h)?;
 
             let mut cursor_shape = None;
@@ -1355,7 +1747,7 @@ mod win_impl {
             unsafe {
                 let hdc_screen = GetDC(None);
                 // SRCCOPY without CAPTUREBLT excludes hardware cursor cleanly and writes directly into persistent DIB.
-                bitblt_ok = BitBlt(*hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, 0, 0, SRCCOPY).is_ok();
+                bitblt_ok = BitBlt(*hdc_mem, 0, 0, w as i32, h as i32, hdc_screen, src_x, src_y, SRCCOPY).is_ok();
                 ReleaseDC(None, hdc_screen);
 
                 is_black = !bitblt_ok || dib_is_solid_black(*bits_ptr, w, h);
@@ -1373,19 +1765,22 @@ mod win_impl {
                 if GetCursorInfo(&mut ci).is_ok() {
                     let visible = (ci.flags.0 & CURSOR_SHOWING.0) != 0;
                     let hcur_val = ci.hCursor.0 as isize;
-                    if visible && hcur_val != 0 && hcur_val != *last_hcursor {
+                    if visible && hcur_val != 0 && (hcur_val != *last_hcursor || self.last_shape_id == 0) {
                         if let Some(shape) = extract_hcursor_shape(ci.hCursor) {
                             *last_hcursor = hcur_val;
+                            self.last_os_hcursor = hcur_val;
                             self.last_shape_id = shape.shape_id;
                             cursor_shape = Some(shape);
                         }
                     }
                     self.last_pos = ci.ptScreenPos;
                     self.last_visible = visible;
+                    let rel_x = ci.ptScreenPos.x - src_x;
+                    let rel_y = ci.ptScreenPos.y - src_y;
                     cursor_state = Some(CursorState {
                         shape_id: self.last_shape_id,
-                        x: ci.ptScreenPos.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-                        y: ci.ptScreenPos.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        x: rel_x.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        y: rel_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                         visible,
                     });
                 }
@@ -1603,8 +1998,34 @@ mod tests {
             "CAPTURE_DIAG backend={} dims={}x{} gen={} displays={:?}",
             cap.backend_name, w, h, cap.device_generation(), displays
         );
-        // Verify refresh_for_new_session and capture_next never panic
+        // Verify refresh_for_new_session, reset_cursor_for_new_session, and capture_next never panic
+        cap.reset_cursor_for_new_session();
         cap.refresh_for_new_session(0);
         let _ = cap.capture_next(50).expect("capture_next must not fail");
+    }
+
+    #[test]
+    fn hash_dib_sparse_detects_live_updates_and_taskbar_clock() {
+        let w = 640u32;
+        let h = 360u32;
+        let mut buf = vec![42u8; (w * h * 4) as usize];
+        let h1 = unsafe { win_impl::hash_dib_sparse(buf.as_ptr(), w, h) };
+        let h1_repeat = unsafe { win_impl::hash_dib_sparse(buf.as_ptr(), w, h) };
+        assert_ne!(h1, 0);
+        assert_eq!(h1, h1_repeat, "identical frame must produce identical hash");
+
+        // Mutate a pixel in the sampled 32x18 grid (desktop menu / window change)
+        let idx = ((2 * (h / 18) * w + 4 * (w / 32)) * 4) as usize;
+        buf[idx] = 200;
+        let h2 = unsafe { win_impl::hash_dib_sparse(buf.as_ptr(), w, h) };
+        assert_ne!(h1, h2, "desktop pixel change must alter sparse liveness hash");
+
+        // Mutate a pixel in the bottom-right taskbar clock strip
+        let br_x = (w - 260) + 16;
+        let br_y = (h - 64) + 8;
+        let br_idx = ((br_y * w + br_x) * 4) as usize;
+        buf[br_idx + 1] = 240;
+        let h3 = unsafe { win_impl::hash_dib_sparse(buf.as_ptr(), w, h) };
+        assert_ne!(h2, h3, "taskbar clock change must alter sparse liveness hash");
     }
 }

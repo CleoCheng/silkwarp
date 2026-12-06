@@ -40,18 +40,23 @@ mod win_impl {
             },
             System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
             UI::{
+                HiDpi::{
+                    GetDpiForSystem, SetProcessDpiAwarenessContext,
+                    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+                },
                 Input::KeyboardAndMouse::{
                     GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F5, VK_F6, VK_F7, VK_F8,
                     VK_F9, VK_MENU, VK_RETURN,
                 },
                 WindowsAndMessaging::{
                     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-                    GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement, PeekMessageW,
-                    PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongW,
-                    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-                    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON,
-                    HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG, PM_REMOVE,
-                    SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                    GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongW,
+                    GetWindowPlacement, PeekMessageW, PostQuitMessage, RegisterClassW,
+                    SendMessageW, SetForegroundWindow, SetWindowLongW, SetWindowPlacement,
+                    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WindowFromPoint,
+                    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON, HTCLIENT, HWND_TOP,
+                    ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SC_KEYMENU, SM_CXSCREEN,
+                    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
                     SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
                     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
                     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
@@ -118,6 +123,7 @@ mod win_impl {
                 return LRESULT(0);
             }
             WM_LBUTTONUP => {
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 0, down: false }));
                 return LRESULT(0);
             }
@@ -128,6 +134,7 @@ mod win_impl {
                 return LRESULT(0);
             }
             WM_RBUTTONUP => {
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 1, down: false }));
                 return LRESULT(0);
             }
@@ -142,6 +149,7 @@ mod win_impl {
                 return LRESULT(0);
             }
             WM_MBUTTONUP => {
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 2, down: false }));
                 return LRESULT(0);
             }
@@ -390,6 +398,11 @@ mod win_impl {
 
     impl NativeViewerWindow {
         pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
+            // Enable Per-Monitor V2 DPI awareness so 4K/HiDPI displays render crisp physical pixels
+            // and GetCursorPos / WindowFromPoint / GetClientRect coordinates stay 100% unified!
+            unsafe {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            }
             let (tx, rx) = mpsc::channel();
             ACTIVE_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(WindowState {
@@ -398,7 +411,7 @@ mod win_impl {
                 });
             });
 
-            let hwnd = unsafe {
+            let (hwnd, init_w, init_h) = unsafe {
                 let hinstance = GetModuleHandleW(None)?;
                 let class_name = w!("SilkWarpV5NativeViewer");
                 let wc = WNDCLASSW {
@@ -409,6 +422,13 @@ mod win_impl {
                     ..Default::default()
                 };
                 let _ = RegisterClassW(&wc);
+                let dpi_scale = (GetDpiForSystem().max(96) as f64 / 96.0).clamp(1.0, 2.5);
+                let scr_w = GetSystemMetrics(SM_CXSCREEN).max(1280) as f64;
+                let scr_h = GetSystemMetrics(SM_CYSCREEN).max(720) as f64;
+                let max_w = (scr_w * 0.86).round() as u32;
+                let max_h = (scr_h * 0.86).round() as u32;
+                let scaled_w = ((f64::from(width.clamp(640, 1920)) * dpi_scale).round() as u32).clamp(640, max_w.max(640));
+                let scaled_h = ((f64::from(height.clamp(400, 1080)) * dpi_scale).round() as u32).clamp(400, max_h.max(400));
                 let title_h = HSTRING::from(title);
                 let hwnd = CreateWindowExW(
                     Default::default(),
@@ -417,8 +437,8 @@ mod win_impl {
                     WS_OVERLAPPEDWINDOW,
                     CW_USEDEFAULT,
                     CW_USEDEFAULT,
-                    width.clamp(640, 1920) as i32,
-                    height.clamp(400, 1080) as i32,
+                    scaled_w as i32,
+                    scaled_h as i32,
                     None,
                     None,
                     hinstance,
@@ -441,7 +461,9 @@ mod win_impl {
                     let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(ico_big.0 as isize));
                 }
                 let _ = ShowWindow(hwnd, SW_SHOW);
-                hwnd
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+                (hwnd, scaled_w, scaled_h)
             };
 
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -474,8 +496,8 @@ mod win_impl {
                 let adapter = dxgi_dev.GetAdapter()?;
                 let factory: IDXGIFactory2 = adapter.GetParent()?;
                 let sc_desc = DXGI_SWAP_CHAIN_DESC1 {
-                    Width: width.max(64),
-                    Height: height.max(64),
+                    Width: init_w.max(64),
+                    Height: init_h.max(64),
                     Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     Stereo: false.into(),
                     SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
@@ -508,8 +530,8 @@ mod win_impl {
                 nv12_upload: None,
                 video_w: 0,
                 video_h: 0,
-                bb_w: width.max(64),
-                bb_h: height.max(64),
+                bb_w: init_w.max(64),
+                bb_h: init_h.max(64),
                 events_rx: rx,
                 hud_rx,
                 hud,

@@ -11,7 +11,7 @@
 use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sw_audio_win::{get_host_master_mute, set_host_master_mute, WasapiLoopbackCapture};
@@ -92,6 +92,8 @@ static ACTIVE_MON_H: AtomicU32 = AtomicU32::new(1080);
 static INPUT_FAIL_COUNT: AtomicU32 = AtomicU32::new(0);
 #[cfg(windows)]
 static INPUT_LAST_ERR: AtomicU32 = AtomicU32::new(0);
+#[cfg(windows)]
+static INPUT_ACTIVITY_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static HOST_ELEVATED_CACHE: AtomicBool = AtomicBool::new(false);
 
@@ -215,12 +217,12 @@ fn inject_win_input(ev: InputEvent) {
         Foundation::{GetLastError, POINT},
         UI::{
             Input::KeyboardAndMouse::{
-                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
                 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
                 MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
                 MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
                 MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-                MOUSEEVENTF_WHEEL, MOUSEINPUT,
+                MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
                 GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN,
@@ -228,6 +230,7 @@ fn inject_win_input(ev: InputEvent) {
             },
         },
     };
+    INPUT_ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut target_pixel: Option<(i32, i32)> = None;
     let input = match ev {
         InputEvent::MouseMoveAbs { x, y } => {
@@ -333,22 +336,42 @@ fn inject_win_input(ev: InputEvent) {
             extended,
             down,
         } => {
-            let mut flags = KEYEVENTF_SCANCODE;
-            if !down {
-                flags |= KEYEVENTF_KEYUP;
-            }
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wScan: scancode,
-                        dwFlags: flags,
-                        ..Default::default()
+            // Left/Right Windows keys (0x5B / 0x5C) trigger Shell shortcuts (Start / Win+D / Win+E)
+            // most reliably across all IMEs & keyboard layouts when injected with explicit VIRTUAL_KEY + EXTENDEDKEY.
+            if extended && (scancode == 0x5B || scancode == 0x5C) {
+                let mut flags: KEYBD_EVENT_FLAGS = KEYEVENTF_EXTENDEDKEY;
+                if !down {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(scancode),
+                            wScan: scancode,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
                     },
-                },
+                }
+            } else {
+                let mut flags = KEYEVENTF_SCANCODE;
+                if !down {
+                    flags |= KEYEVENTF_KEYUP;
+                }
+                if extended {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: scancode,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                }
             }
         }
     };
@@ -657,11 +680,13 @@ async fn main() -> Result<()> {
         height = nh;
         #[cfg(windows)]
         {
+            capture.reset_cursor_for_new_session();
             sync_active_monitor_rect(capture.active_monitor_rect());
             INPUT_FAIL_COUNT.store(0, Ordering::Relaxed);
             INPUT_LAST_ERR.store(0, Ordering::Relaxed);
         }
         let mut encoder_dev_gen = capture.device_generation();
+        let mut last_backend_name = capture.backend_name;
 
         tracing::info!(
             peer = %session.peer_addr(),
@@ -951,6 +976,14 @@ async fn main() -> Result<()> {
                             next_force_idr = true;
                         }
                         if rc.request_cursor_shape {
+                            if last_cursor_shape_payload.is_none() {
+                                if let Some(shape) = capture.extract_current_cursor() {
+                                    cursor_cache.insert(shape.clone());
+                                    let mut buf = Vec::new();
+                                    shape.encode(&mut buf);
+                                    last_cursor_shape_payload = Some(buf);
+                                }
+                            }
                             if let Some(payload) = &last_cursor_shape_payload {
                                 let _ = session.send_packet(PacketKind::CursorShape, 0, payload).await;
                             }
@@ -999,6 +1032,9 @@ async fn main() -> Result<()> {
                 .as_millis()
                 .clamp(1, 16) as u32;
 
+            #[cfg(windows)]
+            capture.observe_input_seq(INPUT_ACTIVITY_SEQ.load(Ordering::Relaxed));
+
             let captured = match capture.capture_next(timeout_ms) {
                 Ok(c) => c,
                 Err(err) => {
@@ -1007,6 +1043,20 @@ async fn main() -> Result<()> {
                     None
                 }
             };
+
+            if capture.backend_name != last_backend_name {
+                last_backend_name = capture.backend_name;
+                displays = capture.list_displays();
+                #[cfg(windows)]
+                decorate_displays_with_input_status(&mut displays);
+                let pkt = DisplayListPacket {
+                    active_index: active_monitor_idx,
+                    displays: displays.clone(),
+                };
+                let mut dl_buf = Vec::new();
+                pkt.encode(&mut dl_buf);
+                let _ = session.send_packet(PacketKind::DisplayList, 0, &dl_buf).await;
+            }
 
             // Live hot-plug resilience: whenever UU 超级屏 attaches/detaches, monitor resolution changes,
             // or DXGI <-> GDI switches adapters, immediately rebuild the hardware encoder on the new device & size!
