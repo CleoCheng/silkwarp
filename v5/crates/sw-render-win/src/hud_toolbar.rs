@@ -1,17 +1,18 @@
 //! Native zero-flicker UU-style floating HUD toolbar for SilkWarp v5 Windows viewer.
 //!
 //! Architecture:
-//! - Dedicated owned layered popup window (`WS_POPUP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`)
+//! - Dedicated owned layered popup window (`WS_POPUP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED`)
 //!   composited cleanly by DWM above the D3D11 Flip-Model SwapChain with zero flicker and zero focus stealing.
-//! - Supports compact collapsed pill (`220x26`) docked at top-center, expanded action dock (`768x44`),
-//!   and expandable shortcut drawer (`768x124`) so fullscreen exit & common shortcuts always remain
-//!   1-click accessible via mouse even if a remote app intercepts keyboard shortcuts.
+//! - Supports compact collapsed pill (`244x26`) docked at top edge, expanded action dock (`808x44`),
+//!   expandable shortcut drawer (`808x124`), smooth horizontal drag positioning along the top edge,
+//!   1-click local clipboard push, and inline 2.2s action confirmation toasts.
 
 #[cfg(windows)]
 mod win_hud {
     use anyhow::{Context, Result};
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
+    use std::time::{Duration, Instant};
     use sw_proto::RemoteSystemAction;
     use windows::{
         core::{w, HSTRING},
@@ -30,21 +31,25 @@ mod win_hud {
                 },
             },
             System::LibraryLoader::GetModuleHandleW,
-            UI::WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-                GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW,
-                RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-                CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
-                IDC_HAND, LWA_ALPHA, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_LBUTTONDOWN,
-                WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_POPUP,
+            UI::{
+                Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+                WindowsAndMessaging::{
+                    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
+                    GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW,
+                    RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
+                    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+                    IDC_ARROW, IDC_HAND, IDC_SIZEWE, LWA_ALPHA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                    SW_HIDE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+                    WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                    WS_EX_TOOLWINDOW, WS_POPUP,
+                },
             },
         },
     };
 
-    const PILL_W: i32 = 236;
+    const PILL_W: i32 = 248;
     const PILL_H: i32 = 26;
-    const BAR_W: i32 = 772;
+    const BAR_W: i32 = 816;
     const BAR_H: i32 = 44;
     const BAR_WITH_SHORTCUTS_H: i32 = 124;
 
@@ -57,6 +62,7 @@ mod win_hud {
         SwitchNextMonitor,
         ToggleHostMute,
         ToggleShortcuts,
+        SendClipboard,
         RemoteAction(RemoteSystemAction),
         Disconnect,
     }
@@ -107,6 +113,14 @@ mod win_hud {
         telemetry: HudTelemetry,
         buttons: Vec<HudButton>,
         hover_idx: Option<usize>,
+        drag_offset_x: i32,
+        dragging: bool,
+        drag_moved: bool,
+        drag_start_screen_x: i32,
+        drag_start_offset_x: i32,
+        position_dirty: bool,
+        toast_text: Option<String>,
+        toast_until: Option<Instant>,
         font_regular: HFONT,
         font_small: HFONT,
     }
@@ -145,6 +159,15 @@ mod win_hud {
         }
     }
 
+    fn active_toast(st: &HudRuntimeState) -> Option<&str> {
+        if let (Some(txt), Some(until)) = (&st.toast_text, st.toast_until) {
+            if Instant::now() < until {
+                return Some(txt.as_str());
+            }
+        }
+        None
+    }
+
     fn rebuild_buttons(st: &mut HudRuntimeState) {
         st.buttons.clear();
         if !st.expanded {
@@ -162,10 +185,10 @@ mod win_hud {
             return;
         }
 
-        // Top action row aligned cleanly to the right of the telemetry badge (x = 208..764)
+        // Top action row aligned cleanly to the right of the draggable telemetry area (x = 248..808)
         let top = 7;
         let bottom = 37;
-        let mut x = 208;
+        let mut x = 248;
         let gap = 6;
         let mut push_btn = |w: i32, label: String, action: HudAction, accent: ButtonAccent| {
             st.buttons.push(HudButton {
@@ -218,7 +241,7 @@ mod win_hud {
             },
         );
         push_btn(
-            86,
+            88,
             if st.shortcuts_open {
                 "快捷键 ▲".into()
             } else {
@@ -237,14 +260,14 @@ mod win_hud {
         if st.shortcuts_open {
             let row_top = 50;
             let row_bottom = 82;
-            let items: [(&str, HudAction, ButtonAccent); 6] = [
+            let items: [(&str, HudAction, ButtonAccent); 7] = [
                 (
-                    "显示桌面 (Win+D)",
+                    "显示桌面",
                     HudAction::RemoteAction(RemoteSystemAction::ShowDesktop),
                     ButtonAccent::Normal,
                 ),
                 (
-                    "切换窗口 (Alt+Tab)",
+                    "切换窗口",
                     HudAction::RemoteAction(RemoteSystemAction::AltTab),
                     ButtonAccent::Normal,
                 ),
@@ -254,20 +277,21 @@ mod win_hud {
                     ButtonAccent::Normal,
                 ),
                 (
-                    "资源管理器 (Win+E)",
+                    "资源管理器",
                     HudAction::RemoteAction(RemoteSystemAction::OpenExplorer),
                     ButtonAccent::Normal,
                 ),
+                ("发送剪贴板", HudAction::SendClipboard, ButtonAccent::Primary),
                 (
-                    "锁定远程电脑",
+                    "锁定远程",
                     HudAction::RemoteAction(RemoteSystemAction::LockScreen),
                     ButtonAccent::Warning,
                 ),
                 (
                     if st.telemetry.is_fullscreen {
-                        "退出全屏 (Alt+Enter)"
+                        "退出全屏"
                     } else {
-                        "进入全屏 (Alt+Enter)"
+                        "无边框全屏"
                     },
                     HudAction::ToggleFullscreen,
                     ButtonAccent::Primary,
@@ -276,7 +300,7 @@ mod win_hud {
             let pad_x = 12;
             let total_w = BAR_W - pad_x * 2;
             let item_gap = 6;
-            let item_w = (total_w - item_gap * 5) / 6;
+            let item_w = (total_w - item_gap * 6) / 7;
             for (idx, (lbl, act, acc)) in items.into_iter().enumerate() {
                 let left = pad_x + (idx as i32) * (item_w + item_gap);
                 st.buttons.push(HudButton {
@@ -315,7 +339,6 @@ mod win_hud {
         let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem_dc, mem_bmp);
 
-        // Background canvas (#0B1220) + subtle crisp border (#334155)
         let bg_brush = CreateSolidBrush(rgb(11, 18, 32));
         FillRect(mem_dc, &rc, bg_brush);
         let _ = DeleteObject(bg_brush);
@@ -337,10 +360,10 @@ mod win_hud {
             let Some(st) = borrow.as_ref() else {
                 return;
             };
+            let toast = active_toast(st);
 
             if !st.expanded {
-                // Compact top-center pill: status dot + SilkWarp · RTT · FPS + expand chevron
-                let hovered = st.hover_idx.is_some();
+                let hovered = st.hover_idx.is_some() || st.dragging;
                 if hovered {
                     let hb = CreateSolidBrush(rgb(30, 41, 59));
                     let hp = CreatePen(PS_SOLID, 1, rgb(56, 189, 248));
@@ -353,8 +376,9 @@ mod win_hud {
                     let _ = DeleteObject(hp);
                 }
 
-                // Live status dot
-                let dot_color = if st.telemetry.rtt_ms <= 60.0 {
+                let dot_color = if toast.is_some() {
+                    rgb(56, 189, 248)
+                } else if st.telemetry.rtt_ms <= 60.0 {
                     rgb(16, 185, 129)
                 } else {
                     rgb(245, 158, 11)
@@ -370,16 +394,25 @@ mod win_hud {
                 let _ = DeleteObject(dp);
 
                 let old_font = SelectObject(mem_dc, st.font_small);
-                SetTextColor(mem_dc, rgb(226, 232, 240));
-                let pill_txt = if st.telemetry.is_fullscreen {
+                SetTextColor(
+                    mem_dc,
+                    if toast.is_some() {
+                        rgb(125, 211, 252)
+                    } else {
+                        rgb(226, 232, 240)
+                    },
+                );
+                let pill_txt = if let Some(msg) = toast {
+                    msg.to_string()
+                } else if st.telemetry.is_fullscreen {
                     format!(
                         "全屏工具条 · {:.0}ms · {:.0}fps ▾",
                         st.telemetry.rtt_ms, st.telemetry.fps
                     )
                 } else {
                     format!(
-                        "SilkWarp · {:.0}ms · {:.0}fps ▾",
-                        st.telemetry.rtt_ms, st.telemetry.fps
+                        "SilkWarp · {} · {:.0}ms ▾",
+                        st.telemetry.route_label, st.telemetry.rtt_ms
                     )
                 };
                 let mut wide: Vec<u16> = HSTRING::from(&pill_txt).as_wide().to_vec();
@@ -394,38 +427,66 @@ mod win_hud {
                 return;
             }
 
-            // Expanded dock bar: left telemetry pill (x = 12..198)
-            let dot_color = if st.telemetry.rtt_ms <= 60.0 {
+            // Expanded bar: subtle 6-dot horizontal drag grip (x = 10..20)
+            let grip_brush = CreateSolidBrush(rgb(100, 116, 139));
+            let grip_pen = CreatePen(PS_SOLID, 1, rgb(100, 116, 139));
+            let op = SelectObject(mem_dc, grip_pen);
+            let ob = SelectObject(mem_dc, grip_brush);
+            for gy in [15, 21, 27] {
+                for gx in [11, 16] {
+                    let _ = RoundRect(mem_dc, gx, gy, gx + 2, gy + 2, 2, 2);
+                }
+            }
+            SelectObject(mem_dc, ob);
+            SelectObject(mem_dc, op);
+            let _ = DeleteObject(grip_brush);
+            let _ = DeleteObject(grip_pen);
+
+            // Live status dot + telemetry OR transient confirmation toast (x = 26..242)
+            let dot_color = if toast.is_some() {
+                rgb(56, 189, 248)
+            } else if st.telemetry.rtt_ms <= 60.0 {
                 rgb(16, 185, 129)
             } else {
                 rgb(245, 158, 11)
             };
             let db = CreateSolidBrush(dot_color);
             let dp = CreatePen(PS_SOLID, 1, dot_color);
-            let op = SelectObject(mem_dc, dp);
-            let ob = SelectObject(mem_dc, db);
-            let _ = RoundRect(mem_dc, 14, 18, 22, 26, 8, 8);
-            SelectObject(mem_dc, ob);
-            SelectObject(mem_dc, op);
+            let op2 = SelectObject(mem_dc, dp);
+            let ob2 = SelectObject(mem_dc, db);
+            let _ = RoundRect(mem_dc, 26, 18, 34, 26, 8, 8);
+            SelectObject(mem_dc, ob2);
+            SelectObject(mem_dc, op2);
             let _ = DeleteObject(db);
             let _ = DeleteObject(dp);
 
             let old_font = SelectObject(mem_dc, st.font_small);
-            SetTextColor(mem_dc, rgb(203, 213, 225));
-            let stat_str = format!(
-                "{} · {:.0}ms · {:.0}fps",
-                st.telemetry.route_label, st.telemetry.rtt_ms, st.telemetry.fps
+            SetTextColor(
+                mem_dc,
+                if toast.is_some() {
+                    rgb(125, 211, 252)
+                } else {
+                    rgb(203, 213, 225)
+                },
             );
+            let stat_str = if let Some(msg) = toast {
+                msg.to_string()
+            } else {
+                format!(
+                    "{} · {:.0}ms · {:.0}fps",
+                    st.telemetry.route_label, st.telemetry.rtt_ms, st.telemetry.fps
+                )
+            };
             let mut stat_w: Vec<u16> = HSTRING::from(&stat_str).as_wide().to_vec();
             let mut stat_rc = RECT {
-                left: 28,
+                left: 40,
                 top: 0,
-                right: 202,
+                right: 242,
                 bottom: BAR_H,
             };
             DrawTextW(mem_dc, &mut stat_w, &mut stat_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            // Render every interactive button with crisp hover & accent colors
+            // Interactive buttons
             SelectObject(mem_dc, st.font_regular);
             for (idx, btn) in st.buttons.iter().enumerate() {
                 let is_hover = st.hover_idx == Some(idx);
@@ -463,11 +524,10 @@ mod win_hud {
                 DrawTextW(mem_dc, &mut lbl_w, &mut brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
 
-            // Shortcut cheat-sheet footer when drawer is expanded
             if st.shortcuts_open {
                 SelectObject(mem_dc, st.font_small);
                 SetTextColor(mem_dc, rgb(148, 163, 184));
-                let hint = "屏幕内防拦截热键：Ctrl+Alt+F / Alt+Enter 切换全屏  ·  Ctrl+Alt+T 收起/展开工具条  ·  Ctrl+Alt+1~4 实时切画质  ·  Ctrl+Alt+M 静音";
+                let hint = "按住左侧可左右拖动工具条  ·  全屏: Alt+Enter / Ctrl+Alt+F  ·  收起/展开: Ctrl+Alt+T  ·  双向剪贴板已自动开启";
                 let mut hw: Vec<u16> = HSTRING::from(hint).as_wide().to_vec();
                 let mut hrc = RECT {
                     left: 12,
@@ -495,7 +555,25 @@ mod win_hud {
     ) -> LRESULT {
         match msg {
             WM_SETCURSOR => {
-                if let Ok(cur) = LoadCursorW(None, IDC_HAND) {
+                let is_drag_zone = HUD_STATE.with(|cell| {
+                    let b = cell.borrow();
+                    let Some(st) = b.as_ref() else {
+                        return false;
+                    };
+                    if st.dragging {
+                        return true;
+                    }
+                    if st.expanded {
+                        let mut pt = POINT::default();
+                        if GetCursorPos(&mut pt).is_ok() {
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            return pt.x < 244 && pt.y < BAR_H;
+                        }
+                    }
+                    false
+                });
+                let cur_id = if is_drag_zone { IDC_SIZEWE } else { IDC_HAND };
+                if let Ok(cur) = LoadCursorW(None, cur_id) {
                     SetCursor(cur);
                     return LRESULT(1);
                 }
@@ -503,17 +581,30 @@ mod win_hud {
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let mut changed = false;
+                let mut screen_pt = POINT::default();
+                let _ = GetCursorPos(&mut screen_pt);
+                let mut repaint = false;
                 HUD_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
+                        if st.dragging {
+                            let dx = screen_pt.x - st.drag_start_screen_x;
+                            if dx.abs() >= 6 {
+                                st.drag_moved = true;
+                            }
+                            if st.drag_moved {
+                                st.drag_offset_x = st.drag_start_offset_x + dx;
+                                st.position_dirty = true;
+                            }
+                            return;
+                        }
                         let next = hit_test(&st.buttons, x, y);
                         if st.hover_idx != next {
                             st.hover_idx = next;
-                            changed = true;
+                            repaint = true;
                         }
                     }
                 });
-                if changed {
+                if repaint {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 return LRESULT(0);
@@ -521,11 +612,62 @@ mod win_hud {
             WM_LBUTTONDOWN => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mut screen_pt = POINT::default();
+                let _ = GetCursorPos(&mut screen_pt);
+                let mut capture = false;
                 HUD_STATE.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if !st.expanded {
+                            // Collapsed pill supports BOTH click-to-expand AND horizontal drag!
+                            st.dragging = true;
+                            st.drag_moved = false;
+                            st.drag_start_screen_x = screen_pt.x;
+                            st.drag_start_offset_x = st.drag_offset_x;
+                            capture = true;
+                            return;
+                        }
                         if let Some(idx) = hit_test(&st.buttons, x, y) {
                             let _ = st.tx.send(st.buttons[idx].action);
+                        } else if x < 244 && y < BAR_H {
+                            // Left grip / telemetry strip drags the bar smoothly horizontally!
+                            st.dragging = true;
+                            st.drag_moved = true;
+                            st.drag_start_screen_x = screen_pt.x;
+                            st.drag_start_offset_x = st.drag_offset_x;
+                            capture = true;
                         }
+                    }
+                });
+                if capture {
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP => {
+                let mut was_dragging = false;
+                HUD_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if st.dragging {
+                            was_dragging = true;
+                            let trigger_expand = !st.expanded && !st.drag_moved;
+                            st.dragging = false;
+                            st.drag_moved = false;
+                            if trigger_expand {
+                                let _ = st.tx.send(HudAction::Expand);
+                            }
+                        }
+                    }
+                });
+                if was_dragging {
+                    let _ = ReleaseCapture();
+                }
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => {
+                HUD_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        st.dragging = false;
+                        st.drag_moved = false;
                     }
                 });
                 return LRESULT(0);
@@ -544,6 +686,7 @@ mod win_hud {
         owner: HWND,
         last_rect: RECT,
         visible: bool,
+        had_active_toast: bool,
     }
 
     impl FloatingHudToolbar {
@@ -592,6 +735,14 @@ mod win_hud {
                     telemetry: initial,
                     buttons: Vec::new(),
                     hover_idx: None,
+                    drag_offset_x: 0,
+                    dragging: false,
+                    drag_moved: false,
+                    drag_start_screen_x: 0,
+                    drag_start_offset_x: 0,
+                    position_dirty: false,
+                    toast_text: None,
+                    toast_until: None,
                     font_regular,
                     font_small,
                 };
@@ -628,7 +779,6 @@ mod win_hud {
                 )
                 .context("CreateWindowExW for floating HUD failed")?;
 
-                // Slight translucency (242/255) & native Windows 11 rounded corners
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 242, LWA_ALPHA);
                 let corner_pref = DWMWCP_ROUND.0 as u32;
                 let _ = DwmSetWindowAttribute(
@@ -645,9 +795,23 @@ mod win_hud {
                 owner,
                 last_rect: RECT::default(),
                 visible: false,
+                had_active_toast: false,
             };
             hud.sync_to_owner(true);
             Ok(hud)
+        }
+
+        pub fn show_toast(&mut self, msg: &str) {
+            HUD_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.toast_text = Some(msg.to_string());
+                    st.toast_until = Some(Instant::now() + Duration::from_millis(2200));
+                }
+            });
+            self.had_active_toast = true;
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
         }
 
         pub fn set_expanded(&mut self, expanded: bool) {
@@ -705,18 +869,24 @@ mod win_hud {
             }
         }
 
-        /// Keeps the floating HUD anchored cleanly at top-center of the owner viewer window:
-        /// - Windowed mode: owned `HWND_TOP` (always visible on top of viewer, never covering other foreground apps).
-        /// - Fullscreen mode: promoted to `HWND_TOPMOST` while viewer is active, auto-hidden if user Alt+Tabs away.
+        /// Keeps the floating HUD anchored cleanly along the top edge of the owner viewer window,
+        /// honoring user horizontal drag offset and auto-expiring inline confirmation toasts.
         pub fn sync_to_owner(&mut self, force_repaint: bool) {
             unsafe {
                 let minimized = IsIconic(self.owner).as_bool();
                 let owner_vis = IsWindowVisible(self.owner).as_bool();
-                let is_fs = HUD_STATE.with(|c| {
-                    c.borrow()
-                        .as_ref()
-                        .is_some_and(|s| s.telemetry.is_fullscreen)
+                let (is_fs, toast_now, pos_dirty) = HUD_STATE.with(|c| {
+                    let mut b = c.borrow_mut();
+                    let Some(st) = b.as_mut() else {
+                        return (false, false, false);
+                    };
+                    let dirty = st.position_dirty;
+                    st.position_dirty = false;
+                    (st.telemetry.is_fullscreen, active_toast(st).is_some(), dirty)
                 });
+                let toast_expired = self.had_active_toast && !toast_now;
+                self.had_active_toast = toast_now;
+
                 let fg = GetForegroundWindow();
                 let owner_active = fg == self.owner || fg == self.hwnd;
 
@@ -736,28 +906,42 @@ mod win_hud {
                     return;
                 }
 
-                let (w, h, y_offset) = HUD_STATE.with(|cell| {
+                let (w, h, y_offset, drag_x) = HUD_STATE.with(|cell| {
                     let b = cell.borrow();
                     let Some(st) = b.as_ref() else {
-                        return (PILL_W, PILL_H, 2);
+                        return (PILL_W, PILL_H, 2, 0);
                     };
                     if !st.expanded {
-                        (PILL_W, PILL_H, if st.telemetry.is_fullscreen { 0 } else { 2 })
+                        (
+                            PILL_W,
+                            PILL_H,
+                            if st.telemetry.is_fullscreen { 0 } else { 2 },
+                            st.drag_offset_x,
+                        )
                     } else if st.shortcuts_open {
-                        (BAR_W, BAR_WITH_SHORTCUTS_H, 10)
+                        (BAR_W, BAR_WITH_SHORTCUTS_H, 10, st.drag_offset_x)
                     } else {
-                        (BAR_W, BAR_H, 10)
+                        (BAR_W, BAR_H, 10, st.drag_offset_x)
                     }
                 });
 
-                // Compute client top-left in screen space so windowed titlebar isn't overlapped
                 let border_x = ((owner_win.right - owner_win.left) - owner_client.right).max(0) / 2;
                 let title_h = ((owner_win.bottom - owner_win.top) - owner_client.bottom - border_x).max(0);
                 let client_left = owner_win.left + border_x;
                 let client_top = owner_win.top + title_h;
                 let client_w = owner_client.right.max(w);
 
-                let x = client_left + (client_w - w) / 2;
+                let max_offset = ((client_w - w) / 2).max(0);
+                let clamped_offset = drag_x.clamp(-max_offset, max_offset);
+                if clamped_offset != drag_x {
+                    HUD_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            st.drag_offset_x = clamped_offset;
+                        }
+                    });
+                }
+
+                let x = client_left + (client_w - w) / 2 + clamped_offset;
                 let y = client_top + y_offset;
                 let target = RECT {
                     left: x,
@@ -774,7 +958,7 @@ mod win_hud {
                     HWND_NOTOPMOST
                 };
 
-                if !self.visible || target != self.last_rect || force_repaint {
+                if !self.visible || target != self.last_rect || force_repaint || pos_dirty || toast_expired {
                     let _ = SetWindowPos(
                         self.hwnd,
                         z_order,
@@ -789,7 +973,6 @@ mod win_hud {
                     let _ = InvalidateRect(self.hwnd, None, false);
                 }
 
-                // Clear stale hover state when cursor moves off the HUD window
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
                     let inside = pt.x >= target.left
@@ -800,7 +983,7 @@ mod win_hud {
                         let mut cleared = false;
                         HUD_STATE.with(|cell| {
                             if let Some(st) = cell.borrow_mut().as_mut() {
-                                if st.hover_idx.is_some() {
+                                if !st.dragging && st.hover_idx.is_some() {
                                     st.hover_idx = None;
                                     cleared = true;
                                 }

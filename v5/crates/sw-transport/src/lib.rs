@@ -2,7 +2,14 @@
 //! video frame transmission, receiver-side queuing-delay/loss feedback, and
 //! public-internet 3-path connection (Direct LAN/Mesh -> Public P2P NAT Hole-Punch -> Zero-Knowledge Relay).
 
+pub mod clipboard;
 pub mod crypto;
+
+/// 4-byte LAN zero-config discovery magic `"SW5L"`.
+const LAN_DISC_MAGIC: [u8; 4] = *b"SW5L";
+const LAN_DISC_QUERY: u8 = 1;
+const LAN_DISC_REPLY: u8 = 2;
+const DEFAULT_HOST_UDP_PORT: u16 = 19850;
 
 use crate::crypto::{EphemeralKeypair, Role, SessionCipher};
 use anyhow::{anyhow, Context, Result};
@@ -457,8 +464,85 @@ pub async fn connect_client(
     .await
 }
 
+fn encode_lan_query(host_id_hash: u64, auth_hash: u64) -> [u8; 21] {
+    let mut buf = [0u8; 21];
+    buf[0..4].copy_from_slice(&LAN_DISC_MAGIC);
+    buf[4] = LAN_DISC_QUERY;
+    buf[5..13].copy_from_slice(&host_id_hash.to_le_bytes());
+    buf[13..21].copy_from_slice(&auth_hash.to_le_bytes());
+    buf
+}
+
+fn encode_lan_reply(host_id_hash: u64, port: u16) -> [u8; 15] {
+    let mut buf = [0u8; 15];
+    buf[0..4].copy_from_slice(&LAN_DISC_MAGIC);
+    buf[4] = LAN_DISC_REPLY;
+    buf[5..13].copy_from_slice(&host_id_hash.to_le_bytes());
+    buf[13..15].copy_from_slice(&port.to_le_bytes());
+    buf
+}
+
+fn parse_lan_query(raw: &[u8]) -> Option<(u64, u64)> {
+    if raw.len() < 21 || raw[0..4] != LAN_DISC_MAGIC || raw[4] != LAN_DISC_QUERY {
+        return None;
+    }
+    let host_hash = u64::from_le_bytes(raw[5..13].try_into().ok()?);
+    let auth_hash = u64::from_le_bytes(raw[13..21].try_into().ok()?);
+    Some((host_hash, auth_hash))
+}
+
+fn parse_lan_reply(raw: &[u8]) -> Option<(u64, u16)> {
+    if raw.len() < 15 || raw[0..4] != LAN_DISC_MAGIC || raw[4] != LAN_DISC_REPLY {
+        return None;
+    }
+    let host_hash = u64::from_le_bytes(raw[5..13].try_into().ok()?);
+    let port = u16::from_le_bytes(raw[13..15].try_into().ok()?);
+    Some((host_hash, port))
+}
+
+/// Zero-config LAN UDP broadcast probe: locates a same-LAN `sw-host` in ~1ms so
+/// same-home/office PCs automatically upgrade from public relay (30ms) to Direct LAN (<2ms)!
+pub async fn discover_lan_host(
+    host_id: &str,
+    secret: &str,
+    probe_port: u16,
+    budget: Duration,
+) -> Option<SocketAddr> {
+    if host_id.trim().is_empty() {
+        return None;
+    }
+    let sock = bind_udp_socket("0.0.0.0:0".parse().unwrap()).await.ok()?;
+    let _ = sock.set_broadcast(true);
+    let target_hash = hash_host_id(host_id);
+    let auth_hash = hash_auth_secret(secret);
+    let query = encode_lan_query(target_hash, auth_hash);
+    let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), probe_port);
+
+    let deadline = Instant::now() + budget;
+    let mut rx = [0u8; 64];
+    for attempt in 0..2 {
+        if attempt == 0 || Instant::now() < deadline {
+            let _ = sock.send_to(&query, bcast).await;
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(55));
+        if step.is_zero() {
+            break;
+        }
+        if let Ok(Ok((n, from))) = tokio::time::timeout(step, sock.recv_from(&mut rx)).await {
+            if let Some((reply_hash, port)) = parse_lan_reply(&rx[..n]) {
+                if reply_hash == target_hash && port > 0 {
+                    return Some(SocketAddr::new(from.ip(), port));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Smart 3-path public-internet connector:
-/// 1. Direct LAN / EasyTier Mesh candidates (sub-5ms fast path when reachable)
+/// 1. Zero-config LAN UDP Broadcast Discovery + Direct LAN / EasyTier Mesh candidates (<2ms fast path!)
 /// 2. Public-Internet UDP NAT Hole-Punching via `sw-relay` (zero-hop direct P2P)
 /// 3. Zero-Knowledge Encrypted Relay through `sw-relay` (100% reachable behind symmetric/4G/5G NAT!)
 #[allow(clippy::too_many_arguments)]
@@ -475,26 +559,46 @@ pub async fn connect_client_smart(
     target_bitrate_kbps: u32,
     timeout: Duration,
 ) -> Result<EncryptedUdpSession> {
-    // 1. Try Direct LAN / EasyTier Mesh candidates first (ultra-fast 250ms LAN/Mesh head start)
-    if !force_relay_only && !direct_addrs.is_empty() {
-        let direct_budget = if relay_addrs.is_empty() {
-            timeout
-        } else {
-            timeout.min(Duration::from_millis(250))
-        };
-        for &addr in direct_addrs {
-            if let Ok(sess) = connect_client(
-                addr,
-                preferred_codec,
-                max_width,
-                max_height,
-                target_fps,
-                target_bitrate_kbps,
-                direct_budget,
-            )
-            .await
+    // 1. Try zero-config same-LAN broadcast discovery (~1ms when on same Wi-Fi/LAN) + direct candidates!
+    if !force_relay_only {
+        let mut candidates: Vec<SocketAddr> = Vec::with_capacity(direct_addrs.len() + 1);
+        if !host_id.trim().is_empty() {
+            let probe_port = direct_addrs
+                .first()
+                .map(|a| a.port())
+                .filter(|&p| p > 0)
+                .unwrap_or(DEFAULT_HOST_UDP_PORT);
+            if let Some(lan_addr) =
+                discover_lan_host(host_id, secret, probe_port, Duration::from_millis(120)).await
             {
-                return Ok(sess);
+                candidates.push(lan_addr);
+            }
+        }
+        for &a in direct_addrs {
+            if !candidates.contains(&a) {
+                candidates.push(a);
+            }
+        }
+        if !candidates.is_empty() {
+            let direct_budget = if relay_addrs.is_empty() {
+                timeout
+            } else {
+                timeout.min(Duration::from_millis(240))
+            };
+            for addr in candidates {
+                if let Ok(sess) = connect_client(
+                    addr,
+                    preferred_codec,
+                    max_width,
+                    max_height,
+                    target_fps,
+                    target_bitrate_kbps,
+                    direct_budget,
+                )
+                .await
+                {
+                    return Ok(sess);
+                }
             }
         }
     }
@@ -691,6 +795,19 @@ pub async fn accept_client_with_relay(
             continue;
         };
         let raw = &rx_buf[..n];
+
+        // Respond to authenticated same-LAN `SW5L` discovery probes (<1ms direct LAN upgrade!)
+        if let Some((q_host_hash, q_auth_hash)) = parse_lan_query(raw) {
+            if let Some(cfg) = relay_cfg {
+                if q_host_hash == hash_host_id(&cfg.host_id)
+                    && q_auth_hash == hash_auth_secret(&cfg.secret)
+                {
+                    let reply = encode_lan_reply(q_host_hash, local_port);
+                    let _ = socket.send_to(&reply, peer).await;
+                }
+            }
+            continue;
+        }
 
         // Handle SWR5 relay control / NAT hole-punching packets
         if is_relay_packet(raw) {
@@ -1033,5 +1150,17 @@ mod tests {
         let recovered = got_frame.unwrap();
         assert_eq!(recovered.bytes, expected_frame);
         assert_eq!(recovered.recovered_shards, 1);
+    }
+
+    #[test]
+    fn lan_discovery_packet_round_trips_and_validates_magic() {
+        let h = hash_host_id("sw5-host-lan-test");
+        let a = hash_auth_secret("secret-lan-xyz");
+        let q = encode_lan_query(h, a);
+        assert_eq!(parse_lan_query(&q), Some((h, a)));
+        let r = encode_lan_reply(h, 19850);
+        assert_eq!(parse_lan_reply(&r), Some((h, 19850)));
+        assert_eq!(parse_lan_query(&r), None);
+        assert_eq!(parse_lan_reply(&q), None);
     }
 }

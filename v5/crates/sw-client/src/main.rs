@@ -18,11 +18,11 @@ use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
     fec::FecFrameAssembler,
-    frame_flags, ControlReconfig, DisplayListPacket, InputEvent, PacketKind, RemoteSystemAction,
-    VideoCodec, VideoShardHeader,
+    frame_flags, ClipboardTextPacket, ControlReconfig, DisplayListPacket, InputEvent, PacketKind,
+    RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
 use sw_render_win::{HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent};
-use sw_transport::{connect_client_smart, now_us, ReceiverTelemetry};
+use sw_transport::{clipboard::ClipboardSync, connect_client_smart, now_us, ReceiverTelemetry};
 use tokio::net::lookup_host;
 
 #[derive(Parser, Debug)]
@@ -124,7 +124,7 @@ async fn main() -> Result<()> {
         args.secret.clone()
     };
     let t0 = Instant::now();
-    let session = connect_client_smart(
+    let mut session = connect_client_smart(
         &direct_addrs,
         &relay_addrs,
         args.host_id.trim(),
@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
         "Connected via SilkWarp v5 AEAD UDP"
     );
 
-    let route_cn = match session.route_mode() {
+    let mut route_cn = match session.route_mode() {
         sw_transport::RouteMode::DirectLan => "局域网直连",
         sw_transport::RouteMode::PublicP2P => "公网P2P",
         sw_transport::RouteMode::PublicRelay => "公网中继",
@@ -235,6 +235,9 @@ async fn main() -> Result<()> {
     let mut last_ping = Instant::now();
     let mut last_title_update = Instant::now();
     let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
+    let mut last_rx_packet_at = Instant::now();
+    let mut clipboard_sync = ClipboardSync::new();
+    let mut last_clipboard_poll = Instant::now();
     let mut awaiting_keyframe = false;
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
     let mut host_muted = false;
@@ -287,7 +290,12 @@ async fn main() -> Result<()> {
             for hact in hud_actions {
                 match hact {
                     HudAction::ToggleFullscreen => {
-                        v.toggle_fullscreen();
+                        let fs = v.toggle_fullscreen();
+                        v.show_hud_toast(if fs {
+                            "✓ 已进入全屏 · Alt+Enter 退出"
+                        } else {
+                            "✓ 已退出全屏"
+                        });
                         hud_needs_refresh = true;
                     }
                     HudAction::CycleBitrate => {
@@ -311,6 +319,7 @@ async fn main() -> Result<()> {
                         let mut buf = Vec::new();
                         rc.encode(&mut buf);
                         let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        v.show_hud_toast(&format!("✓ 画质切换 {}M", active_bitrate_kbps / 1000));
                         hud_needs_refresh = true;
                     }
                     HudAction::SwitchNextMonitor => {
@@ -321,6 +330,7 @@ async fn main() -> Result<()> {
                                 &[RemoteSystemAction::SwitchNextMonitor as u8],
                             )
                             .await;
+                        v.show_hud_toast("✓ 已切换远程显示器");
                     }
                     HudAction::ToggleHostMute => {
                         host_muted = !host_muted;
@@ -331,12 +341,36 @@ async fn main() -> Result<()> {
                                 &[RemoteSystemAction::ToggleHostMute as u8],
                             )
                             .await;
+                        v.show_hud_toast(if host_muted {
+                            "✓ 已开启远程防打扰静音"
+                        } else {
+                            "✓ 已恢复远程声音"
+                        });
                         hud_needs_refresh = true;
+                    }
+                    HudAction::SendClipboard => {
+                        if let Some(cp) = clipboard_sync.capture_current_now() {
+                            let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
+                            cp.encode(&mut cp_buf);
+                            let _ = session.send_packet(PacketKind::ClipboardText, 0, &cp_buf).await;
+                            v.show_hud_toast("✓ 已推送剪贴板至远程");
+                        } else {
+                            v.show_hud_toast("当前剪贴板无文字内容");
+                        }
                     }
                     HudAction::RemoteAction(act) => {
                         let _ = session
                             .send_packet(PacketKind::SystemAction, 0, &[act as u8])
                             .await;
+                        let tip = match act {
+                            RemoteSystemAction::ShowDesktop => "✓ 已发送显示桌面 (Win+D)",
+                            RemoteSystemAction::AltTab => "✓ 已发送切换窗口 (Alt+Tab)",
+                            RemoteSystemAction::TaskManager => "✓ 已打开远程任务管理器",
+                            RemoteSystemAction::OpenExplorer => "✓ 已打开远程资源管理器",
+                            RemoteSystemAction::LockScreen => "✓ 已发送远程锁屏",
+                            _ => "✓ 快捷指令已发送",
+                        };
+                        v.show_hud_toast(tip);
                     }
                     HudAction::Disconnect => {
                         let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
@@ -400,7 +434,12 @@ async fn main() -> Result<()> {
                             .await;
                     }
                     ViewerEvent::ToggleFullscreen => {
-                        v.toggle_fullscreen();
+                        let fs = v.toggle_fullscreen();
+                        v.show_hud_toast(if fs {
+                            "✓ 已进入全屏 · Alt+Enter 退出"
+                        } else {
+                            "✓ 已退出全屏"
+                        });
                         hud_needs_refresh = true;
                     }
                     ViewerEvent::ToggleHud => {
@@ -437,6 +476,99 @@ async fn main() -> Result<()> {
             }
             if v.is_closed() {
                 break;
+            }
+        }
+
+        // Automatic bidirectional local -> remote UTF-8 clipboard sync (loop-free)
+        if args.bench_seconds == 0 && last_clipboard_poll.elapsed() >= Duration::from_millis(450) {
+            last_clipboard_poll = Instant::now();
+            if let Some(cp) = clipboard_sync.poll_local_change() {
+                let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
+                cp.encode(&mut cp_buf);
+                let _ = session.send_packet(PacketKind::ClipboardText, 0, &cp_buf).await;
+            }
+        }
+
+        // Seamless self-healing auto-reconnect when network drops for >4s in GUI mode (keeps window & fullscreen!)
+        if args.bench_seconds == 0 && last_rx_packet_at.elapsed() >= Duration::from_secs(4) {
+            if let Some(v) = viewer.as_mut() {
+                v.show_hud_toast("网络波动，正在自动重连...");
+                v.set_title("SilkWarp v5 | 网络波动，正在自动重连...");
+            }
+            let mut reconnected = false;
+            for attempt in 1..=12u32 {
+                if let Some(v) = viewer.as_mut() {
+                    for hact in v.poll_hud_actions() {
+                        if matches!(hact, HudAction::Disconnect) {
+                            return Ok(());
+                        }
+                        if matches!(hact, HudAction::ToggleFullscreen) {
+                            v.toggle_fullscreen();
+                        }
+                    }
+                    for ev in v.pump_events() {
+                        if matches!(ev, ViewerEvent::Closed) {
+                            return Ok(());
+                        }
+                        if matches!(ev, ViewerEvent::ToggleFullscreen) {
+                            v.toggle_fullscreen();
+                        }
+                    }
+                    if v.is_closed() {
+                        return Ok(());
+                    }
+                }
+                if let Ok(new_sess) = connect_client_smart(
+                    &direct_addrs,
+                    &relay_addrs,
+                    args.host_id.trim(),
+                    effective_secret.trim(),
+                    args.force_relay,
+                    codec,
+                    2560,
+                    1440,
+                    args.fps,
+                    active_bitrate_kbps,
+                    Duration::from_millis(2500),
+                )
+                .await
+                {
+                    session = new_sess;
+                    route_cn = match session.route_mode() {
+                        sw_transport::RouteMode::DirectLan => "局域网直连",
+                        sw_transport::RouteMode::PublicP2P => "公网P2P",
+                        sw_transport::RouteMode::PublicRelay => "公网中继",
+                    };
+                    decoder.flush();
+                    assembler = FecFrameAssembler::new(8);
+                    telemetry = ReceiverTelemetry::new();
+                    awaiting_keyframe = false;
+                    last_rx_packet_at = Instant::now();
+                    let rc = ControlReconfig {
+                        target_bitrate_kbps: active_bitrate_kbps,
+                        target_fps: 0,
+                        force_keyframe: true,
+                        request_cursor_shape: true,
+                        monitor_index: 0xFF,
+                        host_mute_mode: 0,
+                    };
+                    let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                    rc.encode(&mut buf);
+                    let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                    if let Some(v) = viewer.as_mut() {
+                        v.show_hud_toast(&format!("✓ 已自动恢复重连（{route_cn}）"));
+                    }
+                    tracing::info!(attempt, route = session.route_mode().label(), "Auto-reconnected SilkWarp v5 session");
+                    reconnected = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            if !reconnected {
+                last_rx_packet_at = Instant::now();
+                if let Some(v) = viewer.as_mut() {
+                    v.show_hud_toast("重连暂未成功，继续重试中...");
+                }
             }
         }
 
@@ -502,6 +634,7 @@ async fn main() -> Result<()> {
         let mut next_pkt = first_pkt;
         let mut drained_count = 0usize;
         while let Some((hdr, body)) = next_pkt {
+            last_rx_packet_at = Instant::now();
             telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
             match hdr.kind {
                 PacketKind::VideoShard => {
@@ -612,6 +745,17 @@ async fn main() -> Result<()> {
                         cursor_states_received += 1;
                         if let Some(v) = viewer.as_ref() {
                             v.update_cursor_state(cs.shape_id, cs.visible);
+                        }
+                    }
+                }
+                PacketKind::ClipboardText => {
+                    if args.bench_seconds == 0 {
+                        if let Ok(cp) = ClipboardTextPacket::decode(&body) {
+                            if clipboard_sync.apply_remote(&cp.text) {
+                                if let Some(v) = viewer.as_mut() {
+                                    v.show_hud_toast("✓ 已同步远程剪贴板");
+                                }
+                            }
                         }
                     }
                 }

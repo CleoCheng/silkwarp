@@ -579,6 +579,12 @@ mod win_impl {
             }
         }
 
+        pub fn show_hud_toast(&mut self, msg: &str) {
+            if let Some(hud) = self.hud.as_mut() {
+                hud.show_toast(msg);
+            }
+        }
+
         pub fn update_hud_telemetry(&mut self, mut telemetry: HudTelemetry) {
             telemetry.is_fullscreen = self.is_fullscreen;
             if let Some(hud) = self.hud.as_mut() {

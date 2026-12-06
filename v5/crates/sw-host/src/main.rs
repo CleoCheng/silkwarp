@@ -25,7 +25,9 @@ use sw_proto::{
     ClipboardTextPacket, ControlReconfig, DisplayListPacket, FeedbackReport, InputEvent,
     PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
-use sw_transport::{accept_client_with_relay, bind_udp_socket, now_us, HostRelayConfig};
+use sw_transport::{
+    accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us, HostRelayConfig,
+};
 use tokio::net::lookup_host;
 use tokio::sync::mpsc;
 
@@ -530,6 +532,8 @@ async fn main() -> Result<()> {
 
         let mut cursor_cache = CursorShapeCache::new(64);
         let mut last_cursor_shape_payload: Option<Vec<u8>> = None;
+        let mut clipboard_sync = ClipboardSync::new();
+        let mut last_clipboard_poll = Instant::now();
         let frame_interval = Duration::from_micros(1_000_000 / u64::from(neg.target_fps.max(1)));
         let mut frame_id: u32 = 1;
         let mut next_force_idr = true;
@@ -540,6 +544,14 @@ async fn main() -> Result<()> {
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
         while !disconnect {
+            if last_clipboard_poll.elapsed() >= Duration::from_millis(450) {
+                last_clipboard_poll = Instant::now();
+                if let Some(cp) = clipboard_sync.poll_local_change() {
+                    let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
+                    cp.encode(&mut cp_buf);
+                    let _ = session.send_packet(PacketKind::ClipboardText, 0, &cp_buf).await;
+                }
+            }
             if let Some(cfg) = relay_cfg.as_ref() {
                 if !cfg.relay_addrs.is_empty() && last_relay_keepalive.elapsed() >= Duration::from_secs(15) {
                     last_relay_keepalive = Instant::now();
@@ -634,7 +646,13 @@ async fn main() -> Result<()> {
                         }
                     }
                     HostControlMsg::Clipboard(cp) => {
-                        tracing::info!(seq = cp.seq, bytes = cp.text.len(), "Received remote clipboard text");
+                        let applied = clipboard_sync.apply_remote(&cp.text);
+                        tracing::info!(
+                            seq = cp.seq,
+                            bytes = cp.text.len(),
+                            applied,
+                            "Synced incoming remote clipboard text to host"
+                        );
                     }
                     HostControlMsg::SystemAction(act) => {
                         if !args.no_input_inject {

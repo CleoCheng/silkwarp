@@ -500,7 +500,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.5'}
+                v{runtime?.appVersion || '5.0.0-beta.6'}
               </span>
               <button
                 type="button"
@@ -607,7 +607,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.5'}
+                v{runtime?.appVersion || '5.0.0-beta.6'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -671,7 +671,7 @@ export default function App() {
               <div>
                 <h1 className="sw-page-title">我的设备（公网 / 局域网自动择优）</h1>
                 <p className="sw-page-sub">
-                  三路极速竞速：局域网直连 → 公网 P2P 打洞 → 公网零知识高速加密中继（免 VPN 权限）
+                  三路极速竞速：局域网自动发现直连（&lt;2ms）→ 公网 P2P 打洞 → 公网零知识高速中继 · 双向剪贴板 &amp; 断网自愈
                 </p>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
