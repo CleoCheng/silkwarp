@@ -79,7 +79,7 @@ mod win_impl {
 
     enum CaptureBackend {
         Dxgi {
-            duplication: IDXGIOutputDuplication,
+            duplication: Option<IDXGIOutputDuplication>,
             output_index: u32,
             pointer_buf: Vec<u8>,
         },
@@ -122,6 +122,10 @@ mod win_impl {
         last_pos: POINT,
         last_visible: bool,
         dxgi_empty_timeouts: u32,
+        dxgi_reinit_no_frame: u32,
+        dxgi_prefer_legacy_v1: bool,
+        dxgi_cooldown_until: Option<Instant>,
+        last_dxgi_hresult: u32,
         consecutive_black_frames: u32,
         last_reprobe_at: Instant,
         virtual_display: Option<VirtualDisplayGuard>,
@@ -214,7 +218,7 @@ mod win_impl {
             }
 
             // Try multi-adapter DXGI Desktop Duplication first (with Primary display sorted to index 0).
-            match Self::try_open_dxgi(output_index) {
+            match Self::try_open_dxgi(output_index, false) {
                 Ok((device, context, duplication, width, height, desc_label)) => {
                     tracing::info!(
                         width,
@@ -228,7 +232,7 @@ mod win_impl {
                         device,
                         context,
                         backend: CaptureBackend::Dxgi {
-                            duplication,
+                            duplication: Some(duplication),
                             output_index,
                             pointer_buf: Vec::with_capacity(64 * 1024),
                         },
@@ -241,6 +245,10 @@ mod win_impl {
                         last_pos: POINT { x: 0, y: 0 },
                         last_visible: false,
                         dxgi_empty_timeouts: 0,
+                        dxgi_reinit_no_frame: 0,
+                        dxgi_prefer_legacy_v1: false,
+                        dxgi_cooldown_until: None,
+                        last_dxgi_hresult: 0,
                         consecutive_black_frames: 0,
                         last_reprobe_at: Instant::now(),
                         virtual_display: None,
@@ -278,6 +286,10 @@ mod win_impl {
                 last_pos: POINT { x: 0, y: 0 },
                 last_visible: false,
                 dxgi_empty_timeouts: 0,
+                dxgi_reinit_no_frame: 0,
+                dxgi_prefer_legacy_v1: false,
+                dxgi_cooldown_until: None,
+                last_dxgi_hresult: 0,
                 consecutive_black_frames: 0,
                 last_reprobe_at: Instant::now(),
                 virtual_display: None,
@@ -384,9 +396,9 @@ mod win_impl {
             }
         }
 
-        /// Picks the strongest hardware GPU adapter LUID (skipping Microsoft Basic Render Driver)
-        /// so on-demand virtual displays bind directly to the real GPU for zero-copy DXGI + HW encode.
-        fn pick_best_hardware_gpu_luid() -> Option<LUID> {
+        /// Picks the strongest hardware GPU adapter LUID + dedicated VRAM size (skipping Basic Render Driver)
+        /// so on-demand virtual displays bind to the real GPU and pick an optimal resolution for iGPU vs dGPU.
+        fn pick_best_hardware_gpu() -> Option<(LUID, usize)> {
             unsafe {
                 let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
                 let mut best: Option<(usize, usize, LUID)> = None;
@@ -418,7 +430,7 @@ mod win_impl {
                         best = Some(cand);
                     }
                 }
-                best.map(|(_, _, luid)| luid)
+                best.map(|(ded_vram, _, luid)| (luid, ded_vram))
             }
         }
 
@@ -453,6 +465,7 @@ mod win_impl {
 
         fn try_open_dxgi(
             target_output_index: u32,
+            prefer_legacy_v1: bool,
         ) -> Result<(
             ID3D11Device,
             ID3D11DeviceContext,
@@ -486,14 +499,22 @@ mod win_impl {
                     last_err = anyhow!("D3D11CreateDevice failed on adapter {}", cand.adapter_name);
                     continue;
                 };
-                let dupl_res = if let Ok(output5) = cand.output.cast::<IDXGIOutput5>() {
-                    // Prefer DuplicateOutput1 first: handles HDR / 10-bit / WCG & Indirect Virtual Displays (e.g. UU 超级屏)!
-                    let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
-                    unsafe { output5.DuplicateOutput1(&device, 0, &formats) }.or_else(|_| {
-                        let output1: IDXGIOutput1 = cand.output.cast()?;
+                let dupl_res = if !prefer_legacy_v1 {
+                    if let Ok(output5) = cand.output.cast::<IDXGIOutput5>() {
+                        // Prefer DuplicateOutput1 first: handles HDR / 10-bit / WCG & Indirect Virtual Displays.
+                        let formats = [DXGI_FORMAT_B8G8R8A8_UNORM];
+                        unsafe { output5.DuplicateOutput1(&device, 0, &formats) }.or_else(|_| {
+                            let output1: IDXGIOutput1 = cand.output.cast()?;
+                            unsafe { output1.DuplicateOutput(&device) }
+                        })
+                    } else {
+                        let Ok(output1) = cand.output.cast::<IDXGIOutput1>() else {
+                            continue;
+                        };
                         unsafe { output1.DuplicateOutput(&device) }
-                    })
+                    }
                 } else {
+                    // Explicit IDXGIOutput1::DuplicateOutput fallback when DuplicateOutput1 hits IddCx/iGPU ACCESS_LOST.
                     let Ok(output1) = cand.output.cast::<IDXGIOutput1>() else {
                         continue;
                     };
@@ -551,40 +572,17 @@ mod win_impl {
             self.consecutive_black_frames >= 12 || (self.copy_tex.is_none() && self.dxgi_empty_timeouts >= 20)
         }
 
-        /// Re-probes live Windows display topology across ALL adapters (handling UU 超级屏 attach/detach,
-        /// monitor sleep wake-up, resolution switches, and seamless DXGI <-> GDI hot-switching).
-        pub fn reinitialize(&mut self, output_index: u32) -> Result<bool> {
+        /// Switches directly into GPU-backed GDI BitBlt capture at LIVE display dimensions
+        /// without touching DXGI duplication (used by the zero-frame DXGI thrash circuit breaker).
+        fn switch_to_gdi_fallback(&mut self, output_index: u32) -> Result<bool> {
             self.target_output_index = output_index;
             self.last_reprobe_at = Instant::now();
             self.dxgi_empty_timeouts = 0;
 
-            if let Ok((device, context, duplication, width, height, desc_label)) =
-                Self::try_open_dxgi(output_index)
-            {
-                self.device = device;
-                self.context = context;
-                self.backend = CaptureBackend::Dxgi {
-                    duplication,
-                    output_index,
-                    pointer_buf: Vec::with_capacity(64 * 1024),
-                };
-                self.width = width;
-                self.height = height;
-                self.copy_tex = None;
-                self.device_generation = self.device_generation.wrapping_add(1);
-                self.consecutive_black_frames = 0;
-                self.backend_name = "dxgi_duplication";
-                tracing::info!(
-                    width,
-                    height,
-                    display = %desc_label,
-                    gen = self.device_generation,
-                    "Reinitialized DXGI capture across live display topology"
-                );
-                return Ok(true);
+            if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                duplication.take();
             }
 
-            // Fallback / refresh GDI capture at LIVE screen dimensions!
             let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
             let live_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
             let need_new_device = !matches!(self.backend, CaptureBackend::GdiFallback { .. });
@@ -611,11 +609,90 @@ mod win_impl {
                     width = live_w,
                     height = live_h,
                     gen = self.device_generation,
-                    "Reinitialized GDI GPU fallback capture at live display resolution"
+                    last_dxgi_err = format_args!("0x{:08X}", self.last_dxgi_hresult),
+                    "Switched capture cleanly to GPU-backed GDI fallback at live display resolution"
                 );
                 return Ok(true);
             }
             Ok(false)
+        }
+
+        /// Handles a DXGI `AcquireNextFrame` failure with a 3-strike zero-frame thrash circuit breaker:
+        /// - Strike 1: drop old duplication, wait 80ms, retry `DuplicateOutput1`.
+        /// - Strike 2: drop old duplication, wait 120ms, retry plain `IDXGIOutput1::DuplicateOutput`.
+        /// - Strike 3+: switch cleanly to GPU-backed GDI capture (15s cooldown) so we NEVER loop rebuilds at 0 FPS!
+        pub fn handle_dxgi_failure(&mut self, output_index: u32, err_code: u32) {
+            self.last_dxgi_hresult = err_code;
+            self.dxgi_reinit_no_frame = self.dxgi_reinit_no_frame.saturating_add(1);
+            if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                duplication.take();
+            }
+            if self.dxgi_reinit_no_frame >= 3 {
+                tracing::warn!(
+                    strikes = self.dxgi_reinit_no_frame,
+                    err = format_args!("0x{:08X}", err_code),
+                    "DXGI AcquireNextFrame failed repeatedly without producing a frame; tripping circuit breaker to GPU-backed GDI capture"
+                );
+                self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(15));
+                let _ = self.switch_to_gdi_fallback(output_index);
+                return;
+            }
+            if self.dxgi_reinit_no_frame == 2 {
+                self.dxgi_prefer_legacy_v1 = true;
+                std::thread::sleep(Duration::from_millis(120));
+            } else {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let _ = self.reinitialize(output_index);
+        }
+
+        /// Re-probes live Windows display topology across ALL adapters (handling UU 超级屏 attach/detach,
+        /// monitor sleep wake-up, resolution switches, and seamless DXGI <-> GDI hot-switching).
+        pub fn reinitialize(&mut self, output_index: u32) -> Result<bool> {
+            self.target_output_index = output_index;
+            self.last_reprobe_at = Instant::now();
+            self.dxgi_empty_timeouts = 0;
+
+            // Always release any existing IDXGIOutputDuplication BEFORE creating a new one!
+            if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                duplication.take();
+            }
+
+            let in_cooldown = self
+                .dxgi_cooldown_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+
+            if !in_cooldown {
+                if let Ok((device, context, duplication, width, height, desc_label)) =
+                    Self::try_open_dxgi(output_index, self.dxgi_prefer_legacy_v1)
+                {
+                    self.device = device;
+                    self.context = context;
+                    self.backend = CaptureBackend::Dxgi {
+                        duplication: Some(duplication),
+                        output_index,
+                        pointer_buf: Vec::with_capacity(64 * 1024),
+                    };
+                    self.width = width;
+                    self.height = height;
+                    self.copy_tex = None;
+                    self.device_generation = self.device_generation.wrapping_add(1);
+                    self.consecutive_black_frames = 0;
+                    self.backend_name = "dxgi_duplication";
+                    tracing::info!(
+                        width,
+                        height,
+                        display = %desc_label,
+                        legacy_v1 = self.dxgi_prefer_legacy_v1,
+                        gen = self.device_generation,
+                        "Reinitialized DXGI capture across live display topology"
+                    );
+                    return Ok(true);
+                }
+            }
+
+            self.switch_to_gdi_fallback(output_index)
         }
 
         /// True when Windows currently has at least one desktop-attached DXGI output.
@@ -632,6 +709,9 @@ mod win_impl {
 
         /// Unplugs any session-scoped SudoVDA virtual display on client disconnect (zero ghost monitors!).
         pub fn release_virtual_display(&mut self) {
+            self.dxgi_reinit_no_frame = 0;
+            self.dxgi_prefer_legacy_v1 = false;
+            self.dxgi_cooldown_until = None;
             if self.virtual_display.take().is_some() {
                 // Drop triggers IOCTL_REMOVE_VIRTUAL_DISPLAY + stops watchdog ping thread cleanly.
                 let _ = self.reinitialize(self.target_output_index);
@@ -642,7 +722,8 @@ mod win_impl {
         /// (or mid-session headless) remote control session:
         /// 1. If a real/existing attached DXGI output already exists -> refresh capture cleanly (never touches SudoVDA).
         /// 2. If 0 outputs exist (lid-closed laptop / headless PC / UU 超级屏 detached) -> try Windows CCD topologies first.
-        /// 3. If still 0 outputs -> hot-plug a session-scoped SudoVDA virtual display bound to the hardware GPU,
+        /// 3. If still 0 outputs -> hot-plug a session-scoped SudoVDA virtual display bound to the hardware GPU
+        ///    (1080p60 on iGPUs <2GB dedicated VRAM for rock-solid low-latency encoding & high FPS; up to 1440p60 on dGPUs),
         ///    wait for Windows WDDM/DWM to attach it, and bind DXGI Desktop Duplication directly to it!
         pub fn ensure_live_display_for_session(
             &mut self,
@@ -651,6 +732,11 @@ mod win_impl {
             desired_h: u32,
             desired_fps: u16,
         ) {
+            self.dxgi_reinit_no_frame = 0;
+            self.dxgi_prefer_legacy_v1 = false;
+            self.dxgi_cooldown_until = None;
+            self.last_dxgi_hresult = 0;
+
             if self.has_attached_dxgi_output() {
                 self.refresh_for_new_session(output_index);
                 return;
@@ -685,10 +771,22 @@ mod win_impl {
                 false
             };
 
+            // Choose an optimal virtual display resolution based on GPU tier:
+            // - Integrated GPUs (< 2 GiB dedicated VRAM, e.g. Intel Iris Xe): 1920x1080@60 (4x lighter VRAM/encode + 30-60 FPS even on fallback!)
+            // - Discrete GPUs (>= 2 GiB dedicated VRAM): up to 2560x1440@60 matching requested resolution.
+            let gpu_info = Self::pick_best_hardware_gpu();
+            let is_discrete_gpu = gpu_info
+                .map(|(_, ded_vram)| ded_vram >= 2 * 1024 * 1024 * 1024)
+                .unwrap_or(false);
+            let (max_vda_w, max_vda_h) = if is_discrete_gpu {
+                (2560u32, 1440u32)
+            } else {
+                (1920u32, 1080u32)
+            };
             let (target_w, target_h) = if desired_w >= 1280 && desired_h >= 720 {
                 (
-                    desired_w.clamp(1280, 3840) & !1,
-                    desired_h.clamp(720, 2160) & !1,
+                    desired_w.clamp(1280, max_vda_w) & !1,
+                    desired_h.clamp(720, max_vda_h) & !1,
                 )
             } else {
                 (1920, 1080)
@@ -696,7 +794,7 @@ mod win_impl {
 
             let mut used_explicit_luid = false;
             if self.virtual_display.is_none() {
-                let gpu_luid = Self::pick_best_hardware_gpu_luid();
+                let gpu_luid = gpu_info.map(|(luid, _)| luid);
                 used_explicit_luid = gpu_luid.is_some();
                 let activated = VirtualDisplayGuard::activate(target_w, target_h, desired_fps, gpu_luid)
                     .or_else(|err| {
@@ -741,8 +839,8 @@ mod win_impl {
             }
 
             if attached {
-                // Give DWM a brief beat to create the desktop scanout surface before opening DuplicateOutput1.
-                std::thread::sleep(Duration::from_millis(100));
+                // Give Windows DWM + IddCx 250ms to finish settling the new virtual monitor swapchain before DuplicateOutput!
+                std::thread::sleep(Duration::from_millis(250));
                 let _ = self.reinitialize(0);
                 if self.backend_name != "dxgi_duplication" {
                     std::thread::sleep(Duration::from_millis(250));
@@ -777,15 +875,24 @@ mod win_impl {
         /// Enumerates all desktop-attached DXGI displays (Primary first) for multi-monitor switching.
         pub fn list_displays(&self) -> Vec<DisplayInfo> {
             let mut displays = Vec::new();
+            let mode_tag = match (self.backend_name, self.virtual_display.is_some(), self.last_dxgi_hresult) {
+                ("dxgi_duplication", true, _) => " [dxgi-vda]".to_string(),
+                ("dxgi_duplication", false, _) => String::new(),
+                (_, true, 0) => " [gdi-vda]".to_string(),
+                (_, true, code) => format!(" [gdi-vda err=0x{code:08X}]"),
+                (_, false, 0) => " [gdi]".to_string(),
+                (_, false, code) => format!(" [gdi err=0x{code:08X}]"),
+            };
             if let Ok(found) = Self::collect_dxgi_outputs() {
                 for (i, out) in found.into_iter().enumerate() {
+                    let suffix = if i == 0 { mode_tag.as_str() } else { "" };
                     displays.push(DisplayInfo {
                         index: i as u8,
                         width: out.width as u16,
                         height: out.height as u16,
                         refresh_hz: 60,
                         primary: out.is_primary,
-                        name: format!("{} ({})", out.device_name, out.adapter_name),
+                        name: format!("{} ({}){}", out.device_name, out.adapter_name, suffix),
                     });
                 }
             }
@@ -796,7 +903,7 @@ mod win_impl {
                     height: self.height as u16,
                     refresh_hz: 60,
                     primary: true,
-                    name: "Primary Display".into(),
+                    name: format!("Primary Display{mode_tag}"),
                 });
             }
             displays
@@ -804,13 +911,16 @@ mod win_impl {
 
         /// Switches active DXGI monitor output live (falls back gracefully if unavailable).
         pub fn switch_monitor(&mut self, target_index: u32) -> Result<bool> {
+            if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                duplication.take();
+            }
             if let Ok((device, context, duplication, width, height, desc_label)) =
-                Self::try_open_dxgi(target_index)
+                Self::try_open_dxgi(target_index, self.dxgi_prefer_legacy_v1)
             {
                 self.device = device;
                 self.context = context;
                 self.backend = CaptureBackend::Dxgi {
-                    duplication,
+                    duplication: Some(duplication),
                     output_index: target_index,
                     pointer_buf: Vec::with_capacity(64 * 1024),
                 };
@@ -820,6 +930,7 @@ mod win_impl {
                 self.copy_tex = None;
                 self.device_generation = self.device_generation.wrapping_add(1);
                 self.dxgi_empty_timeouts = 0;
+                self.dxgi_reinit_no_frame = 0;
                 self.consecutive_black_frames = 0;
                 self.backend_name = "dxgi_duplication";
                 tracing::info!(monitor = target_index, display = %desc_label, "Switched active DXGI monitor");
@@ -915,11 +1026,22 @@ mod win_impl {
         fn capture_next_dxgi(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
             let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            let acquire_res = {
-                let CaptureBackend::Dxgi { duplication, .. } = &self.backend else {
+            let (out_idx, acquire_res) = {
+                let CaptureBackend::Dxgi {
+                    duplication,
+                    output_index,
+                    ..
+                } = &self.backend
+                else {
                     unreachable!();
                 };
-                unsafe { duplication.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) }
+                let Some(dupl) = duplication.as_ref() else {
+                    return Ok(None);
+                };
+                (
+                    *output_index,
+                    unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) },
+                )
             };
 
             if let Err(err) = acquire_res {
@@ -936,31 +1058,38 @@ mod win_impl {
                     }
                     return Ok(None);
                 }
+                let code_u32 = err.code().0 as u32;
                 if err.code() == DXGI_ERROR_ACCESS_LOST
                     || err.code() == DXGI_ERROR_INVALID_CALL
                     || err.code() == DXGI_ERROR_DEVICE_REMOVED
                 {
-                    let out_idx = match self.backend {
-                        CaptureBackend::Dxgi { output_index, .. } => output_index,
-                        _ => self.target_output_index,
-                    };
                     tracing::warn!(
-                        code = ?err.code(),
+                        code = format_args!("0x{:08X}", code_u32),
                         out_idx,
-                        "DXGI duplication lost (display sleep / resolution switch / virtual display hot-plug); self-healing across all adapters"
+                        strikes = self.dxgi_reinit_no_frame + 1,
+                        "DXGI duplication lost (display sleep / resolution switch / virtual display transition); running guarded self-heal"
                     );
-                    let _ = self.reinitialize(out_idx);
+                    self.handle_dxgi_failure(out_idx, code_u32);
                     return Ok(None);
                 }
-                return Err(err).context("AcquireNextFrame failed");
+                self.handle_dxgi_failure(out_idx, code_u32);
+                return Ok(None);
             }
 
             self.dxgi_empty_timeouts = 0;
             self.consecutive_black_frames = 0;
+            if frame_info.AccumulatedFrames > 0 {
+                self.dxgi_reinit_no_frame = 0;
+                self.last_dxgi_hresult = 0;
+            }
             let res = self.extract_dxgi_contents(&frame_info, resource);
-            if let CaptureBackend::Dxgi { duplication, .. } = &self.backend {
+            if let CaptureBackend::Dxgi {
+                duplication: Some(dupl),
+                ..
+            } = &self.backend
+            {
                 unsafe {
-                    let _ = duplication.ReleaseFrame();
+                    let _ = dupl.ReleaseFrame();
                 }
             }
             res.map(Some)
@@ -978,7 +1107,7 @@ mod win_impl {
                 let mut shape_info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
                 let res = {
                     let CaptureBackend::Dxgi {
-                        duplication,
+                        duplication: Some(dupl),
                         pointer_buf,
                         ..
                     } = &mut self.backend
@@ -989,7 +1118,7 @@ mod win_impl {
                         pointer_buf.resize(needed, 0);
                     }
                     unsafe {
-                        duplication.GetFramePointerShape(
+                        dupl.GetFramePointerShape(
                             needed as u32,
                             pointer_buf.as_mut_ptr().cast(),
                             &mut required,
@@ -1081,9 +1210,14 @@ mod win_impl {
                 return Ok(None);
             }
 
-            // If recent GDI captures are solid black (e.g. monitor was asleep or locked/IDD transition),
-            // periodically probe DXGI across all adapters to recover a live GPU output immediately!
-            if self.consecutive_black_frames >= 15
+            // If recent GDI captures are solid black (e.g. monitor was asleep or locked/IDD transition)
+            // and the DXGI thrash cooldown has elapsed, probe DXGI across all adapters to recover a live output!
+            let cooldown_ok = self
+                .dxgi_cooldown_until
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if cooldown_ok
+                && self.consecutive_black_frames >= 15
                 && self.last_reprobe_at.elapsed() >= Duration::from_secs(2)
             {
                 let _ = self.reinitialize(self.target_output_index);

@@ -255,6 +255,20 @@ fn set_display_awake_guard(active: bool) {
     }
 }
 
+/// Gentle desktop repaint nudge (no SC_MONITORPOWER broadcast) so freshly attached virtual displays
+/// paint an immediate live desktop frame without triggering DWM power-state ACCESS_LOST transitions.
+#[cfg(windows)]
+fn nudge_desktop_repaint(allow_input_nudge: bool) {
+    use windows::Win32::Graphics::Gdi::InvalidateRect;
+    unsafe {
+        let _ = InvalidateRect(None, None, false);
+    }
+    if allow_input_nudge {
+        inject_win_input(InputEvent::MouseMoveRel { dx: 1, dy: 0 });
+        inject_win_input(InputEvent::MouseMoveRel { dx: -1, dy: 0 });
+    }
+}
+
 /// Actively wakes sleeping displays, DPMS-off monitors, and virtual display pipelines (e.g. UU 超级屏 /
 /// closed-lid laptops) so DWM immediately renders a live desktop instead of a black screen.
 #[cfg(windows)]
@@ -438,7 +452,9 @@ async fn main() -> Result<()> {
         capture.ensure_live_display_for_session(args.monitor, width, height, neg.target_fps);
         #[cfg(windows)]
         if capture.virtual_display_active() {
-            wake_remote_display(!args.no_input_inject);
+            // Never broadcast SC_MONITORPOWER after attaching SudoVDA (causes DWM DXGI_ERROR_ACCESS_LOST!);
+            // only nudge DWM repaint cleanly.
+            nudge_desktop_repaint(!args.no_input_inject);
         }
         let (nw, nh) = capture.dimensions();
         width = nw;
@@ -757,8 +773,8 @@ async fn main() -> Result<()> {
             let captured = match capture.capture_next(timeout_ms) {
                 Ok(c) => c,
                 Err(err) => {
-                    tracing::warn!(%err, "Transient capture error; self-healing capture backend");
-                    let _ = capture.reinitialize(u32::from(active_monitor_idx));
+                    tracing::warn!(%err, "Transient capture error; guarded capture self-heal");
+                    capture.handle_dxgi_failure(u32::from(active_monitor_idx), 0x8000_4005);
                     None
                 }
             };
@@ -828,7 +844,11 @@ async fn main() -> Result<()> {
                         neg.target_fps,
                     );
                 }
-                wake_remote_display(!args.no_input_inject);
+                if capture.virtual_display_active() {
+                    nudge_desktop_repaint(!args.no_input_inject);
+                } else {
+                    wake_remote_display(!args.no_input_inject);
+                }
                 displays = capture.list_displays();
                 if displays.len() > 1 {
                     let alt = (active_monitor_idx + 1) % (displays.len() as u8);

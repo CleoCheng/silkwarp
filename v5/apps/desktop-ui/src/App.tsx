@@ -297,11 +297,11 @@ export default function App() {
       .catch(() => {});
   }, [runUpdateCheck]);
 
-  // Periodically check custom domestic update mirror every 15 minutes for zero-intervention auto-update
+  // Periodically check custom domestic update mirror every 5 minutes for fast zero-intervention auto-update
   useEffect(() => {
     const timer = window.setInterval(() => {
       runUpdateCheck(runtime?.session?.apiUrl || runtime?.suggestedApiUrl || undefined, true);
-    }, 15 * 60 * 1000);
+    }, 5 * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [runtime?.session?.apiUrl, runtime?.suggestedApiUrl, runUpdateCheck]);
 
@@ -881,7 +881,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.9'}
+                v{runtime?.appVersion || '5.0.0-beta.10'}
               </span>
               <button
                 type="button"
@@ -998,7 +998,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.9'}
+                v{runtime?.appVersion || '5.0.0-beta.10'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
