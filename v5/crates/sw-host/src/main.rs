@@ -75,8 +75,6 @@ struct Args {
 enum HostControlMsg {
     Feedback(FeedbackReport),
     Reconfig(ControlReconfig),
-    Input(InputEvent),
-    Touch(TouchEvent),
     Clipboard(ClipboardTextPacket),
     SystemAction(RemoteSystemAction),
     Disconnected,
@@ -476,10 +474,11 @@ async fn main() -> Result<()> {
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
         let rx_session = session.clone();
+        let rx_no_input_inject = args.no_input_inject;
         let rx_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
-                match tokio::time::timeout(Duration::from_secs(3), rx_session.recv_packet(&mut buf)).await {
+                match tokio::time::timeout(Duration::from_secs(10), rx_session.recv_packet(&mut buf)).await {
                     Ok(Ok((hdr, body))) => match hdr.kind {
                         PacketKind::FeedbackReport => {
                             if let Ok(fb) = FeedbackReport::decode(&body) {
@@ -492,13 +491,21 @@ async fn main() -> Result<()> {
                             }
                         }
                         PacketKind::InputEvent => {
-                            if let Ok(ev) = InputEvent::decode(&body) {
-                                let _ = ctrl_tx.try_send(HostControlMsg::Input(ev));
+                            // Inject mouse & keyboard IMMEDIATELY on rx_task (<0.1ms!) so video capture/encode/pacing
+                            // can NEVER delay, queue-drop, or stall right-clicks or pointer movement!
+                            if !rx_no_input_inject {
+                                if let Ok(ev) = InputEvent::decode(&body) {
+                                    #[cfg(windows)]
+                                    inject_win_input(ev);
+                                }
                             }
                         }
                         PacketKind::TouchEvent => {
-                            if let Ok(te) = TouchEvent::decode(&body) {
-                                let _ = ctrl_tx.try_send(HostControlMsg::Touch(te));
+                            if !rx_no_input_inject {
+                                if let Ok(te) = TouchEvent::decode(&body) {
+                                    #[cfg(windows)]
+                                    inject_touch_as_mouse(te);
+                                }
                             }
                         }
                         PacketKind::ClipboardText => {
@@ -541,6 +548,7 @@ async fn main() -> Result<()> {
         let mut disconnect = false;
         let mut last_encode_at = Instant::now();
         let mut last_relay_keepalive = Instant::now();
+        let mut consecutive_encode_errors: u32 = 0;
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
         while !disconnect {
@@ -633,18 +641,6 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
-                    HostControlMsg::Input(ev) => {
-                        if !args.no_input_inject {
-                            #[cfg(windows)]
-                            inject_win_input(ev);
-                        }
-                    }
-                    HostControlMsg::Touch(te) => {
-                        if !args.no_input_inject {
-                            #[cfg(windows)]
-                            inject_touch_as_mouse(te);
-                        }
-                    }
                     HostControlMsg::Clipboard(cp) => {
                         let applied = clipboard_sync.apply_remote(&cp.text);
                         tracing::info!(
@@ -725,10 +721,29 @@ async fn main() -> Result<()> {
                     last_idr_at = Instant::now();
                 }
                 let packets = match encoder.encode_bgra(&tex, force_idr) {
-                    Ok(pkts) => pkts,
+                    Ok(pkts) => {
+                        consecutive_encode_errors = 0;
+                        pkts
+                    }
                     Err(err) => {
-                        tracing::warn!(%err, "Transient encode error; forcing next IDR");
+                        consecutive_encode_errors = consecutive_encode_errors.saturating_add(1);
+                        tracing::warn!(%err, consecutive_encode_errors, "Transient encode error; forcing next IDR");
                         next_force_idr = true;
+                        if consecutive_encode_errors >= 3 {
+                            tracing::warn!("Recreating MF hardware encoder cleanly after consecutive encode errors");
+                            if let Ok(rebuilt) = MfHardwareEncoder::new(
+                                capture.device().clone(),
+                                capture.context().clone(),
+                                neg.preferred_codec,
+                                width,
+                                height,
+                                u32::from(neg.target_fps.max(1)),
+                                abr.current_bitrate_kbps().max(2_500),
+                            ) {
+                                encoder = rebuilt;
+                                consecutive_encode_errors = 0;
+                            }
+                        }
                         Vec::new()
                     }
                 };

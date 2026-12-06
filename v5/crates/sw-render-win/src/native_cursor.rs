@@ -80,19 +80,24 @@ mod win_impl {
             self.visible = visible;
         }
 
-        /// Applies the active remote `HCURSOR` (or hides cursor when remote hides it).
+        /// Applies the active remote `HCURSOR`.
+        /// Never hides the cursor completely in desktop absolute-pointer mode — if the host
+        /// transiently reports `visible = false` or an uncached/empty shape, keeps the crisp OS arrow visible!
         pub fn apply_to_os(&self) {
             unsafe {
-                if !self.visible {
-                    SetCursor(None);
-                    return;
-                }
-                let cursor = self
-                    .handles
-                    .get(&self.active_shape_id)
-                    .copied()
-                    .unwrap_or(self.fallback_arrow);
-                SetCursor(cursor);
+                let cursor = if self.visible {
+                    self.handles
+                        .get(&self.active_shape_id)
+                        .copied()
+                        .unwrap_or(self.fallback_arrow)
+                } else {
+                    self.fallback_arrow
+                };
+                SetCursor(if cursor.is_invalid() {
+                    self.fallback_arrow
+                } else {
+                    cursor
+                });
             }
         }
 
@@ -115,6 +120,16 @@ mod win_impl {
         let w = i32::from(shape.width);
         let h = i32::from(shape.height);
         if w <= 0 || h <= 0 || shape.bgra.len() < (w as usize) * (h as usize) * 4 {
+            return None;
+        }
+        // Reject completely transparent / blank cursor bitmaps so the mouse cursor NEVER vanishes!
+        let visible_pixels = shape.bgra[..(w as usize) * (h as usize) * 4]
+            .iter()
+            .skip(3)
+            .step_by(4)
+            .filter(|&&a| a >= 32)
+            .count();
+        if visible_pixels < 2 {
             return None;
         }
 
@@ -151,8 +166,10 @@ mod win_impl {
             let byte_len = (w as usize) * (h as usize) * 4;
             std::ptr::copy_nonoverlapping(shape.bgra.as_ptr(), bits.cast::<u8>(), byte_len);
 
-            // Empty monochrome mask (alpha channel in 32-bit DIB governs transparency).
-            let hbm_mask = CreateBitmap(w, h, 1, 1, None);
+            // Explicit zeroed 1-bpp monochrome mask (alpha channel in 32-bit DIB governs transparency).
+            let mask_row_bytes = ((w as usize).div_ceil(16) * 2).max(2);
+            let zero_mask = vec![0u8; mask_row_bytes * (h as usize)];
+            let hbm_mask = CreateBitmap(w, h, 1, 1, Some(zero_mask.as_ptr().cast()));
             let icon_info = ICONINFO {
                 fIcon: BOOL(0), // FALSE -> HCURSOR
                 xHotspot: u32::from(shape.hotspot_x),
@@ -175,7 +192,7 @@ pub use win_impl::NativeCursorManager;
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
-    use sw_proto::cursor::{normalize_dxgi_cursor, RawCursorFormat};
+    use sw_proto::cursor::{normalize_dxgi_cursor, CursorShape, RawCursorFormat};
 
     #[test]
     fn native_win32_hcursor_creates_caches_and_destroys_cleanly() {
@@ -189,5 +206,17 @@ mod tests {
         assert!(mgr.register_shape(&shape));
         assert_eq!(mgr.cached_count(), 1);
         mgr.set_state(shape.shape_id, true);
+
+        // Fully transparent (alpha=0) cursor shapes must be rejected so the pointer never disappears!
+        let blank = CursorShape {
+            shape_id: 9999,
+            width: 16,
+            height: 16,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bgra: vec![0u8; 16 * 16 * 4],
+        };
+        assert!(!mgr.register_shape(&blank), "blank transparent cursor must be rejected");
+        assert_eq!(mgr.cached_count(), 1);
     }
 }

@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { FormEvent, MouseEvent as ReactMouseEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
   Monitor,
   Smartphone,
@@ -18,12 +18,20 @@ import {
   LogIn,
   Download,
   Trash2,
+  Pencil,
+  MoreHorizontal,
+  X,
+  Scissors,
+  ClipboardPaste,
+  CheckSquare,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
+import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
 import { ActiveSessionTarget, SessionOverlay } from './components/SessionOverlay';
 import {
   checkAppUpdate,
   ControlPlaneDevice,
+  deleteControlPlaneDevice,
   downloadAndInstallUpdate,
   fetchControlPlaneDevices,
   getRuntimeInfo,
@@ -37,6 +45,7 @@ import {
   startNativeHost,
   stopLegacyApollo,
   stopNativeHost,
+  updateControlPlaneDevice,
   UpdateCheckResult,
 } from './lib/bridge';
 
@@ -136,6 +145,26 @@ export default function App() {
   const [autoUpdate, setAutoUpdate] = useState(true);
   const autoUpdateRef = useRef(true);
   const autoInstallingRef = useRef(false);
+
+  // Desktop right-click context menu & Edit/Delete Device modal state
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    header?: string;
+    subHeader?: string;
+    items: ContextMenuItem[];
+  } | null>(null);
+  const [editingDevice, setEditingDevice] = useState<ControlPlaneDevice | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editVisibility, setEditVisibility] = useState<'team' | 'private'>('team');
+  const [editMac, setEditMac] = useState('');
+  const [editBroadcast, setEditBroadcast] = useState('255.255.255.255');
+  const [editBusy, setEditBusy] = useState(false);
+  const [editError, setEditError] = useState('');
+
+  const [deletingDevice, setDeletingDevice] = useState<ControlPlaneDevice | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState('');
 
   const loggedIn = Boolean(runtime?.session?.token);
 
@@ -322,42 +351,118 @@ export default function App() {
     setBannerMsg('');
   };
 
-  const connectDevice = async (dev: ControlPlaneDevice) => {
-    const sess = runtime?.session;
-    setConnectingId(dev.id);
-    setBannerKind('info');
-    setBannerMsg(`正在通过直连 / 公网打洞 / 高速加密中继连接 ${dev.name}...`);
-    try {
-      const msg = await launchNativeViewer({
-        host: dev.meshIp,
-        port: 19850,
-        hostId: dev.id,
-        relayCsv: sess?.relayEndpoints.join(',') || '',
-        secret: sess?.networkSecret || '',
-        forceRelay: forceRelayMode,
-        codec: directCodec,
-        fps: 60,
-        bitrateKbps: defaultBitrate,
-      });
-      setBannerKind('ok');
-      setBannerMsg(`${dev.name}：${msg}`);
-      if (!isTauriRuntime()) {
-        setActiveSession({
-          name: dev.name,
-          address: dev.meshIp || 'public-relay',
+  const connectDevice = useCallback(
+    async (dev: ControlPlaneDevice, forceRelayOverride?: boolean) => {
+      const sess = runtime?.session;
+      const useForceRelay = forceRelayOverride ?? forceRelayMode;
+      setConnectingId(dev.id);
+      setBannerKind('info');
+      setBannerMsg(
+        useForceRelay
+          ? `正在通过高速加密中继连接 ${dev.name}...`
+          : `正在通过直连 / 公网打洞 / 高速加密中继连接 ${dev.name}...`
+      );
+      try {
+        const msg = await launchNativeViewer({
+          host: dev.meshIp,
           port: 19850,
-          os: dev.os,
+          hostId: dev.id,
+          relayCsv: sess?.relayEndpoints.join(',') || '',
+          secret: sess?.networkSecret || '',
+          forceRelay: useForceRelay,
           codec: directCodec,
-          resolution: '2560×1440',
+          fps: 60,
           bitrateKbps: defaultBitrate,
-          rttMs: dev.latencyMs ?? 12.0,
         });
+        setBannerKind('ok');
+        setBannerMsg(`${dev.name}：${msg}`);
+        if (!isTauriRuntime()) {
+          setActiveSession({
+            name: dev.name,
+            address: dev.meshIp || 'public-relay',
+            port: 19850,
+            os: dev.os,
+            codec: directCodec,
+            resolution: '2560×1440',
+            bitrateKbps: defaultBitrate,
+            rttMs: dev.latencyMs ?? 12.0,
+          });
+        }
+      } catch (err) {
+        setBannerKind('err');
+        setBannerMsg(err instanceof Error ? err.message : String(err));
+      } finally {
+        setConnectingId(null);
       }
+    },
+    [defaultBitrate, directCodec, forceRelayMode, runtime?.session]
+  );
+
+  const openEditDeviceModal = useCallback((dev: ControlPlaneDevice) => {
+    setEditingDevice(dev);
+    setEditName(dev.name);
+    setEditVisibility(dev.visibility === 'private' ? 'private' : 'team');
+    setEditMac(dev.macAddress || '');
+    setEditBroadcast(dev.broadcastIp || '255.255.255.255');
+    setEditError('');
+  }, []);
+
+  const handleSaveDeviceEdit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!editingDevice) return;
+    const cleanName = editName.trim();
+    if (!cleanName) {
+      setEditError('设备名称不能为空');
+      return;
+    }
+    setEditBusy(true);
+    setEditError('');
+    try {
+      const updated = await updateControlPlaneDevice(
+        {
+          deviceId: editingDevice.id,
+          name: cleanName,
+          visibility: editVisibility,
+          macAddress: editMac.trim(),
+          broadcastIp: editBroadcast.trim() || '255.255.255.255',
+        },
+        runtime?.session
+      );
+      setDevices((prev) => prev.map((d) => (d.id === updated.id ? { ...d, ...updated } : d)));
+      if (runtime?.session && runtime.session.deviceId === updated.id) {
+        setRuntime((prev) =>
+          prev ? { ...prev, session: { ...prev.session, deviceName: updated.name } } : prev
+        );
+      }
+      setEditingDevice(null);
+      setBannerKind('ok');
+      setBannerMsg(`已更新设备「${updated.name}」的配置信息`);
     } catch (err) {
-      setBannerKind('err');
-      setBannerMsg(err instanceof Error ? err.message : String(err));
+      setEditError(err instanceof Error ? err.message : String(err));
     } finally {
-      setConnectingId(null);
+      setEditBusy(false);
+    }
+  };
+
+  const openDeleteDeviceModal = useCallback((dev: ControlPlaneDevice) => {
+    setDeletingDevice(dev);
+    setDeleteError('');
+  }, []);
+
+  const handleConfirmDeleteDevice = async () => {
+    if (!deletingDevice) return;
+    setDeleteBusy(true);
+    setDeleteError('');
+    try {
+      const msg = await deleteControlPlaneDevice(deletingDevice.id, runtime?.session);
+      setDevices((prev) => prev.filter((d) => d.id !== deletingDevice.id));
+      setBannerKind('ok');
+      setBannerMsg(`已删除设备「${deletingDevice.name}」：${msg}`);
+      setDeletingDevice(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -403,11 +508,12 @@ export default function App() {
     window.setTimeout(() => setCopiedId(null), 1600);
   };
 
-  const handleToggleHost = async () => {
+  const handleToggleHost = useCallback(async () => {
     if (!runtime) return;
     if (runtime.hostRunning) {
       const msg = await stopNativeHost();
       setRuntime({ ...runtime, hostRunning: false });
+      setBannerKind('info');
       setBannerMsg(msg);
       sendControlPlaneHeartbeat(false).catch(() => {});
     } else {
@@ -421,13 +527,288 @@ export default function App() {
           muteHostOnConnect: hostAutoMute,
         });
         setRuntime({ ...runtime, hostRunning: true, hostBind });
+        setBannerKind('ok');
         setBannerMsg(msg);
         sendControlPlaneHeartbeat(true).catch(() => {});
       } catch (err) {
+        setBannerKind('err');
         setBannerMsg(err instanceof Error ? err.message : String(err));
       }
     }
-  };
+  }, [hostAudio, hostAutoMute, hostBind, hostBitrate, hostCodec, hostFps, runtime]);
+
+  const openDeviceContextMenu = useCallback(
+    (x: number, y: number, dev: ControlPlaneDevice) => {
+      const isSelf = dev.id === runtime?.session?.deviceId;
+      const isV5 = dev.id.startsWith('sw5-');
+      const canConnect = dev.online && isV5 && !isSelf;
+
+      const items: ContextMenuItem[] = [
+        {
+          id: 'connect',
+          label: isSelf
+            ? '当前本机（无需远控自己）'
+            : !isV5
+              ? '旧版 v4 设备（不支持原生直连）'
+              : dev.online
+                ? '立即远控连接'
+                : '设备离线（暂不可连接）',
+          hint: canConnect ? '默认择优' : undefined,
+          icon: <Monitor size={14} />,
+          disabled: !canConnect,
+          onSelect: () => connectDevice(dev, false),
+        },
+        ...(canConnect
+          ? [
+              {
+                id: 'connect-relay',
+                label: '强制加密中继连接',
+                hint: '绕过 P2P',
+                icon: <Globe size={14} />,
+                onSelect: () => connectDevice(dev, true),
+              },
+            ]
+          : []),
+        { id: 'sep-1', divider: true },
+        {
+          id: 'edit',
+          label: '编辑设备信息...',
+          hint: '名称 / 权限',
+          icon: <Pencil size={14} />,
+          onSelect: () => openEditDeviceModal(dev),
+        },
+        {
+          id: 'copy-id',
+          label: '复制设备 ID',
+          icon: <Copy size={14} />,
+          onSelect: () => {
+            handleCopy(dev.id, dev.id);
+            setBannerKind('info');
+            setBannerMsg(`已复制 ${dev.name} 的设备 ID`);
+          },
+        },
+        ...(dev.meshIp
+          ? [
+              {
+                id: 'copy-ip',
+                label: '复制节点地址',
+                hint: dev.meshIp,
+                icon: <Zap size={14} />,
+                onSelect: () => {
+                  handleCopy(`${dev.id}-ip`, dev.meshIp);
+                  setBannerKind('info');
+                  setBannerMsg(`已复制节点地址：${dev.meshIp}`);
+                },
+              },
+            ]
+          : []),
+        {
+          id: 'refresh',
+          label: '刷新设备列表',
+          icon: <RefreshCw size={14} />,
+          onSelect: () => refreshDevices(),
+        },
+        { id: 'sep-2', divider: true },
+        {
+          id: 'delete',
+          label: isSelf ? '删除设备（当前本机不可删）' : '删除设备...',
+          icon: <Trash2 size={14} />,
+          danger: true,
+          disabled: isSelf,
+          onSelect: () => openDeleteDeviceModal(dev),
+        },
+      ];
+
+      setCtxMenu({
+        x,
+        y,
+        header: dev.name,
+        subHeader: `${isV5 ? 'v5 原生' : 'v4 旧版'} · ${dev.online ? '在线' : '离线'}${dev.meshIp ? ` · ${dev.meshIp}` : ''}`,
+        items,
+      });
+    },
+    [connectDevice, openDeleteDeviceModal, openEditDeviceModal, refreshDevices, runtime?.session?.deviceId]
+  );
+
+  // Globally suppress browser default right-click menu everywhere in the desktop app
+  // and display native desktop-style context menus for inputs, cards, and workspace!
+  useEffect(() => {
+    const handleGlobalContextMenu = (ev: MouseEvent) => {
+      ev.preventDefault();
+      const target = ev.target as HTMLElement | null;
+
+      // 1. Native desktop text edit menu for inputs & textareas (no DevTools/Inspect/Save!)
+      const inputEl = target?.closest('input, textarea') as HTMLInputElement | HTMLTextAreaElement | null;
+      if (inputEl && inputEl.type !== 'range' && inputEl.type !== 'checkbox') {
+        const start = inputEl.selectionStart ?? 0;
+        const end = inputEl.selectionEnd ?? 0;
+        const hasSelection = end > start;
+        const isReadonly = inputEl.readOnly || inputEl.disabled;
+
+        const replaceSelection = (replacement: string) => {
+          const setter = Object.getOwnPropertyDescriptor(
+            inputEl.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
+            'value'
+          )?.set;
+          const nextVal = inputEl.value.slice(0, start) + replacement + inputEl.value.slice(end);
+          if (setter) {
+            setter.call(inputEl, nextVal);
+          } else {
+            inputEl.value = nextVal;
+          }
+          inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+          const caret = start + replacement.length;
+          inputEl.focus();
+          try {
+            inputEl.setSelectionRange(caret, caret);
+          } catch {
+            // ignore unsupported input types
+          }
+        };
+
+        setCtxMenu({
+          x: ev.clientX,
+          y: ev.clientY,
+          items: [
+            {
+              id: 'cut',
+              label: '剪切',
+              hint: 'Ctrl+X',
+              icon: <Scissors size={14} />,
+              disabled: !hasSelection || isReadonly,
+              onSelect: () => {
+                const selected = inputEl.value.slice(start, end);
+                navigator.clipboard?.writeText(selected).catch(() => {});
+                replaceSelection('');
+              },
+            },
+            {
+              id: 'copy',
+              label: '复制',
+              hint: 'Ctrl+C',
+              icon: <Copy size={14} />,
+              disabled: !hasSelection,
+              onSelect: () => {
+                const selected = inputEl.value.slice(start, end);
+                navigator.clipboard?.writeText(selected).catch(() => {});
+              },
+            },
+            {
+              id: 'paste',
+              label: '粘贴',
+              hint: 'Ctrl+V',
+              icon: <ClipboardPaste size={14} />,
+              disabled: isReadonly,
+              onSelect: () => {
+                navigator.clipboard
+                  ?.readText()
+                  .then((txt) => replaceSelection(txt))
+                  .catch(() => {});
+              },
+            },
+            { id: 'sep-edit', divider: true },
+            {
+              id: 'select-all',
+              label: '全选',
+              hint: 'Ctrl+A',
+              icon: <CheckSquare size={14} />,
+              disabled: inputEl.value.length === 0,
+              onSelect: () => {
+                inputEl.focus();
+                inputEl.select();
+              },
+            },
+          ],
+        });
+        return;
+      }
+
+      // 2. Desktop workspace quick actions menu (for empty area / sidebar / topbar / login)
+      const items: ContextMenuItem[] = [];
+      if (loggedIn) {
+        items.push({
+          id: 'ws-refresh',
+          label: '刷新设备列表',
+          icon: <RefreshCw size={14} />,
+          onSelect: () => refreshDevices(),
+        });
+      }
+      if (loggedIn || guestMode) {
+        items.push(
+          {
+            id: 'ws-tab-devices',
+            label: '切换到「我的设备」',
+            icon: <Monitor size={14} />,
+            disabled: tab === 'devices',
+            onSelect: () => setTab('devices'),
+          },
+          {
+            id: 'ws-tab-host',
+            label: '切换到「本机受控与公网」',
+            icon: <Server size={14} />,
+            disabled: tab === 'host',
+            onSelect: () => setTab('host'),
+          },
+          {
+            id: 'ws-toggle-host',
+            label: runtime?.hostRunning ? '停止本机受控内核' : '启动本机受控内核',
+            icon: runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />,
+            onSelect: () => handleToggleHost(),
+          },
+          { id: 'ws-sep', divider: true }
+        );
+      }
+      items.push({
+        id: 'ws-update',
+        label: updateInfo?.hasUpdate ? `静默升级 v${updateInfo.latestVersion}` : '检查应用更新',
+        icon: <Download size={14} />,
+        disabled: updateBusy,
+        onSelect: () => {
+          if (updateInfo?.hasUpdate) {
+            triggerSilentInstall(updateInfo, false);
+          } else {
+            runUpdateCheck(runtime?.session?.apiUrl || runtime?.suggestedApiUrl || undefined, false);
+          }
+        },
+      });
+
+      setCtxMenu({
+        x: ev.clientX,
+        y: ev.clientY,
+        header: 'SilkWarp v5 桌面工作台',
+        items,
+      });
+    };
+
+    document.addEventListener('contextmenu', handleGlobalContextMenu);
+    return () => document.removeEventListener('contextmenu', handleGlobalContextMenu);
+  }, [
+    guestMode,
+    handleToggleHost,
+    loggedIn,
+    refreshDevices,
+    runUpdateCheck,
+    runtime?.hostRunning,
+    runtime?.session?.apiUrl,
+    runtime?.suggestedApiUrl,
+    tab,
+    triggerSilentInstall,
+    updateBusy,
+    updateInfo,
+  ]);
+
+  // Close Edit/Delete dialogs cleanly on Escape
+  useEffect(() => {
+    if (!editingDevice && !deletingDevice) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        if (!editBusy) setEditingDevice(null);
+        if (!deleteBusy) setDeletingDevice(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [deleteBusy, deletingDevice, editBusy, editingDevice]);
 
   // Dedicated clean Login view when not authenticated and not in guest LAN mode
   if (!loggedIn && !guestMode) {
@@ -500,7 +881,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.6'}
+                v{runtime?.appVersion || '5.0.0-beta.7'}
               </span>
               <button
                 type="button"
@@ -533,6 +914,16 @@ export default function App() {
             <div style={{ marginTop: 8, fontSize: 11.5, color: '#7dd3fc' }}>{updateStatus}</div>
           )}
         </div>
+        {ctxMenu && (
+          <DesktopContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            header={ctxMenu.header}
+            subHeader={ctxMenu.subHeader}
+            items={ctxMenu.items}
+            onClose={() => setCtxMenu(null)}
+          />
+        )}
       </div>
     );
   }
@@ -607,7 +998,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.6'}
+                v{runtime?.appVersion || '5.0.0-beta.7'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -824,7 +1215,16 @@ export default function App() {
                     const v5HostReady = isV5 && dev.online && dev.isHost;
                     const isConnecting = connectingId === dev.id;
                     return (
-                      <article key={dev.id} className="sw-card" style={{ opacity: dev.online && isV5 ? 1 : 0.64 }}>
+                      <article
+                        key={dev.id}
+                        className="sw-card"
+                        style={{ opacity: dev.online && isV5 ? 1 : 0.64 }}
+                        onContextMenu={(e: ReactMouseEvent<HTMLElement>) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          openDeviceContextMenu(e.clientX, e.clientY, dev);
+                        }}
+                      >
                         <div className="sw-card-head">
                           <div>
                             <div className="sw-device-name">
@@ -899,6 +1299,18 @@ export default function App() {
                           >
                             {copiedId === dev.id ? <Check size={14} color="#10b981" /> : <Copy size={14} />}
                             {copiedId === dev.id ? '已复制' : '设备 ID'}
+                          </button>
+                          <button
+                            type="button"
+                            className="sw-icon-btn"
+                            title="更多操作：编辑设备 / 删除设备（也可右键卡片）"
+                            aria-label={`更多操作 ${dev.name}`}
+                            onClick={(e) => {
+                              const r = e.currentTarget.getBoundingClientRect();
+                              openDeviceContextMenu(r.left, r.bottom + 6, dev);
+                            }}
+                          >
+                            <MoreHorizontal size={15} />
                           </button>
                         </div>
                       </article>
@@ -1161,6 +1573,194 @@ export default function App() {
       </main>
 
       {activeSession && <SessionOverlay target={activeSession} onClose={() => setActiveSession(null)} />}
+
+      {ctxMenu && (
+        <DesktopContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          header={ctxMenu.header}
+          subHeader={ctxMenu.subHeader}
+          items={ctxMenu.items}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
+
+      {editingDevice && (
+        <div
+          className="sw-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="编辑设备信息"
+          onClick={() => {
+            if (!editBusy) setEditingDevice(null);
+          }}
+        >
+          <div className="sw-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="sw-modal-head">
+              <div className="sw-modal-title">
+                <Pencil size={16} color="#38bdf8" />
+                编辑设备信息
+              </div>
+              <button
+                type="button"
+                className="sw-icon-btn"
+                aria-label="关闭弹窗"
+                onClick={() => {
+                  if (!editBusy) setEditingDevice(null);
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <form onSubmit={handleSaveDeviceEdit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <label className="sw-field">
+                <span>设备名称</span>
+                <input
+                  className="sw-input"
+                  type="text"
+                  maxLength={64}
+                  autoFocus
+                  required
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  placeholder="例如：办公室主机 / DreamPC"
+                />
+              </label>
+
+              <div className="sw-field">
+                <span>可见范围</span>
+                <div className="sw-seg" style={{ width: 'fit-content' }}>
+                  <button
+                    type="button"
+                    className={`sw-seg-btn ${editVisibility === 'team' ? 'active' : ''}`}
+                    onClick={() => setEditVisibility('team')}
+                  >
+                    团队共享
+                  </button>
+                  <button
+                    type="button"
+                    className={`sw-seg-btn ${editVisibility === 'private' ? 'active' : ''}`}
+                    onClick={() => setEditVisibility('private')}
+                  >
+                    仅自己可见
+                  </button>
+                </div>
+              </div>
+
+              <label className="sw-field">
+                <span>远程唤醒 MAC 地址（可选）</span>
+                <input
+                  className="sw-input sw-mono"
+                  type="text"
+                  maxLength={32}
+                  value={editMac}
+                  onChange={(e) => setEditMac(e.target.value)}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                />
+              </label>
+
+              <label className="sw-field">
+                <span>广播地址（可选）</span>
+                <input
+                  className="sw-input sw-mono"
+                  type="text"
+                  maxLength={45}
+                  value={editBroadcast}
+                  onChange={(e) => setEditBroadcast(e.target.value)}
+                  placeholder="255.255.255.255"
+                />
+              </label>
+
+              {editError && (
+                <div style={{ fontSize: 12.5, color: '#fca5a5', background: 'rgba(239,68,68,0.12)', padding: '8px 10px', borderRadius: 8 }}>
+                  {editError}
+                </div>
+              )}
+
+              <div className="sw-modal-actions">
+                <button
+                  type="button"
+                  className="sw-btn-ghost"
+                  disabled={editBusy}
+                  onClick={() => setEditingDevice(null)}
+                >
+                  取消
+                </button>
+                <button type="submit" className="sw-btn-primary" disabled={editBusy}>
+                  <Check size={14} />
+                  {editBusy ? '保存中...' : '保存修改'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {deletingDevice && (
+        <div
+          className="sw-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="确认删除设备"
+          onClick={() => {
+            if (!deleteBusy) setDeletingDevice(null);
+          }}
+        >
+          <div className="sw-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="sw-modal-head">
+              <div className="sw-modal-title" style={{ color: '#fca5a5' }}>
+                <Trash2 size={16} color="#f87171" />
+                删除设备
+              </div>
+              <button
+                type="button"
+                className="sw-icon-btn"
+                aria-label="关闭弹窗"
+                onClick={() => {
+                  if (!deleteBusy) setDeletingDevice(null);
+                }}
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div style={{ fontSize: 13, color: '#cbd5e1', lineHeight: 1.6 }}>
+              确定要从控制中心删除设备 <strong style={{ color: '#f8fafc' }}>{deletingDevice.name}</strong> 吗？
+              <div className="sw-mono" style={{ fontSize: 11.5, color: '#94a3b8', marginTop: 6 }}>
+                设备 ID：{deletingDevice.id}
+              </div>
+              <div style={{ fontSize: 12, color: '#94a3b8', marginTop: 6 }}>
+                适用于清理离线旧机或重复的旧版 v4 记录；若该设备仍在运行，下次上线心跳时会自动重新登记。
+              </div>
+            </div>
+
+            {deleteError && (
+              <div style={{ fontSize: 12.5, color: '#fca5a5', background: 'rgba(239,68,68,0.12)', padding: '8px 10px', borderRadius: 8 }}>
+                {deleteError}
+              </div>
+            )}
+
+            <div className="sw-modal-actions">
+              <button
+                type="button"
+                className="sw-btn-ghost"
+                disabled={deleteBusy}
+                onClick={() => setDeletingDevice(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="sw-btn-danger"
+                disabled={deleteBusy}
+                onClick={handleConfirmDeleteDevice}
+              >
+                <Trash2 size={14} />
+                {deleteBusy ? '删除中...' : '确认删除'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

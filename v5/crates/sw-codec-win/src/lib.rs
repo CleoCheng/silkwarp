@@ -40,8 +40,8 @@ mod win_impl {
                 MFCreateDXGISurfaceBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
                 MFCreateSample, MFStartup, MFTEnumEx, MFMediaType_Video, MFVideoFormat_H264,
                 MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-                MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-                MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+                MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT,
+                MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
                 MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
                 MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION,
                 MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT,
@@ -390,6 +390,7 @@ mod win_impl {
         fps: u32,
         bitrate_kbps: u32,
         frame_index: u64,
+        pending_inputs: u32,
         pub is_hardware: bool,
         pub codec: VideoCodec,
     }
@@ -536,6 +537,7 @@ mod win_impl {
                 fps,
                 bitrate_kbps,
                 frame_index: 0,
+                pending_inputs: 0,
                 is_hardware,
                 codec,
             })
@@ -692,23 +694,49 @@ mod win_impl {
 
             let mut packets = Vec::new();
             if let Some(gen) = &self.event_gen {
-                // Async hardware MFT event-driven pump: feed when METransformNeedInput, drain METransformHaveOutput.
+                // Deadlock-proof non-blocking async hardware MFT pump:
+                // tracks spare METransformNeedInput tokens and enforces a 250ms ceiling
+                // so a driver/mode glitch can NEVER permanently freeze the host encoder loop.
                 let mut fed = false;
-                for _ in 0..16 {
-                    let ev = unsafe { gen.GetEvent(windows::Win32::Media::MediaFoundation::MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
-                    let ev_type = unsafe { ev.GetType()? };
-                    if ev_type == METransformNeedInput.0 as u32 {
-                        if !fed {
-                            unsafe { self.mft.ProcessInput(0, &sample, 0)? };
-                            fed = true;
+                if self.pending_inputs > 0 {
+                    unsafe { self.mft.ProcessInput(0, &sample, 0)? };
+                    self.pending_inputs -= 1;
+                    fed = true;
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                for _ in 0..512 {
+                    match unsafe { gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                        Ok(ev) => {
+                            let ev_type = unsafe { ev.GetType()? };
+                            if ev_type == METransformNeedInput.0 as u32 {
+                                if !fed {
+                                    unsafe { self.mft.ProcessInput(0, &sample, 0)? };
+                                    fed = true;
+                                } else {
+                                    self.pending_inputs = self.pending_inputs.saturating_add(1);
+                                    break;
+                                }
+                            } else if ev_type == METransformHaveOutput.0 as u32 {
+                                if let Some(pkt) = self.pull_output()? {
+                                    packets.push(pkt);
+                                }
+                                if fed {
+                                    break;
+                                }
+                            }
                         }
-                    } else if ev_type == METransformHaveOutput.0 as u32 {
-                        if let Some(pkt) = self.pull_output()? {
-                            packets.push(pkt);
+                        Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                            if std::time::Instant::now() >= deadline {
+                                if !fed {
+                                    return Err(anyhow!(
+                                        "async MF hardware encoder timed out waiting for input slot"
+                                    ));
+                                }
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
-                        if fed {
-                            break;
-                        }
+                        Err(err) => return Err(err).context("async MF encoder GetEvent failed"),
                     }
                 }
             } else {

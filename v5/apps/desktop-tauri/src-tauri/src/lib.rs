@@ -102,6 +102,19 @@ struct ControlPlaneDevice {
     apollo_ready: bool,
     online: bool,
     last_seen: String,
+    visibility: String,
+    mac_address: String,
+    broadcast_ip: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateDeviceParams {
+    device_id: String,
+    name: String,
+    visibility: Option<String>,
+    mac_address: Option<String>,
+    broadcast_ip: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -659,6 +672,13 @@ async fn v5_login(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let effective_device_name = bs
+        .pointer("/device/name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or(device_name);
 
     let updated = PersistedSession {
         api_url: base,
@@ -679,7 +699,7 @@ async fn v5_login(
             .unwrap_or("member")
             .to_string(),
         device_id,
-        device_name,
+        device_name: effective_device_name,
         mesh_ip,
         relay_endpoints,
         network_secret,
@@ -742,13 +762,38 @@ async fn v5_logout(state: State<'_, NativeAppState>) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_control_plane_device(item: &serde_json::Value) -> ControlPlaneDevice {
+    ControlPlaneDevice {
+        id: item.get("id").and_then(|v| v.as_str()).unwrap_or("").into(),
+        name: item.get("name").and_then(|v| v.as_str()).unwrap_or("Node").into(),
+        os: item.get("os").and_then(|v| v.as_str()).unwrap_or("windows").into(),
+        mesh_ip: item.get("mesh_ip").and_then(|v| v.as_str()).unwrap_or("").into(),
+        owner_username: item.get("owner_username").and_then(|v| v.as_str()).unwrap_or("").into(),
+        gpu: item.get("gpu").and_then(|v| v.as_str()).unwrap_or("").into(),
+        cpu: item.get("cpu").and_then(|v| v.as_str()).unwrap_or("").into(),
+        route_type: item.get("route_type").and_then(|v| v.as_str()).unwrap_or("public_relay").into(),
+        latency_ms: item.get("latency_ms").and_then(|v| v.as_f64()),
+        is_host: item.get("is_host").and_then(|v| v.as_bool()).unwrap_or(false),
+        apollo_ready: item.get("apollo_ready").and_then(|v| v.as_bool()).unwrap_or(false),
+        online: item.get("online").and_then(|v| v.as_bool()).unwrap_or(false),
+        last_seen: item.get("last_seen").and_then(|v| v.as_str()).unwrap_or("").into(),
+        visibility: item.get("visibility").and_then(|v| v.as_str()).unwrap_or("team").into(),
+        mac_address: item.get("mac_address").and_then(|v| v.as_str()).unwrap_or("").into(),
+        broadcast_ip: item
+            .get("broadcast_ip")
+            .and_then(|v| v.as_str())
+            .unwrap_or("255.255.255.255")
+            .into(),
+    }
+}
+
 #[tauri::command]
 async fn v5_fetch_devices(
     state: State<'_, NativeAppState>,
 ) -> Result<Vec<ControlPlaneDevice>, String> {
-    let (api_url, token) = {
+    let (api_url, token, self_id) = {
         let s = state.session.lock().unwrap();
-        (s.api_url.clone(), s.token.clone())
+        (s.api_url.clone(), s.token.clone(), s.device_id.clone())
     };
     if api_url.is_empty() || token.is_empty() {
         return Err("未登录控制中心".into());
@@ -771,26 +816,138 @@ async fn v5_fetch_devices(
         .await
         .map_err(|e| format!("解析设备列表失败: {e}"))?;
     let mut list = Vec::new();
+    let mut synced_self_name: Option<String> = None;
     if let Some(arr) = raw.get("devices").and_then(|v| v.as_array()) {
         for item in arr {
-            list.push(ControlPlaneDevice {
-                id: item.get("id").and_then(|v| v.as_str()).unwrap_or("").into(),
-                name: item.get("name").and_then(|v| v.as_str()).unwrap_or("Node").into(),
-                os: item.get("os").and_then(|v| v.as_str()).unwrap_or("windows").into(),
-                mesh_ip: item.get("mesh_ip").and_then(|v| v.as_str()).unwrap_or("").into(),
-                owner_username: item.get("owner_username").and_then(|v| v.as_str()).unwrap_or("").into(),
-                gpu: item.get("gpu").and_then(|v| v.as_str()).unwrap_or("").into(),
-                cpu: item.get("cpu").and_then(|v| v.as_str()).unwrap_or("").into(),
-                route_type: item.get("route_type").and_then(|v| v.as_str()).unwrap_or("public_relay").into(),
-                latency_ms: item.get("latency_ms").and_then(|v| v.as_f64()),
-                is_host: item.get("is_host").and_then(|v| v.as_bool()).unwrap_or(false),
-                apollo_ready: item.get("apollo_ready").and_then(|v| v.as_bool()).unwrap_or(false),
-                online: item.get("online").and_then(|v| v.as_bool()).unwrap_or(false),
-                last_seen: item.get("last_seen").and_then(|v| v.as_str()).unwrap_or("").into(),
-            });
+            let dev = parse_control_plane_device(item);
+            if dev.id == self_id && !dev.name.trim().is_empty() {
+                synced_self_name = Some(dev.name.clone());
+            }
+            list.push(dev);
+        }
+    }
+    if let Some(new_name) = synced_self_name {
+        let mut s = state.session.lock().unwrap();
+        if s.device_name != new_name {
+            s.device_name = new_name;
+            save_persisted_session(&s);
         }
     }
     Ok(list)
+}
+
+#[tauri::command]
+async fn v5_update_device(
+    params: UpdateDeviceParams,
+    state: State<'_, NativeAppState>,
+) -> Result<ControlPlaneDevice, String> {
+    let dev_id = params.device_id.trim();
+    let clean_name = params.name.trim();
+    if dev_id.is_empty() {
+        return Err("缺少目标设备 ID".into());
+    }
+    if clean_name.is_empty() {
+        return Err("设备名称不能为空".into());
+    }
+    let (api_url, token) = {
+        let s = state.session.lock().unwrap();
+        (s.api_url.clone(), s.token.clone())
+    };
+    if api_url.is_empty() || token.is_empty() {
+        return Err("请先登录控制中心后再编辑设备".into());
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("name".into(), serde_json::Value::String(clean_name.to_string()));
+    if let Some(vis) = params.visibility.as_deref().map(str::trim).filter(|s| *s == "team" || *s == "private") {
+        body.insert("visibility".into(), serde_json::Value::String(vis.to_string()));
+    }
+    if let Some(mac) = params.mac_address.as_deref() {
+        body.insert("mac_address".into(), serde_json::Value::String(mac.trim().to_string()));
+    }
+    if let Some(bcast) = params.broadcast_ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("broadcast_ip".into(), serde_json::Value::String(bcast.to_string()));
+    }
+
+    let client = http_client(10)?;
+    let resp = client
+        .patch(format!("{api_url}/api/devices/{dev_id}"))
+        .bearer_auth(&token)
+        .json(&serde_json::Value::Object(body))
+        .send()
+        .await
+        .map_err(|e| format!("保存设备信息失败: {e}"))?;
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return Err("登录会话已过期，请重新登录".into());
+    }
+    if status.as_u16() == 403 {
+        return Err("无权编辑该设备（仅设备所有者或管理员可修改）".into());
+    }
+    if status.as_u16() == 404 {
+        return Err("设备不存在或已被删除".into());
+    }
+    if !status.is_success() {
+        let err_json: serde_json::Value = resp.json().await.unwrap_or_default();
+        let msg = err_json.get("error").and_then(|v| v.as_str()).unwrap_or("保存失败");
+        return Err(format!("更新设备失败：{msg}"));
+    }
+    let raw: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析设备更新响应失败: {e}"))?;
+    let updated = raw
+        .get("device")
+        .map(parse_control_plane_device)
+        .ok_or_else(|| "控制中心未返回更新后的设备信息".to_string())?;
+    {
+        let mut s = state.session.lock().unwrap();
+        if s.device_id == updated.id && !updated.name.trim().is_empty() {
+            s.device_name = updated.name.clone();
+            save_persisted_session(&s);
+        }
+    }
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn v5_delete_device(
+    device_id: String,
+    state: State<'_, NativeAppState>,
+) -> Result<String, String> {
+    let dev_id = device_id.trim();
+    if dev_id.is_empty() {
+        return Err("缺少要删除的设备 ID".into());
+    }
+    let (api_url, token) = {
+        let s = state.session.lock().unwrap();
+        (s.api_url.clone(), s.token.clone())
+    };
+    if api_url.is_empty() || token.is_empty() {
+        return Err("请先登录控制中心后再删除设备".into());
+    }
+    let client = http_client(10)?;
+    let resp = client
+        .delete(format!("{api_url}/api/devices/{dev_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(|e| format!("删除设备请求失败: {e}"))?;
+    let status = resp.status();
+    if status.as_u16() == 401 {
+        return Err("登录会话已过期，请重新登录".into());
+    }
+    if status.as_u16() == 403 {
+        return Err("无权删除该设备（仅设备所有者或管理员可删除）".into());
+    }
+    if status.as_u16() == 404 {
+        return Err("该设备已不存在".into());
+    }
+    if !status.is_success() {
+        let err_json: serde_json::Value = resp.json().await.unwrap_or_default();
+        let msg = err_json.get("error").and_then(|v| v.as_str()).unwrap_or("删除失败");
+        return Err(format!("删除设备失败：{msg}"));
+    }
+    Ok("已从控制中心移除该设备".into())
 }
 
 #[tauri::command]
@@ -803,12 +960,12 @@ async fn v5_send_heartbeat(
         return Ok(());
     }
     let client = http_client(6)?;
+    // Omit `name` in periodic heartbeats so renames applied from any desktop client persist on the server!
     let _ = client
         .post(format!("{}/api/devices/heartbeat", sess.api_url))
         .bearer_auth(&sess.token)
         .json(&serde_json::json!({
             "device_id": sess.device_id,
-            "name": sess.device_name,
             "os": std::env::consts::OS,
             "gpu": "SilkWarp v5 Native Hardware Engine",
             "is_host": host_running,
@@ -1399,6 +1556,8 @@ pub fn run() {
             v5_login,
             v5_logout,
             v5_fetch_devices,
+            v5_update_device,
+            v5_delete_device,
             v5_send_heartbeat,
             v5_check_update,
             v5_download_and_install_update,

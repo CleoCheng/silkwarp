@@ -32,16 +32,16 @@ mod win_hud {
             },
             System::LibraryLoader::GetModuleHandleW,
             UI::{
-                Input::KeyboardAndMouse::{ReleaseCapture, SetCapture},
+                Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON},
                 WindowsAndMessaging::{
                     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
                     GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW,
                     RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
                     ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
                     IDC_ARROW, IDC_HAND, IDC_SIZEWE, LWA_ALPHA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                    SW_HIDE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-                    WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                    WS_EX_TOOLWINDOW, WS_POPUP,
+                    SW_HIDE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
+                    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
                 },
             },
         },
@@ -584,9 +584,17 @@ mod win_hud {
                 let mut screen_pt = POINT::default();
                 let _ = GetCursorPos(&mut screen_pt);
                 let mut repaint = false;
+                let mut release_stuck_capture = false;
                 HUD_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         if st.dragging {
+                            // Guard against leaked capture on WS_EX_NOACTIVATE popup if LBUTTON was already released
+                            if (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) == 0 {
+                                st.dragging = false;
+                                st.drag_moved = false;
+                                release_stuck_capture = true;
+                                return;
+                            }
                             let dx = screen_pt.x - st.drag_start_screen_x;
                             if dx.abs() >= 6 {
                                 st.drag_moved = true;
@@ -604,6 +612,9 @@ mod win_hud {
                         }
                     }
                 });
+                if release_stuck_capture {
+                    let _ = ReleaseCapture();
+                }
                 if repaint {
                     let _ = InvalidateRect(hwnd, None, false);
                 }
@@ -663,13 +674,20 @@ mod win_hud {
                 }
                 return LRESULT(0);
             }
-            WM_CAPTURECHANGED => {
+            WM_CAPTURECHANGED | WM_CANCELMODE | WM_RBUTTONDOWN => {
+                let mut had_drag = false;
                 HUD_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.dragging = false;
-                        st.drag_moved = false;
+                        if st.dragging {
+                            had_drag = true;
+                            st.dragging = false;
+                            st.drag_moved = false;
+                        }
                     }
                 });
+                if had_drag {
+                    let _ = ReleaseCapture();
+                }
                 return LRESULT(0);
             }
             WM_PAINT => {
@@ -873,6 +891,20 @@ mod win_hud {
         /// honoring user horizontal drag offset and auto-expiring inline confirmation toasts.
         pub fn sync_to_owner(&mut self, force_repaint: bool) {
             unsafe {
+                let mut release_stale = false;
+                HUD_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        if st.dragging && (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) == 0 {
+                            st.dragging = false;
+                            st.drag_moved = false;
+                            release_stale = true;
+                        }
+                    }
+                });
+                if release_stale {
+                    let _ = ReleaseCapture();
+                }
+
                 let minimized = IsIconic(self.owner).as_bool();
                 let owner_vis = IsWindowVisible(self.owner).as_bool();
                 let (is_fs, toast_now, pos_dirty) = HUD_STATE.with(|c| {

@@ -17,7 +17,7 @@ mod win_impl {
     use windows::{
         core::{w, Interface, HSTRING},
         Win32::{
-            Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+            Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
             Graphics::{
                 Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
                 Direct3D11::{
@@ -36,27 +36,27 @@ mod win_impl {
                     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 },
-                Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+                Gdi::{GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST},
             },
             System::{LibraryLoader::GetModuleHandleW, Threading::WaitForSingleObject},
             UI::{
                 Input::KeyboardAndMouse::{
-                    GetKeyState, VK_BACK, VK_CONTROL, VK_END, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
-                    VK_MENU, VK_RETURN,
+                    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F5, VK_F6, VK_F7, VK_F8,
+                    VK_F9, VK_MENU, VK_RETURN,
                 },
                 WindowsAndMessaging::{
                     CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-                    GetClientRect, GetWindowLongW, GetWindowPlacement, PeekMessageW,
+                    GetClientRect, GetCursorPos, GetWindowLongW, GetWindowPlacement, PeekMessageW,
                     PostQuitMessage, RegisterClassW, SendMessageW, SetWindowLongW,
                     SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-                    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON, HTCLIENT, HWND_TOP,
-                    ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SC_KEYMENU,
-                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
-                    SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-                    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-                    WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-                    WM_SETICON, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
-                    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+                    WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON,
+                    HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG, PM_REMOVE,
+                    SC_KEYMENU, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+                    SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
+                    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+                    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
+                    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+                    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
                 },
             },
         },
@@ -108,18 +108,12 @@ mod win_impl {
                 }
             }
             WM_MOUSEMOVE => {
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let cw = (rc.right - rc.left).max(1) as f32;
-                let ch = (rc.bottom - rc.top).max(1) as f32;
-                let px = (lparam.0 & 0xFFFF) as i16 as f32;
-                let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-                let nx = ((px / cw).clamp(0.0, 1.0) * 65535.0).round() as u16;
-                let ny = ((py / ch).clamp(0.0, 1.0) * 65535.0).round() as u16;
-                emit_event(ViewerEvent::Input(InputEvent::MouseMoveAbs { x: nx, y: ny }));
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 return LRESULT(0);
             }
             WM_LBUTTONDOWN => {
+                let _ = SetFocus(hwnd);
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 0, down: true }));
                 return LRESULT(0);
             }
@@ -128,6 +122,8 @@ mod win_impl {
                 return LRESULT(0);
             }
             WM_RBUTTONDOWN => {
+                let _ = SetFocus(hwnd);
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 1, down: true }));
                 return LRESULT(0);
             }
@@ -135,7 +131,13 @@ mod win_impl {
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 1, down: false }));
                 return LRESULT(0);
             }
+            WM_CONTEXTMENU => {
+                // Suppress local Windows context menu on right-click inside remote desktop viewer
+                return LRESULT(0);
+            }
             WM_MBUTTONDOWN => {
+                let _ = SetFocus(hwnd);
+                emit_mouse_abs_from_lparam(hwnd, lparam);
                 emit_event(ViewerEvent::Input(InputEvent::MouseButton { button: 2, down: true }));
                 return LRESULT(0);
             }
@@ -301,6 +303,18 @@ mod win_impl {
             _ => {}
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    unsafe fn emit_mouse_abs_from_lparam(hwnd: HWND, lparam: LPARAM) {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let cw = (rc.right - rc.left).max(1) as f32;
+        let ch = (rc.bottom - rc.top).max(1) as f32;
+        let px = (lparam.0 & 0xFFFF) as i16 as f32;
+        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let nx = ((px / cw).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let ny = ((py / ch).clamp(0.0, 1.0) * 65535.0).round() as u16;
+        emit_event(ViewerEvent::Input(InputEvent::MouseMoveAbs { x: nx, y: ny }));
     }
 
     fn emit_event(ev: ViewerEvent) {
@@ -632,20 +646,50 @@ mod win_impl {
             }
         }
 
+        fn cursor_over_client(&self) -> bool {
+            unsafe {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_err() {
+                    return false;
+                }
+                if WindowFromPoint(pt) != self.hwnd {
+                    return false;
+                }
+                let mut client_pt = pt;
+                if !ScreenToClient(self.hwnd, &mut client_pt).as_bool() {
+                    return false;
+                }
+                let mut rc = RECT::default();
+                if GetClientRect(self.hwnd, &mut rc).is_err() {
+                    return false;
+                }
+                client_pt.x >= rc.left
+                    && client_pt.x < rc.right
+                    && client_pt.y >= rc.top
+                    && client_pt.y < rc.bottom
+            }
+        }
+
         pub fn update_cursor_shape(&self, shape: &CursorShape) {
+            let over_client = self.cursor_over_client();
             ACTIVE_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.cursor.register_shape(shape);
-                    st.cursor.apply_to_os();
+                    if over_client {
+                        st.cursor.apply_to_os();
+                    }
                 }
             });
         }
 
         pub fn update_cursor_state(&self, shape_id: u64, visible: bool) {
+            let over_client = self.cursor_over_client();
             ACTIVE_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.cursor.set_state(shape_id, visible);
-                    st.cursor.apply_to_os();
+                    if over_client {
+                        st.cursor.apply_to_os();
+                    }
                 }
             });
         }

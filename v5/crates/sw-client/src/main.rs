@@ -236,9 +236,14 @@ async fn main() -> Result<()> {
     let mut last_title_update = Instant::now();
     let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
     let mut last_rx_packet_at = Instant::now();
+    let mut last_video_frame_at = Instant::now();
     let mut clipboard_sync = ClipboardSync::new();
     let mut last_clipboard_poll = Instant::now();
     let mut awaiting_keyframe = false;
+    let mut awaiting_keyframe_since: Option<Instant> = None;
+    let mut consecutive_decode_errors: u32 = 0;
+    let mut reconnect_rx: Option<std::sync::mpsc::Receiver<Result<sw_transport::EncryptedUdpSession>>> = None;
+    let mut last_reconnect_attempt = Instant::now() - Duration::from_secs(10);
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
     let mut host_muted = false;
     let mut window_frames_in_period: u64 = 0;
@@ -489,86 +494,121 @@ async fn main() -> Result<()> {
             }
         }
 
-        // Seamless self-healing auto-reconnect when network drops for >4s in GUI mode (keeps window & fullscreen!)
-        if args.bench_seconds == 0 && last_rx_packet_at.elapsed() >= Duration::from_secs(4) {
-            if let Some(v) = viewer.as_mut() {
-                v.show_hud_toast("网络波动，正在自动重连...");
-                v.set_title("SilkWarp v5 | 网络波动，正在自动重连...");
+        // Non-blocking background auto-reconnect: NEVER blocks Win32 message pump / HUD / input!
+        if args.bench_seconds == 0 {
+            if let Some(rx) = reconnect_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(Ok(new_sess)) => {
+                        reconnect_rx = None;
+                        session = new_sess;
+                        route_cn = match session.route_mode() {
+                            sw_transport::RouteMode::DirectLan => "局域网直连",
+                            sw_transport::RouteMode::PublicP2P => "公网P2P",
+                            sw_transport::RouteMode::PublicRelay => "公网中继",
+                        };
+                        decoder.flush();
+                        assembler = FecFrameAssembler::new(8);
+                        telemetry = ReceiverTelemetry::new();
+                        awaiting_keyframe = false;
+                        awaiting_keyframe_since = None;
+                        consecutive_decode_errors = 0;
+                        last_rx_packet_at = Instant::now();
+                        last_video_frame_at = Instant::now();
+                        let rc = ControlReconfig {
+                            target_bitrate_kbps: active_bitrate_kbps,
+                            target_fps: 0,
+                            force_keyframe: true,
+                            request_cursor_shape: true,
+                            monitor_index: 0xFF,
+                            host_mute_mode: 0,
+                        };
+                        let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                        rc.encode(&mut buf);
+                        let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        if let Some(v) = viewer.as_mut() {
+                            v.show_hud_toast(&format!("✓ 已自动恢复重连（{route_cn}）"));
+                        }
+                        tracing::info!(route = session.route_mode().label(), "Auto-reconnected SilkWarp v5 session cleanly");
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "Background auto-reconnect attempt failed; will retry");
+                        reconnect_rx = None;
+                        last_reconnect_attempt = Instant::now();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        reconnect_rx = None;
+                        last_reconnect_attempt = Instant::now();
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
             }
-            let mut reconnected = false;
-            for attempt in 1..=12u32 {
-                if let Some(v) = viewer.as_mut() {
-                    for hact in v.poll_hud_actions() {
-                        if matches!(hact, HudAction::Disconnect) {
-                            return Ok(());
-                        }
-                        if matches!(hact, HudAction::ToggleFullscreen) {
-                            v.toggle_fullscreen();
-                        }
-                    }
-                    for ev in v.pump_events() {
-                        if matches!(ev, ViewerEvent::Closed) {
-                            return Ok(());
-                        }
-                        if matches!(ev, ViewerEvent::ToggleFullscreen) {
-                            v.toggle_fullscreen();
-                        }
-                    }
-                    if v.is_closed() {
-                        return Ok(());
-                    }
-                }
-                if let Ok(new_sess) = connect_client_smart(
-                    &direct_addrs,
-                    &relay_addrs,
-                    args.host_id.trim(),
-                    effective_secret.trim(),
-                    args.force_relay,
-                    codec,
-                    2560,
-                    1440,
-                    args.fps,
-                    active_bitrate_kbps,
-                    Duration::from_millis(2500),
-                )
-                .await
-                {
-                    session = new_sess;
-                    route_cn = match session.route_mode() {
-                        sw_transport::RouteMode::DirectLan => "局域网直连",
-                        sw_transport::RouteMode::PublicP2P => "公网P2P",
-                        sw_transport::RouteMode::PublicRelay => "公网中继",
-                    };
-                    decoder.flush();
-                    assembler = FecFrameAssembler::new(8);
-                    telemetry = ReceiverTelemetry::new();
-                    awaiting_keyframe = false;
-                    last_rx_packet_at = Instant::now();
-                    let rc = ControlReconfig {
-                        target_bitrate_kbps: active_bitrate_kbps,
-                        target_fps: 0,
-                        force_keyframe: true,
-                        request_cursor_shape: true,
-                        monitor_index: 0xFF,
-                        host_mute_mode: 0,
-                    };
-                    let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
-                    rc.encode(&mut buf);
-                    let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
-                    if let Some(v) = viewer.as_mut() {
-                        v.show_hud_toast(&format!("✓ 已自动恢复重连（{route_cn}）"));
-                    }
-                    tracing::info!(attempt, route = session.route_mode().label(), "Auto-reconnected SilkWarp v5 session");
-                    reconnected = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(600)).await;
+
+            // Video-stall watchdog: even if Pong still arrives, recover frozen frames via instant PLI + decoder flush
+            if decoded_frames > 0
+                && reconnect_rx.is_none()
+                && last_video_frame_at.elapsed() >= Duration::from_millis(2500)
+                && last_pli_sent.elapsed() >= Duration::from_millis(1200)
+            {
+                last_pli_sent = Instant::now();
+                decoder.flush();
+                awaiting_keyframe = false;
+                awaiting_keyframe_since = None;
+                let rc = ControlReconfig {
+                    target_bitrate_kbps: 0,
+                    target_fps: 0,
+                    force_keyframe: true,
+                    request_cursor_shape: true,
+                    monitor_index: 0xFF,
+                    host_mute_mode: 0,
+                };
+                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                rc.encode(&mut pli_buf);
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
             }
-            if !reconnected {
-                last_rx_packet_at = Instant::now();
+
+            let net_stalled = last_rx_packet_at.elapsed() >= Duration::from_secs(5);
+            let video_stalled =
+                decoded_frames > 0 && last_video_frame_at.elapsed() >= Duration::from_secs(7);
+            if (net_stalled || video_stalled)
+                && reconnect_rx.is_none()
+                && last_reconnect_attempt.elapsed() >= Duration::from_millis(1200)
+            {
+                last_reconnect_attempt = Instant::now();
                 if let Some(v) = viewer.as_mut() {
-                    v.show_hud_toast("重连暂未成功，继续重试中...");
+                    v.show_hud_toast("网络波动，后台自动重连中...");
+                    v.set_title("SilkWarp v5 | 网络波动，后台自动重连中...");
                 }
+                let (rtx, rrx) = std::sync::mpsc::channel();
+                let d_addrs = direct_addrs.clone();
+                let r_addrs = relay_addrs.clone();
+                let hid = args.host_id.trim().to_string();
+                let sec = effective_secret.trim().to_string();
+                let f_relay = args.force_relay;
+                let fps_arg = args.fps;
+                let br_arg = active_bitrate_kbps;
+                std::thread::spawn(move || {
+                    let res = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|rt| {
+                            rt.block_on(connect_client_smart(
+                                &d_addrs,
+                                &r_addrs,
+                                &hid,
+                                &sec,
+                                f_relay,
+                                codec,
+                                2560,
+                                1440,
+                                fps_arg,
+                                br_arg,
+                                Duration::from_millis(2800),
+                            ))
+                        });
+                    let _ = rtx.send(res);
+                });
+                reconnect_rx = Some(rrx);
             }
         }
 
@@ -646,11 +686,14 @@ async fn main() -> Result<()> {
                             if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
                                 cursor_separated_frames += 1;
                             }
-                            // If a prior frame was lost, wait cleanly for the fast-recovered IDR and flush decoder so it never freezes!
+                            // If a prior frame was lost, wait cleanly for the fast-recovered IDR (bounded to 1.8s so it never freezes!)
                             if awaiting_keyframe {
-                                if is_kf {
+                                let timed_out = awaiting_keyframe_since
+                                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1800));
+                                if is_kf || timed_out {
                                     decoder.flush();
                                     awaiting_keyframe = false;
+                                    awaiting_keyframe_since = None;
                                 } else {
                                     next_pkt = if drained_count < 64 {
                                         drained_count += 1;
@@ -664,10 +707,12 @@ async fn main() -> Result<()> {
                             let dec_t0 = Instant::now();
                             match decoder.decode(&frame.bytes) {
                                 Ok(nv12_frames) => {
+                                    consecutive_decode_errors = 0;
                                     let dec_us = dec_t0.elapsed().as_micros() as u64;
                                     for nv12 in nv12_frames {
                                         decoded_frames += 1;
                                         window_frames_in_period += 1;
+                                        last_video_frame_at = Instant::now();
                                         total_decode_us += dec_us;
                                         let e2e = now_us().saturating_sub(frame.capture_ts_us);
                                         if e2e < 2_000_000 {
@@ -681,7 +726,20 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::warn!(%err, frame_id = frame.frame_id, bytes = frame.bytes.len(), is_kf, "decoder.decode error");
+                                    consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                                    tracing::warn!(%err, frame_id = frame.frame_id, bytes = frame.bytes.len(), is_kf, consecutive_decode_errors, "decoder.decode error");
+                                    if consecutive_decode_errors >= 3 {
+                                        if let Ok(rebuilt) = MfHardwareDecoder::new(
+                                            viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                            neg.preferred_codec,
+                                            u32::from(neg.max_width),
+                                            u32::from(neg.max_height),
+                                        ) {
+                                            decoder = rebuilt;
+                                            consecutive_decode_errors = 0;
+                                            pending_pli = true;
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -689,6 +747,7 @@ async fn main() -> Result<()> {
                             pending_pli = true;
                             if assembler.dropped_frames - prev_drops >= 2 {
                                 awaiting_keyframe = true;
+                                awaiting_keyframe_since.get_or_insert_with(Instant::now);
                             }
                             // Instant <1 RTT PLI recovery instead of waiting 200ms–2000ms!
                             if last_pli_sent.elapsed() >= Duration::from_millis(220) {

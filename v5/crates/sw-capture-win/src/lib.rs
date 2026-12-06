@@ -668,8 +668,57 @@ mod win_impl {
                 &mut bmi,
                 DIB_RGB_COLORS,
             );
+            // Many standard Windows cursors store A=0 in hbmColor and encode opacity in hbmMask!
+            // If all alpha bytes are 0, reconstruct alpha from hbmMask so the client never renders an invisible cursor!
+            let has_real_alpha = bgra.iter().skip(3).step_by(4).any(|&a| a != 0);
+            if rows > 0 && !has_real_alpha && !info.hbmMask.is_invalid() {
+                #[repr(C)]
+                struct MaskBmi {
+                    hdr: BITMAPINFOHEADER,
+                    colors: [u32; 2],
+                }
+                let row_pitch = (usize::from(w).div_ceil(32) * 4).max(4);
+                let mut mask_bits = vec![0xFFu8; row_pitch * usize::from(h)];
+                let mut mbmi = MaskBmi {
+                    hdr: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: i32::from(w),
+                        biHeight: -i32::from(h),
+                        biPlanes: 1,
+                        biBitCount: 1,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    colors: [0x0000_0000, 0x00FF_FFFF],
+                };
+                let mrows = GetDIBits(
+                    hdc,
+                    info.hbmMask,
+                    0,
+                    u32::from(h),
+                    Some(mask_bits.as_mut_ptr().cast()),
+                    (&mut mbmi as *mut MaskBmi).cast(),
+                    DIB_RGB_COLORS,
+                );
+                if mrows > 0 {
+                    for y in 0..usize::from(h) {
+                        let mrow = &mask_bits[y * row_pitch..(y + 1) * row_pitch];
+                        for x in 0..usize::from(w) {
+                            let mask_bit = (mrow[x >> 3] & (0x80u8 >> (x & 7))) != 0;
+                            let dst = (y * usize::from(w) + x) * 4;
+                            // AND mask 0 = opaque pixel; AND mask 1 = transparent background unless non-black XOR pixel
+                            if !mask_bit || bgra[dst] != 0 || bgra[dst + 1] != 0 || bgra[dst + 2] != 0 {
+                                bgra[dst + 3] = 255;
+                            } else {
+                                bgra[dst + 3] = 0;
+                            }
+                        }
+                    }
+                }
+            }
             ReleaseDC(None, hdc);
-            if rows > 0 {
+            let visible_px = bgra.iter().skip(3).step_by(4).filter(|&&a| a >= 32).count();
+            if rows > 0 && visible_px >= 2 {
                 let hx = (info.xHotspot as u16).min(w - 1);
                 let hy = (info.yHotspot as u16).min(h - 1);
                 let shape_id = hash_cursor_shape(w, h, hx, hy, &bgra);
