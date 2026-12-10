@@ -7,8 +7,9 @@
 //! - Recovers ANY single lost packet (`P >= 1`) AND any consecutive burst drop
 //!   of up to `P` adjacent UDP packets in **0ms** without waiting an RTT for NACK!
 
-use crate::{ProtoError, VideoCodec, VideoShardHeader};
+use crate::{NackPacket, ProtoError, VideoCodec, VideoShardHeader};
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 pub const MAX_PARITY_SHARDS: u16 = 64;
 
@@ -139,10 +140,14 @@ struct PartialFrame {
     received_parity: Vec<Option<Vec<u8>>>,
     data_count_present: u16,
     recovered_shards: u16,
+    highest_shard_seen: u16,
+    first_seen: Instant,
+    last_nack_at: Option<Instant>,
+    nack_rounds: u8,
 }
 
 impl PartialFrame {
-    fn new(hdr: &VideoShardHeader, shard_len: usize) -> Self {
+    fn new(hdr: &VideoShardHeader, shard_len: usize, now: Instant) -> Self {
         Self {
             codec: hdr.codec,
             frame_flags: hdr.frame_flags & !crate::frame_flags::IS_PARITY_SHARD,
@@ -157,12 +162,19 @@ impl PartialFrame {
             received_parity: vec![None; usize::from(hdr.parity_shards)],
             data_count_present: 0,
             recovered_shards: 0,
+            highest_shard_seen: hdr.shard_idx,
+            first_seen: now,
+            last_nack_at: None,
+            nack_rounds: 0,
         }
     }
 
     fn insert(&mut self, hdr: &VideoShardHeader, payload: &[u8]) -> Result<(), ProtoError> {
         if payload.len() != self.shard_len {
             return Err(ProtoError::Corrupted("mismatched shard length within frame"));
+        }
+        if hdr.shard_idx > self.highest_shard_seen {
+            self.highest_shard_seen = hdr.shard_idx;
         }
         let idx = usize::from(hdr.shard_idx);
         let k = usize::from(self.data_shards);
@@ -182,6 +194,29 @@ impl PartialFrame {
         }
         self.try_recover();
         Ok(())
+    }
+
+    fn is_keyframe(&self) -> bool {
+        (self.frame_flags & crate::frame_flags::KEYFRAME) != 0
+    }
+
+    /// Collects missing data shard indices eligible for selective 1-RTT NACK retransmission.
+    fn missing_data_shards(&self, up_to_end: bool) -> Vec<u16> {
+        let limit = if up_to_end {
+            usize::from(self.data_shards)
+        } else {
+            usize::from(self.highest_shard_seen).min(usize::from(self.data_shards))
+        };
+        let mut missing = Vec::new();
+        for (i, slot) in self.received_data.iter().enumerate().take(limit) {
+            if slot.is_none() {
+                missing.push(i as u16);
+                if missing.len() >= NackPacket::MAX_SHARDS_PER_PACKET {
+                    break;
+                }
+            }
+        }
+        missing
     }
 
     fn try_recover(&mut self) {
@@ -254,24 +289,87 @@ impl PartialFrame {
     }
 }
 
-/// Bounded in-flight video frame reassembler with automatic FEC recovery and
-/// stale-frame eviction (prevents old dropped frames from starving new frames).
+/// Bounded in-flight video frame reassembler with adaptive jitter/reorder tolerance,
+/// 0ms FEC recovery, and 1-RTT selective NACK retransmission scheduling.
+///
+/// - On clean ordered links: delivers completed frames in **0ms** with zero buffering delay.
+/// - On jittery/lossy links: holds newer frames briefly while an earlier reference frame
+///   recovers via out-of-order arrival or NACK, eliminating false drops and IDR storms!
 pub struct FecFrameAssembler {
     max_in_flight: usize,
-    highest_completed_frame: u32,
+    highest_delivered_frame: u32,
+    highest_frame_seen: u32,
+    rtt_ms: u32,
     frames: BTreeMap<u32, PartialFrame>,
+    ready_frames: BTreeMap<u32, ReassembledFrame>,
     pub dropped_frames: u64,
+    pub dropped_keyframes: u64,
     pub total_recovered_shards: u64,
+    pub total_nacks_sent: u64,
+    pub nack_recovered_frames: u64,
 }
 
 impl FecFrameAssembler {
     pub fn new(max_in_flight: usize) -> Self {
         Self {
-            max_in_flight: max_in_flight.max(2),
-            highest_completed_frame: 0,
+            max_in_flight: max_in_flight.max(4),
+            highest_delivered_frame: 0,
+            highest_frame_seen: 0,
+            rtt_ms: 20,
             frames: BTreeMap::new(),
+            ready_frames: BTreeMap::new(),
             dropped_frames: 0,
+            dropped_keyframes: 0,
             total_recovered_shards: 0,
+            total_nacks_sent: 0,
+            nack_recovered_frames: 0,
+        }
+    }
+
+    /// Updates smoothed RTT (in milliseconds) to scale reorder grace window & NACK cadence dynamically.
+    pub fn set_rtt_ms(&mut self, rtt_ms: u32) {
+        self.rtt_ms = rtt_ms.clamp(4, 250);
+    }
+
+    fn reorder_grace(&self, is_keyframe: bool) -> Duration {
+        let base_ms = u64::from(self.rtt_ms) * 2 + 30;
+        let clamped = if is_keyframe {
+            base_ms.clamp(80, 220)
+        } else {
+            base_ms.clamp(45, 140)
+        };
+        Duration::from_millis(clamped)
+    }
+
+    fn nack_interval(&self) -> Duration {
+        Duration::from_millis(u64::from(self.rtt_ms.saturating_add(12)).clamp(18, 85))
+    }
+
+    fn evict_older_than(&mut self, cutoff_fid: u32, include_keyframes: bool, count_as_drop: bool) {
+        let stale: Vec<u32> = self
+            .frames
+            .iter()
+            .filter(|(&fid, pf)| fid < cutoff_fid && (include_keyframes || !pf.is_keyframe()))
+            .map(|(&fid, _)| fid)
+            .collect();
+        for fid in stale {
+            if let Some(pf) = self.frames.remove(&fid) {
+                if count_as_drop {
+                    self.dropped_frames += 1;
+                    if pf.is_keyframe() {
+                        self.dropped_keyframes += 1;
+                    }
+                }
+            }
+        }
+        let stale_ready: Vec<u32> = self
+            .ready_frames
+            .keys()
+            .copied()
+            .filter(|&fid| fid < cutoff_fid)
+            .collect();
+        for fid in stale_ready {
+            self.ready_frames.remove(&fid);
         }
     }
 
@@ -280,46 +378,151 @@ impl FecFrameAssembler {
         hdr: &VideoShardHeader,
         payload: &[u8],
     ) -> Result<Option<ReassembledFrame>, ProtoError> {
-        if hdr.frame_id <= self.highest_completed_frame && self.highest_completed_frame > 0 {
+        self.push_shard_at(hdr, payload, Instant::now())
+    }
+
+    pub fn push_shard_at(
+        &mut self,
+        hdr: &VideoShardHeader,
+        payload: &[u8],
+        now: Instant,
+    ) -> Result<Option<ReassembledFrame>, ProtoError> {
+        if (hdr.frame_id <= self.highest_delivered_frame && self.highest_delivered_frame > 0)
+            || self.ready_frames.contains_key(&hdr.frame_id)
+        {
             return Ok(None);
+        }
+        if hdr.frame_id > self.highest_frame_seen {
+            self.highest_frame_seen = hdr.frame_id;
         }
         let entry = self
             .frames
             .entry(hdr.frame_id)
-            .or_insert_with(|| PartialFrame::new(hdr, payload.len()));
+            .or_insert_with(|| PartialFrame::new(hdr, payload.len(), now));
         entry.insert(hdr, payload)?;
 
         if entry.is_complete() {
-            let completed = self.frames.remove(&hdr.frame_id).unwrap().finalize(hdr.frame_id);
+            let pf = self.frames.remove(&hdr.frame_id).unwrap();
+            let used_nack = pf.nack_rounds > 0;
+            let completed = pf.finalize(hdr.frame_id);
             self.total_recovered_shards += u64::from(completed.recovered_shards);
-            self.highest_completed_frame = hdr.frame_id;
-            // Drop incomplete older P-frames so live streaming stays ultra-low-latency,
-            // BUT never prematurely evict an older in-flight KEYFRAME just because a tiny P-frame arrived first!
-            let completed_is_kf = (completed.frame_flags & crate::frame_flags::KEYFRAME) != 0;
-            let stale: Vec<u32> = self
-                .frames
-                .iter()
-                .filter(|(&fid, pf)| {
-                    fid < hdr.frame_id
-                        && (completed_is_kf
-                            || (pf.frame_flags & crate::frame_flags::KEYFRAME) == 0)
-                })
-                .map(|(&fid, _)| fid)
-                .collect();
-            for fid in stale {
-                self.frames.remove(&fid);
-                self.dropped_frames += 1;
+            if used_nack {
+                self.nack_recovered_frames += 1;
             }
-            return Ok(Some(completed));
+            let completed_is_kf = (completed.frame_flags & crate::frame_flags::KEYFRAME) != 0;
+
+            // Keyframes are self-contained: deliver immediately in 0ms and sweep obsolete older partials
+            // without falsely incrementing dropped_frames (prevents spurious back-to-back PLI cascades!).
+            if completed_is_kf {
+                self.evict_older_than(hdr.frame_id, true, false);
+                self.highest_delivered_frame = hdr.frame_id;
+                return Ok(Some(completed));
+            }
+
+            // Fast 0ms path: if NO earlier incomplete frame is waiting, deliver immediately!
+            let has_older_incomplete = self.frames.keys().next().is_some_and(|&min_fid| min_fid < hdr.frame_id);
+            if !has_older_incomplete && self.ready_frames.is_empty() {
+                self.highest_delivered_frame = hdr.frame_id;
+                return Ok(Some(completed));
+            }
+
+            // Reorder/NACK protection: hold this completed P-frame briefly so an earlier reference frame
+            // arriving 5–60ms late (or recovering via 1-RTT NACK) isn't prematurely slaughtered!
+            self.ready_frames.insert(hdr.frame_id, completed);
+            return Ok(self.pop_next_in_order());
         }
 
-        while self.frames.len() > self.max_in_flight {
+        // Enforce bounded memory: if in-flight window overflows, drop the oldest stalled partial frame.
+        while self.frames.len() + self.ready_frames.len() > self.max_in_flight {
             if let Some((&oldest_id, _)) = self.frames.iter().next() {
-                self.frames.remove(&oldest_id);
-                self.dropped_frames += 1;
+                if let Some(pf) = self.frames.remove(&oldest_id) {
+                    self.dropped_frames += 1;
+                    if pf.is_keyframe() {
+                        self.dropped_keyframes += 1;
+                    }
+                }
+            } else {
+                break;
             }
         }
-        Ok(None)
+        Ok(self.pop_next_in_order())
+    }
+
+    fn pop_next_in_order(&mut self) -> Option<ReassembledFrame> {
+        let oldest_incomplete = self.frames.keys().next().copied();
+        let next_ready = self.ready_frames.keys().next().copied()?;
+        if oldest_incomplete.is_none_or(|inc| next_ready < inc) {
+            let frame = self.ready_frames.remove(&next_ready)?;
+            self.highest_delivered_frame = self.highest_delivered_frame.max(frame.frame_id);
+            Some(frame)
+        } else {
+            None
+        }
+    }
+
+    /// Evicts any incomplete partial frames whose reorder/NACK grace window expired and
+    /// drains all newly unblocked complete frames in strict `frame_id` order.
+    pub fn drain_ready(&mut self, now: Instant) -> Vec<ReassembledFrame> {
+        let expired: Vec<u32> = self
+            .frames
+            .iter()
+            .filter(|(_, pf)| now.saturating_duration_since(pf.first_seen) >= self.reorder_grace(pf.is_keyframe()))
+            .map(|(&fid, _)| fid)
+            .collect();
+        for fid in expired {
+            if let Some(pf) = self.frames.remove(&fid) {
+                self.dropped_frames += 1;
+                if pf.is_keyframe() {
+                    self.dropped_keyframes += 1;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(frame) = self.pop_next_in_order() {
+            out.push(frame);
+        }
+        out
+    }
+
+    /// Generates targeted 1-RTT `NackPacket` retransmission requests for missing shards in
+    /// stalled/gapped incomplete frames so minor/burst drops heal without needing a huge IDR.
+    pub fn poll_nacks(&mut self, now: Instant) -> Vec<NackPacket> {
+        let interval = self.nack_interval();
+        let highest_seen = self.highest_frame_seen;
+        let mut nacks = Vec::new();
+        for (&fid, pf) in &mut self.frames {
+            if pf.nack_rounds >= 3 {
+                continue;
+            }
+            if let Some(last) = pf.last_nack_at {
+                if now.saturating_duration_since(last) < interval {
+                    continue;
+                }
+            }
+            let age = now.saturating_duration_since(pf.first_seen);
+            let newer_frame_arrived = highest_seen > fid;
+            let has_internal_gap = usize::from(pf.data_count_present)
+                < usize::from(pf.highest_shard_seen).min(usize::from(pf.data_shards));
+            let should_nack = (newer_frame_arrived && age >= Duration::from_millis(8))
+                || (has_internal_gap && age >= Duration::from_millis(12))
+                || (pf.is_keyframe() && age >= Duration::from_millis(18))
+                || age >= Duration::from_millis(28);
+            if !should_nack {
+                continue;
+            }
+            let up_to_end = newer_frame_arrived || age >= Duration::from_millis(18);
+            let missing = pf.missing_data_shards(up_to_end);
+            if !missing.is_empty() {
+                pf.last_nack_at = Some(now);
+                pf.nack_rounds = pf.nack_rounds.saturating_add(1);
+                self.total_nacks_sent += 1;
+                nacks.push(NackPacket {
+                    frame_id: fid,
+                    missing_shards: missing,
+                });
+            }
+        }
+        nacks
     }
 }
 
@@ -365,5 +568,56 @@ mod tests {
         assert_eq!(frame.width, 2560);
         assert_eq!(frame.height, 1440);
         assert_ne!(frame.frame_flags & frame_flags::CURSOR_SEPARATED, 0);
+    }
+
+    #[test]
+    fn reorder_and_nack_recovers_heavy_burst_loss_with_zero_dropped_frames() {
+        let f1_data: Vec<u8> = (0..12_288u32).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let f2_data: Vec<u8> = (0..4_096u32).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        // Frame #1 has 12 data shards + 2 parity shards (150 permille -> burst > 2 exceeds FEC!)
+        let shards1 = encode_frame_shards(1, VideoCodec::Hevc, frame_flags::CURSOR_SEPARATED, 1920, 1080, 1000, &f1_data, 1024, 150);
+        let shards2 = encode_frame_shards(2, VideoCodec::Hevc, frame_flags::CURSOR_SEPARATED, 1920, 1080, 2000, &f2_data, 1024, 150);
+
+        let mut asm = FecFrameAssembler::new(12);
+        asm.set_rtt_ms(25);
+        let t0 = Instant::now();
+
+        // Simulate severe fluctuation: drop 5 shards from frame #1 (indices 2..=6) AND frame #2 arrives FIRST!
+        let mut dropped_shards = Vec::new();
+        for s in &shards1 {
+            if matches!(s.header.shard_idx, 2..=6) {
+                dropped_shards.push(s.clone());
+                continue;
+            }
+            let _ = asm.push_shard_at(&s.header, &s.payload, t0).unwrap();
+        }
+        for s in &shards2 {
+            let res = asm.push_shard_at(&s.header, &s.payload, t0 + Duration::from_millis(5)).unwrap();
+            // Frame #2 MUST be held briefly (not prematurely slaughtering frame #1!)
+            assert!(res.is_none(), "frame #2 must wait within reorder grace for frame #1");
+        }
+        assert_eq!(asm.dropped_frames, 0, "frame #1 must NOT be prematurely dropped on slight reorder");
+
+        // 12ms later, poll_nacks MUST emit a targeted NACK for frame #1's missing shards
+        let nacks = asm.poll_nacks(t0 + Duration::from_millis(12));
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_id, 1);
+        assert!(nacks[0].missing_shards.len() >= 3);
+
+        // Retransmit the NACK'd shards 20ms later -> BOTH frame #1 and frame #2 deliver in strict order with 0 drops!
+        let mut delivered = Vec::new();
+        for s in dropped_shards {
+            if let Some(f) = asm.push_shard_at(&s.header, &s.payload, t0 + Duration::from_millis(32)).unwrap() {
+                delivered.push(f);
+            }
+        }
+        delivered.extend(asm.drain_ready(t0 + Duration::from_millis(33)));
+        assert_eq!(delivered.len(), 2, "both frame #1 and queued frame #2 must deliver in order");
+        assert_eq!(delivered[0].frame_id, 1);
+        assert_eq!(delivered[0].bytes, f1_data);
+        assert_eq!(delivered[1].frame_id, 2);
+        assert_eq!(delivered[1].bytes, f2_data);
+        assert_eq!(asm.dropped_frames, 0);
+        assert_eq!(asm.nack_recovered_frames, 1);
     }
 }

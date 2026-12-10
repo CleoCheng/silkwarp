@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
-    fec::FecFrameAssembler,
-    ClipboardTextPacket, ControlReconfig, InputEvent, PacketKind, RemoteSystemAction, TouchEvent,
-    TouchPhase, VideoCodec, VideoShardHeader,
+    fec::{FecFrameAssembler, ReassembledFrame},
+    frame_flags, ClipboardTextPacket, ControlReconfig, InputEvent, PacketKind, RemoteSystemAction,
+    TouchEvent, TouchPhase, VideoCodec, VideoShardHeader,
 };
 use sw_transport::{
     connect_client, connect_client_smart, now_us, EncryptedUdpSession, ReceiverTelemetry,
@@ -193,11 +193,12 @@ fn start_session_pump(
     let ud = SendUserData::from_ptr(user_data);
 
     client.rt.spawn(async move {
-        let mut assembler = FecFrameAssembler::new(4);
+        let mut assembler = FecFrameAssembler::new(12);
         let mut telemetry = ReceiverTelemetry::new();
         let mut buf = vec![0u8; 65536];
         let mut last_fb = Instant::now();
         let mut last_ping = Instant::now();
+        let mut last_pli = Instant::now() - Duration::from_secs(1);
         let mut acked_frame_id = 0u32;
         let mut pending_pli = false;
 
@@ -217,11 +218,11 @@ fn start_session_pump(
                 break;
             }
 
-            if last_ping.elapsed() >= Duration::from_secs(1) {
+            if last_ping.elapsed() >= Duration::from_millis(400) {
                 last_ping = Instant::now();
                 let _ = session.send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes()).await;
             }
-            if last_fb.elapsed() >= Duration::from_millis(200) {
+            if last_fb.elapsed() >= Duration::from_millis(100) {
                 last_fb = Instant::now();
                 let report = telemetry.build_report(acked_frame_id, pending_pli);
                 stats.rx_bitrate_kbps.store(report.rx_bitrate_kbps, Ordering::Relaxed);
@@ -232,124 +233,167 @@ fn start_session_pump(
                 let _ = session.send_packet(PacketKind::FeedbackReport, 0, &fb_buf).await;
             }
 
-            match tokio::time::timeout(Duration::from_millis(10), session.recv_packet(&mut buf)).await {
-                Ok(Ok((hdr, body))) => {
-                    telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
-                    match hdr.kind {
-                        PacketKind::VideoShard => {
-                            if let Ok((sh, payload)) = VideoShardHeader::decode(&body) {
-                                let prev_drops = assembler.dropped_frames;
-                                if let Ok(Some(frame)) = assembler.push_shard(&sh, payload) {
-                                    acked_frame_id = frame.frame_id;
-                                    stats.video_frames.fetch_add(1, Ordering::Relaxed);
-                                    stats.fec_recovered_shards.store(assembler.total_recovered_shards, Ordering::Relaxed);
-                                    stats.dropped_frames.store(assembler.dropped_frames, Ordering::Relaxed);
-                                    if let Some(cb) = callbacks.on_video_frame {
-                                        unsafe {
-                                            cb(
-                                                ud.ptr(),
-                                                frame.frame_id,
-                                                frame.codec as u8,
-                                                frame.frame_flags,
-                                                frame.width,
-                                                frame.height,
-                                                frame.capture_ts_us,
-                                                frame.bytes.as_ptr(),
-                                                frame.bytes.len(),
-                                            );
-                                        }
-                                    }
-                                }
-                                if assembler.dropped_frames > prev_drops {
-                                    pending_pli = true;
-                                }
+            let prev_drops = assembler.dropped_frames;
+            let mut ready_batch: Vec<ReassembledFrame> = Vec::new();
+            let first_pkt =
+                match tokio::time::timeout(Duration::from_millis(6), session.recv_packet(&mut buf)).await {
+                    Ok(Ok(pkt)) => Some(pkt),
+                    _ => None,
+                };
+            let mut next_pkt = first_pkt;
+            let mut drained = 0usize;
+
+            while let Some((hdr, body)) = next_pkt {
+                telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
+                match hdr.kind {
+                    PacketKind::VideoShard => {
+                        if let Ok((sh, payload)) = VideoShardHeader::decode(&body) {
+                            if let Ok(Some(frame)) = assembler.push_shard(&sh, payload) {
+                                ready_batch.push(frame);
                             }
                         }
-                        PacketKind::AudioFrame => {
-                            if let Ok(apkt) = AudioFramePacket::decode(&body) {
-                                let pcm_opt = match apkt.codec {
-                                    AudioCodec::ImaAdpcm => decode_ima_adpcm(
-                                        &apkt.payload,
-                                        apkt.channels,
-                                        apkt.samples_per_channel,
-                                    )
-                                    .ok(),
-                                    AudioCodec::Pcm16 => Some(
-                                        apkt.payload
-                                            .chunks_exact(2)
-                                            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                                            .collect(),
-                                    ),
-                                    AudioCodec::Opus => None,
-                                };
-                                if let Some(pcm) = pcm_opt {
-                                    stats.audio_frames.fetch_add(1, Ordering::Relaxed);
-                                    if let Some(cb) = callbacks.on_audio_pcm {
-                                        unsafe {
-                                            cb(
-                                                ud.ptr(),
-                                                apkt.sample_rate,
-                                                apkt.channels,
-                                                apkt.samples_per_channel,
-                                                pcm.as_ptr(),
-                                                pcm.len(),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        PacketKind::CursorShape => {
-                            if let Ok(shape) = CursorShape::decode(&body) {
-                                if let Some(cb) = callbacks.on_cursor_shape {
+                    }
+                    PacketKind::AudioFrame => {
+                        if let Ok(apkt) = AudioFramePacket::decode(&body) {
+                            let pcm_opt = match apkt.codec {
+                                AudioCodec::ImaAdpcm => decode_ima_adpcm(
+                                    &apkt.payload,
+                                    apkt.channels,
+                                    apkt.samples_per_channel,
+                                )
+                                .ok(),
+                                AudioCodec::Pcm16 => Some(
+                                    apkt.payload
+                                        .chunks_exact(2)
+                                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                        .collect(),
+                                ),
+                                AudioCodec::Opus => None,
+                            };
+                            if let Some(pcm) = pcm_opt {
+                                stats.audio_frames.fetch_add(1, Ordering::Relaxed);
+                                if let Some(cb) = callbacks.on_audio_pcm {
                                     unsafe {
                                         cb(
                                             ud.ptr(),
-                                            shape.shape_id,
-                                            shape.width,
-                                            shape.height,
-                                            shape.hotspot_x,
-                                            shape.hotspot_y,
-                                            shape.bgra.as_ptr(),
-                                            shape.bgra.len(),
+                                            apkt.sample_rate,
+                                            apkt.channels,
+                                            apkt.samples_per_channel,
+                                            pcm.as_ptr(),
+                                            pcm.len(),
                                         );
                                     }
                                 }
                             }
                         }
-                        PacketKind::CursorState => {
-                            if let Ok(cs) = CursorState::decode(&body) {
-                                if let Some(cb) = callbacks.on_cursor_state {
-                                    unsafe {
-                                        cb(ud.ptr(), cs.shape_id, cs.x, cs.y, cs.visible);
-                                    }
+                    }
+                    PacketKind::CursorShape => {
+                        if let Ok(shape) = CursorShape::decode(&body) {
+                            if let Some(cb) = callbacks.on_cursor_shape {
+                                unsafe {
+                                    cb(
+                                        ud.ptr(),
+                                        shape.shape_id,
+                                        shape.width,
+                                        shape.height,
+                                        shape.hotspot_x,
+                                        shape.hotspot_y,
+                                        shape.bgra.as_ptr(),
+                                        shape.bgra.len(),
+                                    );
                                 }
                             }
                         }
-                        PacketKind::ClipboardText => {
-                            if let Ok(cp) = ClipboardTextPacket::decode(&body) {
-                                if let Some(cb) = callbacks.on_clipboard {
-                                    let b = cp.text.as_bytes();
-                                    unsafe {
-                                        cb(ud.ptr(), b.as_ptr(), b.len());
-                                    }
+                    }
+                    PacketKind::CursorState => {
+                        if let Ok(cs) = CursorState::decode(&body) {
+                            if let Some(cb) = callbacks.on_cursor_state {
+                                unsafe {
+                                    cb(ud.ptr(), cs.shape_id, cs.x, cs.y, cs.visible);
                                 }
                             }
                         }
-                        PacketKind::Pong => {
-                            if body.len() >= 8 {
-                                let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
-                                let rtt = now_us().saturating_sub(sent);
-                                if rtt < 5_000_000 {
-                                    telemetry.last_rtt_us = rtt as u32;
-                                    stats.rtt_us.store(rtt as u32, Ordering::Relaxed);
+                    }
+                    PacketKind::ClipboardText => {
+                        if let Ok(cp) = ClipboardTextPacket::decode(&body) {
+                            if let Some(cb) = callbacks.on_clipboard {
+                                let b = cp.text.as_bytes();
+                                unsafe {
+                                    cb(ud.ptr(), b.as_ptr(), b.len());
                                 }
                             }
                         }
-                        _ => {}
+                    }
+                    PacketKind::Pong => {
+                        if body.len() >= 8 {
+                            let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
+                            let rtt = now_us().saturating_sub(sent);
+                            if rtt < 5_000_000 {
+                                telemetry.last_rtt_us = rtt as u32;
+                                stats.rtt_us.store(rtt as u32, Ordering::Relaxed);
+                                assembler.set_rtt_ms((rtt / 1000).max(4) as u32);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if drained < 128 {
+                    drained += 1;
+                    next_pkt = session.try_recv_packet(&mut buf);
+                } else {
+                    next_pkt = None;
+                }
+            }
+
+            let now_tick = Instant::now();
+            for nack in assembler.poll_nacks(now_tick) {
+                let mut nbuf = Vec::with_capacity(6 + nack.missing_shards.len() * 2);
+                nack.encode(&mut nbuf);
+                let _ = session.send_packet(PacketKind::Nack, 0, &nbuf).await;
+            }
+            ready_batch.extend(assembler.drain_ready(now_tick));
+
+            let batch_has_kf = ready_batch
+                .iter()
+                .any(|f| (f.frame_flags & frame_flags::KEYFRAME) != 0);
+            if assembler.dropped_frames > prev_drops && !batch_has_kf {
+                pending_pli = true;
+                if last_pli.elapsed() >= Duration::from_millis(200) {
+                    last_pli = Instant::now();
+                    let rc = ControlReconfig {
+                        target_bitrate_kbps: 0,
+                        target_fps: 0,
+                        force_keyframe: true,
+                        request_cursor_shape: false,
+                        monitor_index: 0xFF,
+                        host_mute_mode: 0,
+                    };
+                    let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                    rc.encode(&mut pli_buf);
+                    let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+                }
+            }
+
+            for frame in ready_batch {
+                acked_frame_id = frame.frame_id;
+                stats.video_frames.fetch_add(1, Ordering::Relaxed);
+                stats.fec_recovered_shards.store(assembler.total_recovered_shards, Ordering::Relaxed);
+                stats.dropped_frames.store(assembler.dropped_frames, Ordering::Relaxed);
+                if let Some(cb) = callbacks.on_video_frame {
+                    unsafe {
+                        cb(
+                            ud.ptr(),
+                            frame.frame_id,
+                            frame.codec as u8,
+                            frame.frame_flags,
+                            frame.width,
+                            frame.height,
+                            frame.capture_ts_us,
+                            frame.bytes.as_ptr(),
+                            frame.bytes.len(),
+                        );
                     }
                 }
-                Ok(Err(_)) | Err(_) => {}
             }
         }
         stats.connected.store(false, Ordering::Relaxed);

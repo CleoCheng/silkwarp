@@ -15,9 +15,10 @@ use crate::crypto::{EphemeralKeypair, Role, SessionCipher};
 use anyhow::{anyhow, Context, Result};
 use rand_core::{OsRng, RngCore};
 use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sw_proto::{
     fec::encode_frame_shards,
@@ -25,7 +26,7 @@ use sw_proto::{
         hash_auth_secret, hash_host_id, is_relay_packet, parse_relay_forward, wrap_relay_forward,
         DialStatus, RelayMessage,
     },
-    FeedbackReport, HandshakePayload, PacketKind, VideoCodec, WireHeader,
+    FeedbackReport, HandshakePayload, NackPacket, PacketKind, VideoCodec, WireHeader,
     DEFAULT_MAX_SHARD_PAYLOAD, PROTOCOL_VERSION,
 };
 use tokio::net::UdpSocket;
@@ -151,12 +152,55 @@ fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
     }
 }
 
+/// Bounded ring buffer of recently transmitted video shards so the host can answer
+/// client `PacketKind::Nack` requests in <0.1ms (1-RTT recovery without huge IDR keyframes!).
+struct FrameShardCache {
+    max_frames: usize,
+    order: VecDeque<u32>,
+    frames: HashMap<u32, Vec<(u16, Vec<u8>)>>,
+}
+
+impl FrameShardCache {
+    fn new(max_frames: usize) -> Self {
+        Self {
+            max_frames: max_frames.max(4),
+            order: VecDeque::with_capacity(max_frames + 1),
+            frames: HashMap::with_capacity(max_frames + 1),
+        }
+    }
+
+    fn insert_frame(&mut self, frame_id: u32, shards: Vec<(u16, Vec<u8>)>) {
+        if self.frames.insert(frame_id, shards).is_none() {
+            self.order.push_back(frame_id);
+        }
+        while self.order.len() > self.max_frames {
+            if let Some(old_id) = self.order.pop_front() {
+                self.frames.remove(&old_id);
+            }
+        }
+    }
+
+    fn lookup(&self, frame_id: u32, shard_indices: &[u16]) -> Vec<(u16, Vec<u8>)> {
+        let Some(shards) = self.frames.get(&frame_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(shard_indices.len());
+        for &idx in shard_indices {
+            if let Some((flags, bytes)) = shards.get(usize::from(idx)) {
+                out.push((*flags, bytes.clone()));
+            }
+        }
+        out
+    }
+}
+
 pub struct EncryptedUdpSession {
     socket: Arc<UdpSocket>,
     route: PeerRoute,
     route_mode: RouteMode,
     cipher: Arc<SessionCipher>,
     tx_seq: AtomicU32,
+    shard_cache: Mutex<FrameShardCache>,
     pub negotiated: HandshakePayload,
 }
 
@@ -208,8 +252,8 @@ impl EncryptedUdpSession {
         self.send_raw(&sealed).await
     }
 
-    /// Packetizes a video frame with adaptive striped FEC and sends all shards with
-    /// burst micro-pacing on large frames (>16 shards) so home routers / public relays never tail-drop.
+    /// Packetizes a video frame with adaptive striped FEC and sends all shards using
+    /// default pacing (24 Mbps ceiling). Prefer `send_video_frame_paced` when driving live ABR.
     #[allow(clippy::too_many_arguments)]
     pub async fn send_video_frame(
         &self,
@@ -221,6 +265,36 @@ impl EncryptedUdpSession {
         capture_ts_us: u64,
         frame_bytes: &[u8],
         fec_ratio_permille: u16,
+    ) -> Result<usize> {
+        self.send_video_frame_paced(
+            frame_id,
+            codec,
+            frame_flags,
+            width,
+            height,
+            capture_ts_us,
+            frame_bytes,
+            fec_ratio_permille,
+            24_000,
+        )
+        .await
+    }
+
+    /// Packetizes a video frame with adaptive striped FEC, caches all shards for instant 1-RTT
+    /// `PacketKind::Nack` retransmission, and paces every packet strictly according to the live
+    /// ABR target bitrate (eliminating router/Wi-Fi queue overflow & 24ms cliff-drop bursts!).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_video_frame_paced(
+        &self,
+        frame_id: u32,
+        codec: VideoCodec,
+        frame_flags: u16,
+        width: u16,
+        height: u16,
+        capture_ts_us: u64,
+        frame_bytes: &[u8],
+        fec_ratio_permille: u16,
+        pacing_bitrate_kbps: u32,
     ) -> Result<usize> {
         let shards = encode_frame_shards(
             frame_id,
@@ -234,26 +308,63 @@ impl EncryptedUdpSession {
             fec_ratio_permille,
         );
         let count = shards.len();
-        let mut payload = Vec::with_capacity(DEFAULT_MAX_SHARD_PAYLOAD + 32);
-        let pace_large_burst = count > 10;
-        let frame_start = Instant::now();
-        for (idx, shard) in shards.into_iter().enumerate() {
-            payload.clear();
+        let mut cached_shards: Vec<(u16, Vec<u8>)> = Vec::with_capacity(count);
+        for shard in shards {
+            let mut payload = Vec::with_capacity(sw_proto::VideoShardHeader::ENCODED_LEN + shard.payload.len());
             shard.header.encode(&mut payload);
             payload.extend_from_slice(&shard.payload);
-            self.send_packet(PacketKind::VideoShard, shard.header.frame_flags, &payload)
+            cached_shards.push((shard.header.frame_flags, payload));
+        }
+
+        // Store in the 24-frame ring cache BEFORE pacing finishes so early NACKs hit immediately!
+        if let Ok(mut cache) = self.shard_cache.lock() {
+            cache.insert_frame(frame_id, cached_shards.clone());
+        }
+
+        // Dynamic token-bucket pacing (~1.6x current ABR bitrate, bounded to [6 Mbps, 48 Mbps]):
+        // prevents both Wi-Fi/PPPoE tail-drop on huge 4K IDRs and bufferbloat during congestion!
+        let pace_kbps = (u64::from(pacing_bitrate_kbps.max(800)) * 16 / 10).clamp(6_000, 48_000);
+        let pace_enabled = count > 6;
+        let frame_start = Instant::now();
+        let mut bytes_sent: u64 = 0;
+
+        for (idx, (flags, payload)) in cached_shards.iter().enumerate() {
+            self.send_packet(PacketKind::VideoShard, *flags, payload)
                 .await?;
-            // Smooth ~36 Mbps burst pacing (4 shards / ~1ms with timeBeginPeriod(1) on Windows)
-            // prevents ISP PPPoE / Wi-Fi router tail-drop during full-screen refresh or 4K IDR frames!
-            if pace_large_burst
-                && (idx + 1) % 4 == 0
-                && idx + 1 < count
-                && frame_start.elapsed() < Duration::from_millis(24)
-            {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+            bytes_sent = bytes_sent.saturating_add(payload.len() as u64 + 64);
+
+            if pace_enabled && (idx + 1) % 2 == 0 && idx + 1 < count {
+                let elapsed_us = frame_start.elapsed().as_micros() as u64;
+                // Cap total per-frame pacing budget at 55ms so capture cadence never stalls indefinitely.
+                if elapsed_us < 55_000 {
+                    let ideal_us = (bytes_sent * 8_000) / pace_kbps;
+                    if ideal_us > elapsed_us + 800 {
+                        let sleep_ms = ((ideal_us - elapsed_us) / 1000).clamp(1, 4);
+                        tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    }
+                }
             }
         }
         Ok(count)
+    }
+
+    /// Answers a client `NackPacket` immediately (<0.1ms lookup) from the 24-frame shard ring cache,
+    /// selectively retransmitting ONLY the lost shards instead of triggering a giant IDR keyframe!
+    pub async fn retransmit_nack(&self, nack: &NackPacket) -> Result<usize> {
+        let to_send = self
+            .shard_cache
+            .lock()
+            .map(|c| c.lookup(nack.frame_id, &nack.missing_shards))
+            .unwrap_or_default();
+        let sent = to_send.len();
+        for (idx, (flags, payload)) in to_send.into_iter().enumerate() {
+            self.send_packet(PacketKind::VideoShard, flags, &payload)
+                .await?;
+            if (idx + 1) % 4 == 0 && idx + 1 < sent {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+        Ok(sent)
     }
 
     /// Non-blocking drain helper so receivers can batch-consume all queued UDP shards in <0.1ms.
@@ -423,6 +534,7 @@ async fn perform_client_handshake_on_route(
                                 route_mode,
                                 cipher,
                                 tx_seq: AtomicU32::new(1),
+                                shard_cache: Mutex::new(FrameShardCache::new(24)),
                                 negotiated: ack,
                             });
                         }
@@ -960,6 +1072,7 @@ async fn finish_host_handshake(
         route_mode,
         cipher,
         tx_seq: AtomicU32::new(1),
+        shard_cache: Mutex::new(FrameShardCache::new(24)),
         negotiated: ack,
     })
 }
@@ -1162,5 +1275,217 @@ mod tests {
         assert_eq!(parse_lan_reply(&r), Some((h, 19850)));
         assert_eq!(parse_lan_query(&r), None);
         assert_eq!(parse_lan_reply(&q), None);
+    }
+
+    #[tokio::test]
+    async fn nack_retransmission_heals_heavy_packet_loss_over_aead_udp() {
+        let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let frame_bytes: Vec<u8> = (0..18_000u32).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        let expected = frame_bytes.clone();
+
+        let host_task = tokio::spawn(async move {
+            let session = accept_client(host_sock, VideoCodec::Hevc, 1920, 1080, 60, 12_000)
+                .await
+                .unwrap();
+            session
+                .send_video_frame_paced(
+                    1,
+                    VideoCodec::Hevc,
+                    frame_flags::KEYFRAME,
+                    1920,
+                    1080,
+                    now_us(),
+                    &frame_bytes,
+                    100, // ~2 parity shards
+                    12_000,
+                )
+                .await
+                .unwrap();
+
+            // Wait for client's NACK packet and selectively retransmit missing shards!
+            let mut buf = vec![0u8; 4096];
+            let (hdr, body) = tokio::time::timeout(Duration::from_secs(2), session.recv_packet(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(hdr.kind, PacketKind::Nack);
+            let nack = NackPacket::decode(&body).unwrap();
+            let resent = session.retransmit_nack(&nack).await.unwrap();
+            assert!(resent >= 4, "host must retransmit missing shards from ring cache");
+        });
+
+        let client = connect_client(
+            host_addr,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            12_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let mut rx = vec![0u8; 4096];
+        let mut asm = FecFrameAssembler::new(8);
+        let mut dropped_count = 0usize;
+        let mut completed = None;
+        let t0 = Instant::now();
+
+        // Drop 5 consecutive shards (indices 2..=6) — far exceeding 10% FEC capacity!
+        while let Ok(Ok((hdr, body))) =
+            tokio::time::timeout(Duration::from_millis(80), client.recv_packet(&mut rx)).await
+        {
+            if hdr.kind == PacketKind::VideoShard {
+                let (sh, payload) = VideoShardHeader::decode(&body).unwrap();
+                if matches!(sh.shard_idx, 2..=6) && dropped_count < 5 {
+                    dropped_count += 1;
+                    continue;
+                }
+                if let Some(frame) = asm.push_shard_at(&sh, payload, t0).unwrap() {
+                    completed = Some(frame);
+                    break;
+                }
+            }
+        }
+        assert!(completed.is_none(), "frame must still be incomplete before NACK");
+
+        // Trigger NACK after 25ms -> host selectively retransmits ONLY the lost shards!
+        let nacks = asm.poll_nacks(t0 + Duration::from_millis(25));
+        assert_eq!(nacks.len(), 1);
+        let mut nb = Vec::new();
+        nacks[0].encode(&mut nb);
+        client.send_packet(PacketKind::Nack, 0, &nb).await.unwrap();
+
+        while completed.is_none() {
+            let (hdr, body) = tokio::time::timeout(Duration::from_secs(2), client.recv_packet(&mut rx))
+                .await
+                .unwrap()
+                .unwrap();
+            if hdr.kind == PacketKind::VideoShard {
+                let (sh, payload) = VideoShardHeader::decode(&body).unwrap();
+                if let Some(frame) = asm.push_shard_at(&sh, payload, t0 + Duration::from_millis(35)).unwrap() {
+                    completed = Some(frame);
+                }
+            }
+        }
+
+        host_task.await.unwrap();
+        let frame = completed.expect("NACK retransmission must complete frame cleanly");
+        assert_eq!(frame.bytes, expected);
+        assert_eq!(asm.dropped_frames, 0);
+        assert_eq!(asm.nack_recovered_frames, 1);
+    }
+
+    #[tokio::test]
+    async fn sustained_network_fluctuation_recovers_all_30_frames_in_order_with_zero_drops() {
+        let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let total_frames: u32 = 30;
+        let host_task = tokio::spawn(async move {
+            let session = Arc::new(
+                accept_client(host_sock, VideoCodec::Hevc, 1920, 1080, 60, 12_000)
+                    .await
+                    .unwrap(),
+            );
+            let rx_sess = session.clone();
+            let rx_handle = tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(Ok((hdr, body))) =
+                    tokio::time::timeout(Duration::from_millis(400), rx_sess.recv_packet(&mut buf)).await
+                {
+                    if hdr.kind == PacketKind::Nack {
+                        if let Ok(nack) = NackPacket::decode(&body) {
+                            let _ = rx_sess.retransmit_nack(&nack).await;
+                        }
+                    }
+                }
+            });
+
+            for fid in 1..=total_frames {
+                let len = if fid == 1 { 20_480 } else { 10_240 };
+                let payload: Vec<u8> = (0..len).map(|i| ((i as u32 * 13 + fid * 7) & 0xff) as u8).collect();
+                let flags = if fid == 1 {
+                    frame_flags::KEYFRAME | frame_flags::CURSOR_SEPARATED
+                } else {
+                    frame_flags::CURSOR_SEPARATED
+                };
+                session
+                    .send_video_frame_paced(fid, VideoCodec::Hevc, flags, 1920, 1080, now_us(), &payload, 140, 12_000)
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            let _ = rx_handle.await;
+        });
+
+        let client = connect_client(
+            host_addr,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            12_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        let mut rx = vec![0u8; 4096];
+        let mut asm = FecFrameAssembler::new(16);
+        asm.set_rtt_ms(15);
+        let mut delivered_ids: Vec<u32> = Vec::new();
+        let mut injected_drops = std::collections::HashSet::<(u32, u16)>::new();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut last_delivery = Instant::now();
+        let mut max_gap = Duration::ZERO;
+
+        while delivered_ids.len() < total_frames as usize && Instant::now() < deadline {
+            if let Ok(Ok((hdr, body))) =
+                tokio::time::timeout(Duration::from_millis(5), client.recv_packet(&mut rx)).await
+            {
+                if hdr.kind == PacketKind::VideoShard {
+                    let (sh, payload) = VideoShardHeader::decode(&body).unwrap();
+                    // Inject severe burst loss (> FEC capacity) on frames 5, 10, 15, 20, 25 once per shard!
+                    let burst_target = matches!(sh.frame_id, 5 | 10 | 15 | 20 | 25)
+                        && matches!(sh.shard_idx, 1..=4);
+                    if burst_target && injected_drops.insert((sh.frame_id, sh.shard_idx)) {
+                        continue;
+                    }
+                    if let Some(frame) = asm.push_shard(&sh, payload).unwrap() {
+                        let gap = last_delivery.elapsed();
+                        if gap > max_gap {
+                            max_gap = gap;
+                        }
+                        last_delivery = Instant::now();
+                        delivered_ids.push(frame.frame_id);
+                    }
+                }
+            }
+            let now_tick = Instant::now();
+            for nack in asm.poll_nacks(now_tick) {
+                let mut nb = Vec::with_capacity(6 + nack.missing_shards.len() * 2);
+                nack.encode(&mut nb);
+                let _ = client.send_packet(PacketKind::Nack, 0, &nb).await;
+            }
+            for frame in asm.drain_ready(now_tick) {
+                let gap = last_delivery.elapsed();
+                if gap > max_gap {
+                    max_gap = gap;
+                }
+                last_delivery = Instant::now();
+                delivered_ids.push(frame.frame_id);
+            }
+        }
+
+        host_task.await.unwrap();
+        let expected_ids: Vec<u32> = (1..=total_frames).collect();
+        assert_eq!(delivered_ids, expected_ids, "all 30 frames must deliver in strict order despite 5 heavy burst drops");
+        assert_eq!(asm.dropped_frames, 0, "zero frames may drop during burst fluctuation");
+        assert!(asm.nack_recovered_frames >= 5, "all 5 heavy burst-drop frames must heal via 1-RTT NACK (got {})", asm.nack_recovered_frames);
+        assert!(max_gap < Duration::from_millis(200), "max recovery gap must stay sub-200ms (got {:?})", max_gap);
     }
 }

@@ -28,11 +28,11 @@ pub struct AbrConfig {
 impl Default for AbrConfig {
     fn default() -> Self {
         Self {
-            min_bitrate_kbps: 2_500,
+            min_bitrate_kbps: 800,
             max_bitrate_kbps: 50_000,
             initial_bitrate_kbps: 20_000,
-            overuse_gradient_ms: 6.0,
-            high_loss_threshold: 0.02,
+            overuse_gradient_ms: 5.0,
+            high_loss_threshold: 0.015,
         }
     }
 }
@@ -94,6 +94,35 @@ impl AbrController {
         self.fec_ratio_permille
     }
 
+    pub fn state(&self) -> CongestionState {
+        self.state
+    }
+
+    /// Pre-emptively trims bitrate & boosts FEC when the client requests an emergency PLI
+    /// during a sudden fluctuation so the recovery IDR keyframe stays compact and arrives cleanly.
+    pub fn on_pli_loss_hint(&mut self) -> AbrDecision {
+        self.clean_ticks = 0;
+        self.state = CongestionState::Overusing;
+        let next = ((self.current_bitrate_kbps as f32) * 0.78).round() as u32;
+        self.current_bitrate_kbps = next.clamp(self.cfg.min_bitrate_kbps, self.cfg.max_bitrate_kbps);
+        self.fec_ratio_permille = self.fec_ratio_permille.clamp(220, 320);
+        let delta = self
+            .current_bitrate_kbps
+            .abs_diff(self.last_applied_bitrate_kbps);
+        let threshold = (self.last_applied_bitrate_kbps / 20).max(250);
+        let should_reconfigure_encoder = delta >= threshold;
+        if should_reconfigure_encoder {
+            self.last_applied_bitrate_kbps = self.current_bitrate_kbps;
+        }
+        AbrDecision {
+            target_bitrate_kbps: self.current_bitrate_kbps,
+            fec_ratio_permille: self.fec_ratio_permille,
+            state: self.state,
+            should_reconfigure_encoder,
+            force_keyframe: true,
+        }
+    }
+
     /// Applies an explicit user quality profile ceiling (up or down) without restarting the stream.
     pub fn set_user_target_bitrate(&mut self, target_kbps: u32) -> AbrDecision {
         let clamped = target_kbps.clamp(self.cfg.min_bitrate_kbps, 50_000);
@@ -110,56 +139,77 @@ impl AbrController {
         }
     }
 
-    /// Processes a receiver `FeedbackReport` (expected roughly every 200ms).
+    /// Processes a receiver `FeedbackReport` (expected roughly every 100–200ms).
+    ///
+    /// Anchors congestion backoff directly to measured receiver throughput (`rx_bitrate_kbps`)
+    /// so sudden Wi-Fi / ISP fluctuations drain router queues within 100–200ms instead of
+    /// stalling for several seconds in bufferbloat!
     pub fn on_feedback(&mut self, report: &FeedbackReport) -> AbrDecision {
         let loss_rate = f32::from(report.loss_permille) / 1000.0;
         let grad_ms = report.delay_gradient_us as f32 / 1000.0;
-        // Fast EWMA so real congestion triggers in 1–2 ticks while single-packet jitter is smoothed.
-        self.smoothed_gradient_ms = 0.65 * grad_ms + 0.35 * self.smoothed_gradient_ms;
+        // Fast EWMA so real congestion triggers in 1 tick while single-packet jitter is smoothed.
+        self.smoothed_gradient_ms = 0.70 * grad_ms + 0.30 * self.smoothed_gradient_ms;
 
         let severe_loss = loss_rate >= self.cfg.high_loss_threshold;
-        let moderate_loss = loss_rate >= 0.005;
+        let moderate_loss = loss_rate >= 0.004;
         let delay_overuse = self.smoothed_gradient_ms >= self.cfg.overuse_gradient_ms;
 
-        if severe_loss || delay_overuse {
+        if severe_loss || delay_overuse || report.request_pli {
             self.state = CongestionState::Overusing;
             self.clean_ticks = 0;
-            // Multiplicative decrease proportional to severity, bounded to [0.72, 0.88].
-            let factor = if loss_rate >= 0.08 {
-                0.72
+            // Multiplicative decrease proportional to severity, bounded to [0.62, 0.85].
+            let factor = if loss_rate >= 0.10 {
+                0.62
+            } else if loss_rate >= 0.05 {
+                0.70
             } else if severe_loss {
-                0.80
+                0.78
             } else {
-                0.86
+                0.85
             };
-            let next = ((self.current_bitrate_kbps as f32) * factor).round() as u32;
+            let mut next = ((self.current_bitrate_kbps as f32) * factor).round() as u32;
+            // Anchor to real measured receiver throughput when the link is clearly saturated:
+            // never keep pumping 20 Mbps into a 3 Mbps congested pipe!
+            if (severe_loss || delay_overuse)
+                && report.rx_bitrate_kbps >= 400
+                && report.rx_bitrate_kbps < self.current_bitrate_kbps
+            {
+                let rx_anchor = ((report.rx_bitrate_kbps as f32) * 0.88).round() as u32;
+                // Only anchor strongly when receiver throughput is significantly below current rate
+                // AND not just an idle static desktop (loss or delay buildup proves real saturation).
+                if loss_rate >= 0.025 || self.smoothed_gradient_ms >= 8.0 {
+                    next = next.min(rx_anchor);
+                }
+            }
             self.current_bitrate_kbps = next.clamp(self.cfg.min_bitrate_kbps, self.cfg.max_bitrate_kbps);
-            // Boost FEC redundancy immediately to protect video continuity during packet drops.
-            self.fec_ratio_permille = if loss_rate >= 0.05 {
-                250
-            } else if severe_loss {
-                180
+            // Boost FEC redundancy immediately (up to 32% under heavy burst drops) to keep frames unbroken!
+            self.fec_ratio_permille = if loss_rate >= 0.08 {
+                320
+            } else if loss_rate >= 0.04 {
+                260
+            } else if severe_loss || report.request_pli {
+                200
             } else {
-                120
+                150
             };
         } else if moderate_loss {
             self.state = CongestionState::Recovering;
             self.clean_ticks = 0;
-            self.fec_ratio_permille = self.fec_ratio_permille.max(120);
+            self.fec_ratio_permille = self.fec_ratio_permille.max(150);
         } else {
             self.clean_ticks = self.clean_ticks.saturating_add(1);
-            // Require >= 6 consecutive clean ticks (~1.2s) before probing higher bitrate.
-            if self.clean_ticks >= 6 {
+            // Require >= 8 consecutive clean ticks (~0.8s at 100ms feedback) before probing higher bitrate.
+            if self.clean_ticks >= 8 {
                 self.state = CongestionState::Normal;
                 if self.current_bitrate_kbps < self.cfg.max_bitrate_kbps {
-                    let bump = ((self.current_bitrate_kbps as f32) * 0.06).round().max(400.0) as u32;
+                    let bump = ((self.current_bitrate_kbps as f32) * 0.07).round().max(350.0) as u32;
                     self.current_bitrate_kbps = self
                         .current_bitrate_kbps
                         .saturating_add(bump)
                         .min(self.cfg.max_bitrate_kbps);
                 }
-                // Relax FEC overhead once link has been clean for >2.5s.
-                if self.clean_ticks >= 12 && self.fec_ratio_permille > self.min_fec_permille {
+                // Gradually relax FEC overhead once link has stayed clean for >1.8s.
+                if self.clean_ticks >= 18 && self.fec_ratio_permille > self.min_fec_permille {
                     self.fec_ratio_permille = self
                         .fec_ratio_permille
                         .saturating_sub(20)
@@ -173,7 +223,7 @@ impl AbrController {
         let delta = self
             .current_bitrate_kbps
             .abs_diff(self.last_applied_bitrate_kbps);
-        let threshold = (self.last_applied_bitrate_kbps / 20).max(300);
+        let threshold = (self.last_applied_bitrate_kbps / 20).max(250);
         let should_reconfigure_encoder = delta >= threshold;
         if should_reconfigure_encoder {
             self.last_applied_bitrate_kbps = self.current_bitrate_kbps;
@@ -218,9 +268,9 @@ mod tests {
         assert!(d1.force_keyframe);
 
         let low_point = d1.target_bitrate_kbps;
-        // 14 clean ticks (~2.8s) -> smooth recovery & lower FEC overhead
+        // 20 clean ticks (~2.0s) -> smooth recovery & lower FEC overhead
         let mut last = d1;
-        for i in 0..14 {
+        for i in 0..20 {
             last = abr.on_feedback(&FeedbackReport {
                 acked_frame_id: 101 + i,
                 rtt_us: 14_000,
@@ -233,5 +283,32 @@ mod tests {
         assert_eq!(last.state, CongestionState::Normal);
         assert!(last.target_bitrate_kbps > low_point, "must ramp back up cleanly");
         assert!(last.fec_ratio_permille < d1.fec_ratio_permille, "FEC should relax after stability");
+    }
+
+    #[test]
+    fn abr_anchors_immediately_to_rx_throughput_during_severe_fluctuation() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 20_000,
+            ..Default::default()
+        });
+        // Sudden Wi-Fi / ISP dip to 3 Mbps with 9% packet loss and 20ms queuing spike:
+        // must drain router queue in 1 tick instead of taking 2+ seconds!
+        let d = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 50,
+            rtt_us: 85_000,
+            delay_gradient_us: 20_000,
+            loss_permille: 90,
+            rx_bitrate_kbps: 3_000,
+            request_pli: false,
+        });
+        assert_eq!(d.state, CongestionState::Overusing);
+        assert!(
+            d.target_bitrate_kbps <= 2_700,
+            "expected immediate anchor near 0.88 * 3000 kbps, got {}",
+            d.target_bitrate_kbps
+        );
+        assert!(d.fec_ratio_permille >= 300, "heavy loss must boost FEC >=30%");
     }
 }

@@ -17,7 +17,7 @@ use sw_codec_win::{create_hardware_d3d11_device, MfHardwareDecoder};
 use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
-    fec::FecFrameAssembler,
+    fec::{FecFrameAssembler, ReassembledFrame},
     frame_flags, ClipboardTextPacket, ControlReconfig, DisplayListPacket, InputEvent, PacketKind,
     RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
@@ -207,7 +207,7 @@ async fn main() -> Result<()> {
         u32::from(neg.max_height),
     )?;
 
-    let mut assembler = FecFrameAssembler::new(8);
+    let mut assembler = FecFrameAssembler::new(12);
     let mut telemetry = ReceiverTelemetry::new();
     let mut rx_buf = vec![0u8; 65536];
 
@@ -550,7 +550,7 @@ async fn main() -> Result<()> {
                             sw_transport::RouteMode::PublicRelay => "公网中继",
                         };
                         decoder.flush();
-                        assembler = FecFrameAssembler::new(8);
+                        assembler = FecFrameAssembler::new(12);
                         telemetry = ReceiverTelemetry::new();
                         awaiting_keyframe = false;
                         awaiting_keyframe_since = None;
@@ -613,32 +613,9 @@ async fn main() -> Result<()> {
                 let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
             }
 
-            // Video-stall watchdog: even if Pong still arrives, recover frozen frames via instant PLI + decoder flush
-            if decoded_frames > 0
-                && reconnect_rx.is_none()
-                && last_video_frame_at.elapsed() >= Duration::from_millis(2500)
-                && last_pli_sent.elapsed() >= Duration::from_millis(1200)
-            {
-                last_pli_sent = Instant::now();
-                decoder.flush();
-                awaiting_keyframe = false;
-                awaiting_keyframe_since = None;
-                let rc = ControlReconfig {
-                    target_bitrate_kbps: 0,
-                    target_fps: 0,
-                    force_keyframe: true,
-                    request_cursor_shape: true,
-                    monitor_index: 0xFF,
-                    host_mute_mode: 0,
-                };
-                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
-                rc.encode(&mut pli_buf);
-                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
-            }
-
-            let net_stalled = last_rx_packet_at.elapsed() >= Duration::from_secs(5);
+            let net_stalled = last_rx_packet_at.elapsed() >= Duration::from_millis(3500);
             let video_stalled =
-                decoded_frames > 0 && last_video_frame_at.elapsed() >= Duration::from_secs(7);
+                decoded_frames > 0 && last_video_frame_at.elapsed() >= Duration::from_millis(4500);
             if (net_stalled || video_stalled)
                 && reconnect_rx.is_none()
                 && last_reconnect_attempt.elapsed() >= Duration::from_millis(1200)
@@ -682,12 +659,63 @@ async fn main() -> Result<()> {
             }
         }
 
-        if last_ping.elapsed() >= Duration::from_secs(1) {
+        // Continuous PLI keep-pumping while awaiting a recovery IDR (active in both GUI & bench modes!)
+        if awaiting_keyframe && reconnect_rx.is_none() {
+            if awaiting_keyframe_since
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(750))
+            {
+                decoder.flush();
+                awaiting_keyframe = false;
+                awaiting_keyframe_since = None;
+            } else if last_pli_sent.elapsed() >= Duration::from_millis(180) {
+                last_pli_sent = Instant::now();
+                let rc = ControlReconfig {
+                    target_bitrate_kbps: 0,
+                    target_fps: 0,
+                    force_keyframe: true,
+                    request_cursor_shape: false,
+                    monitor_index: 0xFF,
+                    host_mute_mode: 0,
+                };
+                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                rc.encode(&mut pli_buf);
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+            }
+        }
+
+        // Video-stall watchdog: recover frozen frames in <0.7s instead of waiting 2.5s!
+        if decoded_frames > 0
+            && reconnect_rx.is_none()
+            && last_video_frame_at.elapsed() >= Duration::from_millis(650)
+            && last_pli_sent.elapsed() >= Duration::from_millis(320)
+        {
+            last_pli_sent = Instant::now();
+            if last_video_frame_at.elapsed() >= Duration::from_millis(1400) {
+                decoder.flush();
+            }
+            awaiting_keyframe = false;
+            awaiting_keyframe_since = None;
+            let rc = ControlReconfig {
+                target_bitrate_kbps: 0,
+                target_fps: 0,
+                force_keyframe: true,
+                request_cursor_shape: false,
+                monitor_index: 0xFF,
+                host_mute_mode: 0,
+            };
+            let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+            rc.encode(&mut pli_buf);
+            let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+            let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+        }
+
+        if last_ping.elapsed() >= Duration::from_millis(400) {
             last_ping = Instant::now();
             let _ = session.send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes()).await;
         }
 
-        if last_feedback.elapsed() >= Duration::from_millis(200) {
+        if last_feedback.elapsed() >= Duration::from_millis(100) {
             last_feedback = Instant::now();
             let report = telemetry.build_report(acked_frame_id, pending_pli);
             current_rx_kbps = report.rx_bitrate_kbps;
@@ -698,6 +726,8 @@ async fn main() -> Result<()> {
                 grad_us = report.delay_gradient_us,
                 rx_kbps = report.rx_bitrate_kbps,
                 dropped = assembler.dropped_frames,
+                nacks = assembler.total_nacks_sent,
+                nack_ok = assembler.nack_recovered_frames,
                 await_kf = awaiting_keyframe,
                 decoded = decoded_frames,
                 "rx telemetry tick"
@@ -734,7 +764,8 @@ async fn main() -> Result<()> {
             }
         }
 
-        // Batch-drain UDP receive queue: await first packet (4ms max), then drain up to 64 queued shards immediately!
+        // Batch-drain UDP receive queue: await first packet (4ms max), then drain up to 256 queued shards
+        // immediately so post-fluctuation burst deliveries never build up latency in OS UDP buffers!
         let first_pkt =
             match tokio::time::timeout(Duration::from_millis(4), session.recv_packet(&mut rx_buf)).await {
                 Ok(Ok(pkt)) => Some(pkt),
@@ -743,125 +774,18 @@ async fn main() -> Result<()> {
 
         let mut next_pkt = first_pkt;
         let mut drained_count = 0usize;
+        let prev_drops_batch = assembler.dropped_frames;
+        let prev_kf_drops_batch = assembler.dropped_keyframes;
+        let mut ready_batch: Vec<ReassembledFrame> = Vec::new();
+
         while let Some((hdr, body)) = next_pkt {
             last_rx_packet_at = Instant::now();
             telemetry.observe_packet(hdr.seq, hdr.timestamp_us, body.len());
             match hdr.kind {
                 PacketKind::VideoShard => {
                     if let Ok((sh, payload)) = VideoShardHeader::decode(&body) {
-                        let prev_drops = assembler.dropped_frames;
                         if let Ok(Some(frame)) = assembler.push_shard(&sh, payload) {
-                            acked_frame_id = frame.frame_id;
-                            let is_kf = (frame.frame_flags & frame_flags::KEYFRAME) != 0;
-                            if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
-                                cursor_separated_frames += 1;
-                            }
-                            // If a prior frame was lost, wait cleanly for the fast-recovered IDR (bounded to 1.8s so it never freezes!)
-                            if awaiting_keyframe {
-                                let timed_out = awaiting_keyframe_since
-                                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(1800));
-                                if is_kf || timed_out {
-                                    decoder.flush();
-                                    awaiting_keyframe = false;
-                                    awaiting_keyframe_since = None;
-                                } else {
-                                    next_pkt = if drained_count < 64 {
-                                        drained_count += 1;
-                                        session.try_recv_packet(&mut rx_buf)
-                                    } else {
-                                        None
-                                    };
-                                    continue;
-                                }
-                            }
-                            // Live mid-session resolution switch (e.g. remote host toggled UU 超级屏 or changed monitor mode!):
-                            // seamlessly rebuild MF hardware decoder at the new resolution with zero disconnect!
-                            if frame.width >= 64
-                                && frame.height >= 64
-                                && (frame.width != stream_w || frame.height != stream_h)
-                            {
-                                tracing::info!(
-                                    old_w = stream_w,
-                                    old_h = stream_h,
-                                    new_w = frame.width,
-                                    new_h = frame.height,
-                                    "Remote host resolution changed mid-session; rebuilding hardware decoder live"
-                                );
-                                if let Ok(rebuilt) = MfHardwareDecoder::new(
-                                    viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
-                                    neg.preferred_codec,
-                                    u32::from(frame.width),
-                                    u32::from(frame.height),
-                                ) {
-                                    decoder = rebuilt;
-                                    stream_w = frame.width;
-                                    stream_h = frame.height;
-                                    consecutive_decode_errors = 0;
-                                    if let Some(v) = viewer.as_mut() {
-                                        v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
-                                    }
-                                }
-                            }
-                            let dec_t0 = Instant::now();
-                            match decoder.decode(&frame.bytes) {
-                                Ok(nv12_frames) => {
-                                    consecutive_decode_errors = 0;
-                                    let dec_us = dec_t0.elapsed().as_micros() as u64;
-                                    for nv12 in nv12_frames {
-                                        decoded_frames += 1;
-                                        window_frames_in_period += 1;
-                                        last_video_frame_at = Instant::now();
-                                        total_decode_us += dec_us;
-                                        let e2e = now_us().saturating_sub(frame.capture_ts_us);
-                                        if e2e < 2_000_000 {
-                                            total_e2e_us += e2e;
-                                        }
-                                        if let Some(v) = viewer.as_mut() {
-                                            if let Err(err) = v.present_nv12(&nv12) {
-                                                tracing::warn!(%err, width = nv12.width, height = nv12.height, "present_nv12 frame error");
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
-                                    tracing::warn!(%err, frame_id = frame.frame_id, bytes = frame.bytes.len(), is_kf, consecutive_decode_errors, "decoder.decode error");
-                                    if consecutive_decode_errors >= 3 {
-                                        if let Ok(rebuilt) = MfHardwareDecoder::new(
-                                            viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
-                                            neg.preferred_codec,
-                                            u32::from(stream_w),
-                                            u32::from(stream_h),
-                                        ) {
-                                            decoder = rebuilt;
-                                            consecutive_decode_errors = 0;
-                                            pending_pli = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if assembler.dropped_frames > prev_drops {
-                            pending_pli = true;
-                            if assembler.dropped_frames - prev_drops >= 2 {
-                                awaiting_keyframe = true;
-                                awaiting_keyframe_since.get_or_insert_with(Instant::now);
-                            }
-                            // Instant <1 RTT PLI recovery instead of waiting 200ms–2000ms!
-                            if last_pli_sent.elapsed() >= Duration::from_millis(220) {
-                                last_pli_sent = Instant::now();
-                                let rc = ControlReconfig {
-                                    target_bitrate_kbps: 0,
-                                    target_fps: 0,
-                                    force_keyframe: true,
-                                    request_cursor_shape: false,
-                                    monitor_index: 0xFF,
-                                    host_mute_mode: 0,
-                                };
-                                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
-                                rc.encode(&mut pli_buf);
-                                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
-                            }
+                            ready_batch.push(frame);
                         }
                     }
                 }
@@ -929,17 +853,151 @@ async fn main() -> Result<()> {
                         let rtt = now_us().saturating_sub(sent);
                         if rtt < 5_000_000 {
                             telemetry.last_rtt_us = rtt as u32;
+                            assembler.set_rtt_ms((rtt / 1000).max(4) as u32);
                         }
                     }
                 }
                 _ => {}
             }
 
-            if drained_count < 64 {
+            if drained_count < 256 {
                 drained_count += 1;
                 next_pkt = session.try_recv_packet(&mut rx_buf);
             } else {
                 next_pkt = None;
+            }
+        }
+
+        // 1. Emit selective 1-RTT NACK requests for any gapped/stalled partial frames before evicting!
+        let now_tick = Instant::now();
+        let nacks = assembler.poll_nacks(now_tick);
+        for nack in nacks {
+            let mut nbuf = Vec::with_capacity(6 + nack.missing_shards.len() * 2);
+            nack.encode(&mut nbuf);
+            let _ = session.send_packet(PacketKind::Nack, 0, &nbuf).await;
+        }
+
+        // 2. Evict only genuinely expired partial frames and drain newly unblocked ordered frames!
+        ready_batch.extend(assembler.drain_ready(now_tick));
+
+        // 3. If a frame genuinely expired even after FEC + NACK, trigger immediate compact PLI!
+        let batch_has_kf = ready_batch
+            .iter()
+            .any(|f| (f.frame_flags & frame_flags::KEYFRAME) != 0);
+        if assembler.dropped_frames > prev_drops_batch && !batch_has_kf {
+            let new_drops = assembler.dropped_frames - prev_drops_batch;
+            let new_kf_drops = assembler.dropped_keyframes - prev_kf_drops_batch;
+            pending_pli = true;
+            if new_kf_drops > 0 || new_drops >= 3 {
+                awaiting_keyframe = true;
+                awaiting_keyframe_since.get_or_insert_with(Instant::now);
+            }
+            if last_pli_sent.elapsed() >= Duration::from_millis(180) {
+                last_pli_sent = Instant::now();
+                let rc = ControlReconfig {
+                    target_bitrate_kbps: 0,
+                    target_fps: 0,
+                    force_keyframe: true,
+                    request_cursor_shape: false,
+                    monitor_index: 0xFF,
+                    host_mute_mode: 0,
+                };
+                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                rc.encode(&mut pli_buf);
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
+            }
+        }
+
+        // 4. Decode & present all ready frames in strict frame order
+        let batch_len = ready_batch.len();
+        for (batch_idx, frame) in ready_batch.into_iter().enumerate() {
+            acked_frame_id = frame.frame_id;
+            let is_kf = (frame.frame_flags & frame_flags::KEYFRAME) != 0;
+            if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
+                cursor_separated_frames += 1;
+            }
+            if awaiting_keyframe {
+                let timed_out = awaiting_keyframe_since
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(750));
+                if is_kf || timed_out {
+                    decoder.flush();
+                    awaiting_keyframe = false;
+                    awaiting_keyframe_since = None;
+                } else {
+                    continue;
+                }
+            }
+            // Live mid-session resolution switch (e.g. remote host toggled virtual screen or adaptive scale):
+            if frame.width >= 64
+                && frame.height >= 64
+                && (frame.width != stream_w || frame.height != stream_h)
+            {
+                tracing::info!(
+                    old_w = stream_w,
+                    old_h = stream_h,
+                    new_w = frame.width,
+                    new_h = frame.height,
+                    "Remote host resolution changed mid-session; rebuilding hardware decoder live"
+                );
+                if let Ok(rebuilt) = MfHardwareDecoder::new(
+                    viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                    neg.preferred_codec,
+                    u32::from(frame.width),
+                    u32::from(frame.height),
+                ) {
+                    decoder = rebuilt;
+                    stream_w = frame.width;
+                    stream_h = frame.height;
+                    consecutive_decode_errors = 0;
+                    if let Some(v) = viewer.as_mut() {
+                        v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
+                    }
+                }
+            }
+            let dec_t0 = Instant::now();
+            match decoder.decode(&frame.bytes) {
+                Ok(nv12_frames) => {
+                    consecutive_decode_errors = 0;
+                    let dec_us = dec_t0.elapsed().as_micros() as u64;
+                    let is_latest_in_burst = batch_idx + 1 == batch_len;
+                    for nv12 in nv12_frames {
+                        decoded_frames += 1;
+                        window_frames_in_period += 1;
+                        last_video_frame_at = Instant::now();
+                        total_decode_us += dec_us;
+                        let e2e = now_us().saturating_sub(frame.capture_ts_us);
+                        if e2e < 2_000_000 {
+                            total_e2e_us += e2e;
+                        }
+                        // If a burst delivered multiple frames at once, decode all (keeping HEVC references intact)
+                        // and present the freshest frame immediately so we never display stale queued frames!
+                        if is_latest_in_burst || batch_len <= 2 {
+                            if let Some(v) = viewer.as_mut() {
+                                if let Err(err) = v.present_nv12(&nv12) {
+                                    tracing::warn!(%err, width = nv12.width, height = nv12.height, "present_nv12 frame error");
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
+                    tracing::warn!(%err, frame_id = frame.frame_id, bytes = frame.bytes.len(), is_kf, consecutive_decode_errors, "decoder.decode error");
+                    if consecutive_decode_errors >= 2 {
+                        pending_pli = true;
+                        if consecutive_decode_errors >= 3 {
+                            if let Ok(rebuilt) = MfHardwareDecoder::new(
+                                viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                neg.preferred_codec,
+                                u32::from(stream_w),
+                                u32::from(stream_h),
+                            ) {
+                                decoder = rebuilt;
+                                consecutive_decode_errors = 0;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -974,6 +1032,8 @@ async fn main() -> Result<()> {
         println!("CURSOR_SHAPES_RX={cursor_shapes_received}");
         println!("CURSOR_STATES_RX={cursor_states_received}");
         println!("FEC_RECOVERED_SHARDS={}", assembler.total_recovered_shards);
+        println!("NACK_SENT={}", assembler.total_nacks_sent);
+        println!("NACK_RECOVERED_FRAMES={}", assembler.nack_recovered_frames);
         println!("DROPPED_FRAMES={}", assembler.dropped_frames);
         println!("LIVE_RECONFIG_SENT={mid_bench_reconfig_sent}");
     }

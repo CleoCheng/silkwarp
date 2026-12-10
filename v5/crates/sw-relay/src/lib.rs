@@ -92,7 +92,7 @@ pub async fn run_relay_loop(
         };
         let pkt = &rx_buf[..n];
 
-        // Hot path: zero-allocation encrypted packet forwarding!
+        // Hot path: zero-allocation encrypted packet forwarding with NAT port-rebinding resilience!
         if let Some((route_token, _)) = parse_relay_forward(pkt) {
             if let Some(route) = routes.get_mut(&route_token) {
                 route.last_active = Instant::now();
@@ -100,6 +100,17 @@ pub async fn run_relay_loop(
                     Some(route.client_addr)
                 } else if src == route.client_addr {
                     Some(route.host_addr)
+                } else if route.client_addr.ip() != route.host_addr.ip()
+                    && src.ip() == route.client_addr.ip()
+                {
+                    // Seamless NAT port rebinding (Wi-Fi / cellular NAT refresh): migrate client port in 0ms!
+                    route.client_addr = src;
+                    Some(route.host_addr)
+                } else if route.client_addr.ip() != route.host_addr.ip()
+                    && src.ip() == route.host_addr.ip()
+                {
+                    route.host_addr = src;
+                    Some(route.client_addr)
                 } else {
                     None
                 };

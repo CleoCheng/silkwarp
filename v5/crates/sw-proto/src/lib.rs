@@ -67,6 +67,8 @@ pub enum PacketKind {
     HandshakeHello = 1,
     HandshakeAck = 2,
     VideoShard = 10,
+    /// Selective shard retransmission request (Client -> Host) for 1-RTT packet-loss healing without waiting for an IDR.
+    Nack = 11,
     AudioFrame = 15,
     CursorShape = 20,
     CursorState = 21,
@@ -88,6 +90,7 @@ impl PacketKind {
             1 => Ok(Self::HandshakeHello),
             2 => Ok(Self::HandshakeAck),
             10 => Ok(Self::VideoShard),
+            11 => Ok(Self::Nack),
             15 => Ok(Self::AudioFrame),
             20 => Ok(Self::CursorShape),
             21 => Ok(Self::CursorState),
@@ -675,6 +678,47 @@ impl InputEvent {
     }
 }
 
+/// Selective video shard retransmission request (`PacketKind::Nack`, Client -> Host).
+/// Allows 1-RTT recovery of lost shards on fluctuating links without forcing a massive IDR keyframe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NackPacket {
+    pub frame_id: u32,
+    pub missing_shards: Vec<u16>,
+}
+
+impl NackPacket {
+    pub const MAX_SHARDS_PER_PACKET: usize = 48;
+
+    pub fn encode(&self, out: &mut Vec<u8>) {
+        let count = self.missing_shards.len().min(Self::MAX_SHARDS_PER_PACKET);
+        out.extend_from_slice(&self.frame_id.to_le_bytes());
+        out.extend_from_slice(&(count as u16).to_le_bytes());
+        for &idx in self.missing_shards.iter().take(count) {
+            out.extend_from_slice(&idx.to_le_bytes());
+        }
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
+        if buf.len() < 6 {
+            return Err(ProtoError::TooShort(buf.len()));
+        }
+        let frame_id = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let count = usize::from(u16::from_le_bytes([buf[4], buf[5]]));
+        if count == 0 || count > Self::MAX_SHARDS_PER_PACKET || buf.len() < 6 + count * 2 {
+            return Err(ProtoError::Corrupted("invalid NACK shard list"));
+        }
+        let mut missing_shards = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = 6 + i * 2;
+            missing_shards.push(u16::from_le_bytes([buf[off], buf[off + 1]]));
+        }
+        Ok(Self {
+            frame_id,
+            missing_shards,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -771,6 +815,14 @@ mod tests {
         buf.clear();
         clip.encode(&mut buf);
         assert_eq!(ClipboardTextPacket::decode(&buf).unwrap(), clip);
+
+        let nack = NackPacket {
+            frame_id: 4096,
+            missing_shards: vec![2, 5, 19, 20],
+        };
+        buf.clear();
+        nack.encode(&mut buf);
+        assert_eq!(NackPacket::decode(&buf).unwrap(), nack);
 
         let fb = FeedbackReport {
             acked_frame_id: 998,

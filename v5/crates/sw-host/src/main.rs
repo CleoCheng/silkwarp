@@ -18,12 +18,12 @@ use sw_audio_win::{get_host_master_mute, set_host_master_mute, WasapiLoopbackCap
 use sw_capture_win::DxgiCapture;
 use sw_codec_win::MfHardwareEncoder;
 use sw_proto::{
-    abr::{AbrConfig, AbrController},
+    abr::{AbrConfig, AbrController, CongestionState},
     cursor::CursorShapeCache,
     frame_flags,
     relay::{hash_auth_secret, hash_host_id, RelayMessage},
     ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, FeedbackReport,
-    InputEvent, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
+    InputEvent, NackPacket, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
     accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us, HostRelayConfig,
@@ -783,21 +783,22 @@ async fn main() -> Result<()> {
             }
         };
 
-        // Strictly respect the negotiated bitrate ceiling (never blindly ramp to 60 Mbps on idle desktop!)
+        // Strictly respect the negotiated bitrate ceiling, while allowing ABR to dip down to 800 kbps
+        // during severe Wi-Fi/ISP fluctuations so video stays smooth instead of saturating queues & freezing!
         let ceiling_kbps = if session.route_mode() == sw_transport::RouteMode::PublicRelay {
-            neg.target_bitrate_kbps.clamp(2_500, 25_000)
+            neg.target_bitrate_kbps.clamp(1_500, 25_000)
         } else {
-            neg.target_bitrate_kbps.clamp(2_500, 45_000)
+            neg.target_bitrate_kbps.clamp(1_500, 45_000)
         };
         let mut abr = AbrController::new(AbrConfig {
-            min_bitrate_kbps: 2_500,
+            min_bitrate_kbps: 800,
             max_bitrate_kbps: ceiling_kbps,
             initial_bitrate_kbps: ceiling_kbps,
             ..Default::default()
         });
         if session.route_mode() == sw_transport::RouteMode::PublicRelay {
-            // Keep >=12% striped XOR FEC floor on public relay so single/double packet jitter recovers in 0ms!
-            abr.set_baseline_fec_permille(120);
+            // Keep >=14% striped XOR FEC floor on public relay so single/double packet jitter recovers in 0ms!
+            abr.set_baseline_fec_permille(140);
         }
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
@@ -808,6 +809,13 @@ async fn main() -> Result<()> {
             loop {
                 match tokio::time::timeout(Duration::from_secs(10), rx_session.recv_packet(&mut buf)).await {
                     Ok(Ok((hdr, body))) => match hdr.kind {
+                        PacketKind::Nack => {
+                            // Selective 1-RTT shard retransmission IMMEDIATELY on rx_task (<0.1ms!) so
+                            // lost shards heal before the client ever needs to freeze waiting for a giant IDR!
+                            if let Ok(nack) = NackPacket::decode(&body) {
+                                let _ = rx_session.retransmit_nack(&nack).await;
+                            }
+                        }
                         PacketKind::FeedbackReport => {
                             if let Ok(fb) = FeedbackReport::decode(&body) {
                                 let _ = ctrl_tx.try_send(HostControlMsg::Feedback(fb));
@@ -974,6 +982,19 @@ async fn main() -> Result<()> {
                         }
                         if rc.force_keyframe {
                             next_force_idr = true;
+                            // When a PLI arrives mid-stream (not initial startup) without an explicit user bitrate change,
+                            // gently pre-trim bitrate & raise FEC so the recovery IDR stays compact and arrives cleanly!
+                            if rc.target_bitrate_kbps == 0
+                                && !rc.request_cursor_shape
+                                && frame_id > 15
+                                && (abr.state() == CongestionState::Overusing
+                                    || last_idr_at.elapsed() < Duration::from_secs(4))
+                            {
+                                let d = abr.on_pli_loss_hint();
+                                if d.should_reconfigure_encoder {
+                                    let _ = encoder.set_bitrate_kbps(d.target_bitrate_kbps);
+                                }
+                            }
                         }
                         if rc.request_cursor_shape {
                             if last_cursor_shape_payload.is_none() {
@@ -1212,11 +1233,18 @@ async fn main() -> Result<()> {
                     let mut frame_fec = abr.fec_ratio_permille();
                     if pkt.is_keyframe {
                         flags |= frame_flags::KEYFRAME;
-                        // Balanced 16–20% FEC on IDR keyframes: strong recovery without bloating burst size!
-                        frame_fec = frame_fec.clamp(160, 200);
+                        // Strong IDR protection (20–35% FEC) + ABR-paced transmission keeps recovery keyframes unbroken!
+                        let idr_floor = if abr.state() == CongestionState::Overusing
+                            || session.route_mode() == sw_transport::RouteMode::PublicRelay
+                        {
+                            240
+                        } else {
+                            180
+                        };
+                        frame_fec = frame_fec.max(idr_floor).min(350);
                     }
                     let _ = session
-                        .send_video_frame(
+                        .send_video_frame_paced(
                             frame_id,
                             encoder.codec,
                             flags,
@@ -1225,6 +1253,7 @@ async fn main() -> Result<()> {
                             capture_ts,
                             &pkt.bytes,
                             frame_fec,
+                            abr.current_bitrate_kbps(),
                         )
                         .await;
                     frame_id = frame_id.wrapping_add(1);
