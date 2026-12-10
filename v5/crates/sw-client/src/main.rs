@@ -22,7 +22,10 @@ use sw_proto::{
     RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
 use sw_render_win::{HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent};
-use sw_transport::{clipboard::ClipboardSync, connect_client_smart, now_us, ReceiverTelemetry};
+use sw_transport::{
+    clipboard::ClipboardSync, connect_client_smart, now_us, resolve_ipv4_endpoints,
+    ReceiverTelemetry,
+};
 use tokio::net::lookup_host;
 
 #[derive(Parser, Debug)]
@@ -61,13 +64,32 @@ struct Args {
 }
 
 #[cfg(windows)]
-fn enable_high_res_timer() {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(uperiod: u32) -> u32;
+struct HighResTimerGuard;
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
     }
-    unsafe {
-        let _ = timeBeginPeriod(1);
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
     }
 }
 
@@ -76,7 +98,7 @@ fn enable_high_res_timer() {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     #[cfg(windows)]
-    enable_high_res_timer();
+    let _timer_guard = HighResTimerGuard::acquire();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -316,6 +338,9 @@ async fn main() -> Result<()> {
     let mut total_e2e_us: u64 = 0;
     let mut mid_bench_reconfig_sent = false;
     let mut current_rx_kbps: u32 = 0;
+    let mut input_buf: Vec<u8> = Vec::with_capacity(16);
+    let mut nack_buf: Vec<u8> = Vec::with_capacity(64);
+    let mut fb_buf: Vec<u8> = Vec::with_capacity(32);
 
     loop {
         if args.bench_seconds > 0 {
@@ -452,13 +477,13 @@ async fn main() -> Result<()> {
                     ViewerEvent::Input(inp) => {
                         // Flush latest cursor position right before any click/wheel/key so clicks hit exact pixel!
                         if let Some(mv) = latest_mouse_move.take() {
-                            let mut mbuf = Vec::with_capacity(8);
-                            mv.encode(&mut mbuf);
-                            let _ = session.send_packet(PacketKind::InputEvent, 0, &mbuf).await;
+                            input_buf.clear();
+                            mv.encode(&mut input_buf);
+                            let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                         }
-                        let mut buf = Vec::with_capacity(8);
-                        inp.encode(&mut buf);
-                        let _ = session.send_packet(PacketKind::InputEvent, 0, &buf).await;
+                        input_buf.clear();
+                        inp.encode(&mut input_buf);
+                        let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                     }
                     ViewerEvent::LiveBitrateKbps(kbps) => {
                         active_bitrate_kbps = kbps;
@@ -519,9 +544,9 @@ async fn main() -> Result<()> {
                 }
             }
             if let Some(mv) = latest_mouse_move.take() {
-                let mut mbuf = Vec::with_capacity(8);
-                mv.encode(&mut mbuf);
-                let _ = session.send_packet(PacketKind::InputEvent, 0, &mbuf).await;
+                input_buf.clear();
+                mv.encode(&mut input_buf);
+                let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
             }
             if hud_needs_refresh {
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
@@ -640,8 +665,10 @@ async fn main() -> Result<()> {
                     v.set_title("SilkWarp v5 | 网络波动，后台自动重连中...");
                 }
                 let (rtx, rrx) = std::sync::mpsc::channel();
-                let d_addrs = direct_addrs.clone();
-                let r_addrs = relay_addrs.clone();
+                let raw_direct: Vec<String> = args.connect.iter().cloned().collect();
+                let raw_relays = args.relay.clone();
+                let d_addrs_fallback = direct_addrs.clone();
+                let r_addrs_fallback = relay_addrs.clone();
                 let hid = args.host_id.trim().to_string();
                 let sec = effective_secret.trim().to_string();
                 let f_relay = args.force_relay;
@@ -653,19 +680,35 @@ async fn main() -> Result<()> {
                         .build()
                         .map_err(anyhow::Error::from)
                         .and_then(|rt| {
-                            rt.block_on(connect_client_smart(
-                                &d_addrs,
-                                &r_addrs,
-                                &hid,
-                                &sec,
-                                f_relay,
-                                codec,
-                                2560,
-                                1440,
-                                fps_arg,
-                                br_arg,
-                                Duration::from_millis(2800),
-                            ))
+                            rt.block_on(async move {
+                                // Re-resolve DDNS hostnames dynamically on reconnect (falling back to cached IPs).
+                                let fresh_direct = resolve_ipv4_endpoints(&raw_direct).await;
+                                let fresh_relays = resolve_ipv4_endpoints(&raw_relays).await;
+                                let d_addrs = if fresh_direct.is_empty() {
+                                    d_addrs_fallback
+                                } else {
+                                    fresh_direct
+                                };
+                                let r_addrs = if fresh_relays.is_empty() {
+                                    r_addrs_fallback
+                                } else {
+                                    fresh_relays
+                                };
+                                connect_client_smart(
+                                    &d_addrs,
+                                    &r_addrs,
+                                    &hid,
+                                    &sec,
+                                    f_relay,
+                                    codec,
+                                    2560,
+                                    1440,
+                                    fps_arg,
+                                    br_arg,
+                                    Duration::from_millis(2800),
+                                )
+                                .await
+                            })
                         });
                     let _ = rtx.send(res);
                 });
@@ -746,9 +789,9 @@ async fn main() -> Result<()> {
                 decoded = decoded_frames,
                 "rx telemetry tick"
             );
-            let mut buf = Vec::new();
-            report.encode(&mut buf);
-            let _ = session.send_packet(PacketKind::FeedbackReport, 0, &buf).await;
+            fb_buf.clear();
+            report.encode(&mut fb_buf);
+            let _ = session.send_packet(PacketKind::FeedbackReport, 0, &fb_buf).await;
         }
 
         if let Some(v) = viewer.as_mut() {
@@ -886,9 +929,9 @@ async fn main() -> Result<()> {
         let now_tick = Instant::now();
         let nacks = assembler.poll_nacks(now_tick);
         for nack in nacks {
-            let mut nbuf = Vec::with_capacity(6 + nack.missing_shards.len() * 2);
-            nack.encode(&mut nbuf);
-            let _ = session.send_packet(PacketKind::Nack, 0, &nbuf).await;
+            nack_buf.clear();
+            nack.encode(&mut nack_buf);
+            let _ = session.send_packet(PacketKind::Nack, 0, &nack_buf).await;
         }
 
         // 2. Evict only genuinely expired partial frames and drain newly unblocked ordered frames!

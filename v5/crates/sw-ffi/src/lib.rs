@@ -193,29 +193,102 @@ fn start_session_pump(
     let ud = SendUserData::from_ptr(user_data);
 
     client.rt.spawn(async move {
+        // Request an immediate IDR + active cursor bitmap upon connection (mirrors sw-client).
+        {
+            let init_rc = ControlReconfig {
+                target_bitrate_kbps: 0,
+                target_fps: 0,
+                force_keyframe: true,
+                request_cursor_shape: true,
+                monitor_index: 0xFF,
+                host_mute_mode: 0,
+            };
+            let mut init_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+            init_rc.encode(&mut init_buf);
+            let _ = session
+                .send_packet(PacketKind::ControlReconfig, 0, &init_buf)
+                .await;
+        }
+
         let mut assembler = FecFrameAssembler::new(12);
         let mut telemetry = ReceiverTelemetry::new();
         let mut buf = vec![0u8; 65536];
         let mut last_fb = Instant::now();
         let mut last_ping = Instant::now();
         let mut last_pli = Instant::now() - Duration::from_secs(1);
+        let mut last_video_frame_at = Instant::now();
+        let mut decoded_frames: u64 = 0;
         let mut acked_frame_id = 0u32;
         let mut pending_pli = false;
 
         while !stop.load(Ordering::Relaxed) {
+            // Coalesce high-frequency pointer/touch moves while flushing immediately before clicks/keys!
+            let mut latest_mouse_move: Option<Vec<u8>> = None;
+            let mut latest_touch_move: Option<(u8, Vec<u8>)> = None;
+            let mut want_disconnect = false;
             while let Ok(cmd) = rx.try_recv() {
                 match cmd {
                     OutboundCmd::Packet { kind, payload } => {
+                        if kind == PacketKind::InputEvent && payload.first() == Some(&1) {
+                            latest_mouse_move = Some(payload);
+                            continue;
+                        }
+                        if kind == PacketKind::TouchEvent && payload.len() >= 2 && payload[1] == TouchPhase::Move as u8 {
+                            let pid = payload[0];
+                            if let Some((prev_pid, prev_payload)) = latest_touch_move.take() {
+                                if prev_pid != pid {
+                                    let _ = session.send_packet(PacketKind::TouchEvent, 0, &prev_payload).await;
+                                }
+                            }
+                            latest_touch_move = Some((pid, payload));
+                            continue;
+                        }
+                        if let Some(mv) = latest_mouse_move.take() {
+                            let _ = session.send_packet(PacketKind::InputEvent, 0, &mv).await;
+                        }
+                        if let Some((_, tmv)) = latest_touch_move.take() {
+                            let _ = session.send_packet(PacketKind::TouchEvent, 0, &tmv).await;
+                        }
                         let _ = session.send_packet(kind, 0, &payload).await;
                     }
                     OutboundCmd::Disconnect => {
-                        stop.store(true, Ordering::Relaxed);
+                        want_disconnect = true;
                         break;
                     }
                 }
             }
+            if want_disconnect {
+                let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            if let Some(mv) = latest_mouse_move.take() {
+                let _ = session.send_packet(PacketKind::InputEvent, 0, &mv).await;
+            }
+            if let Some((_, tmv)) = latest_touch_move.take() {
+                let _ = session.send_packet(PacketKind::TouchEvent, 0, &tmv).await;
+            }
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+
+            // Video-stall watchdog for mobile & macOS clients: recover frozen stream in <0.7s!
+            if decoded_frames > 0
+                && last_video_frame_at.elapsed() >= Duration::from_millis(650)
+                && last_pli.elapsed() >= Duration::from_millis(320)
+            {
+                last_pli = Instant::now();
+                let rc = ControlReconfig {
+                    target_bitrate_kbps: 0,
+                    target_fps: 0,
+                    force_keyframe: true,
+                    request_cursor_shape: false,
+                    monitor_index: 0xFF,
+                    host_mute_mode: 0,
+                };
+                let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                rc.encode(&mut pli_buf);
+                let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
             }
 
             if last_ping.elapsed() >= Duration::from_millis(400) {
@@ -376,6 +449,8 @@ fn start_session_pump(
 
             for frame in ready_batch {
                 acked_frame_id = frame.frame_id;
+                decoded_frames += 1;
+                last_video_frame_at = Instant::now();
                 stats.video_frames.fetch_add(1, Ordering::Relaxed);
                 stats.fec_recovered_shards.store(assembler.total_recovered_shards, Ordering::Relaxed);
                 stats.dropped_frames.store(assembler.dropped_frames, Ordering::Relaxed);
@@ -542,10 +617,12 @@ pub unsafe extern "C" fn sw_client_disconnect(handle: *mut SwClientHandle) {
         return;
     }
     let client = &mut *handle;
-    client.stop_flag.store(true, Ordering::Relaxed);
     if let Some(tx) = client.cmd_tx.take() {
+        // Let the pump task transmit PacketKind::Disconnect before exiting so the host frees the session in <50ms!
         let _ = tx.send(OutboundCmd::Disconnect);
+        std::thread::sleep(Duration::from_millis(15));
     }
+    client.stop_flag.store(true, Ordering::Relaxed);
     client.stats.connected.store(false, Ordering::Relaxed);
 }
 

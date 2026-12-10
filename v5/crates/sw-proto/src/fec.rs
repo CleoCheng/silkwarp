@@ -12,6 +12,23 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 pub const MAX_PARITY_SHARDS: u16 = 64;
+const MAX_FRAME_REASSEMBLY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Fast word-aligned XOR (`dst ^= src`) that LLVM auto-vectorizes cleanly to SSE2/AVX2/NEON.
+#[inline]
+fn xor_slice_in_place(dst: &mut [u8], src: &[u8]) {
+    let n = dst.len().min(src.len());
+    let (dst_chunks, dst_rem) = dst[..n].as_chunks_mut::<8>();
+    let (src_chunks, src_rem) = src[..n].as_chunks::<8>();
+    for (d, s) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
+        let dv = u64::from_ne_bytes(*d);
+        let sv = u64::from_ne_bytes(*s);
+        *d = (dv ^ sv).to_ne_bytes();
+    }
+    for (d, s) in dst_rem.iter_mut().zip(src_rem.iter()) {
+        *d ^= *s;
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct EncodedShard {
@@ -63,8 +80,22 @@ pub fn encode_frame_shards(
         data_payloads.push(buf);
     }
 
+    let mut parity_payloads: Vec<Vec<u8>> = Vec::with_capacity(usize::from(parity_count));
+    if parity_count > 0 {
+        let p_usize = usize::from(parity_count);
+        for lane in 0..p_usize {
+            let mut parity = vec![0u8; shard_len];
+            let mut idx = lane;
+            while idx < data_payloads.len() {
+                xor_slice_in_place(&mut parity, &data_payloads[idx]);
+                idx += p_usize;
+            }
+            parity_payloads.push(parity);
+        }
+    }
+
     let mut out = Vec::with_capacity(usize::from(data_count) + usize::from(parity_count));
-    for (idx, payload) in data_payloads.iter().enumerate() {
+    for (idx, payload) in data_payloads.into_iter().enumerate() {
         out.push(EncodedShard {
             header: VideoShardHeader {
                 frame_id,
@@ -78,37 +109,26 @@ pub fn encode_frame_shards(
                 original_frame_len: frame_bytes.len() as u32,
                 capture_ts_us,
             },
-            payload: payload.clone(),
+            payload,
         });
     }
 
-    if parity_count > 0 {
-        let p_usize = usize::from(parity_count);
-        for lane in 0..p_usize {
-            let mut parity = vec![0u8; shard_len];
-            let mut idx = lane;
-            while idx < data_payloads.len() {
-                for (dst, src) in parity.iter_mut().zip(data_payloads[idx].iter()) {
-                    *dst ^= *src;
-                }
-                idx += p_usize;
-            }
-            out.push(EncodedShard {
-                header: VideoShardHeader {
-                    frame_id,
-                    shard_idx: data_count + lane as u16,
-                    data_shards: data_count,
-                    parity_shards: parity_count,
-                    codec,
-                    frame_flags: frame_flags | crate::frame_flags::IS_PARITY_SHARD,
-                    width,
-                    height,
-                    original_frame_len: frame_bytes.len() as u32,
-                    capture_ts_us,
-                },
-                payload: parity,
-            });
-        }
+    for (lane, parity) in parity_payloads.into_iter().enumerate() {
+        out.push(EncodedShard {
+            header: VideoShardHeader {
+                frame_id,
+                shard_idx: data_count + lane as u16,
+                data_shards: data_count,
+                parity_shards: parity_count,
+                codec,
+                frame_flags: frame_flags | crate::frame_flags::IS_PARITY_SHARD,
+                width,
+                height,
+                original_frame_len: frame_bytes.len() as u32,
+                capture_ts_us,
+            },
+            payload: parity,
+        });
     }
 
     out
@@ -136,7 +156,10 @@ struct PartialFrame {
     data_shards: u16,
     parity_shards: u16,
     shard_len: usize,
-    received_data: Vec<Option<Vec<u8>>>,
+    /// Single contiguous frame buffer (`data_shards * shard_len`) so receiving shards
+    /// avoids `K` per-shard heap allocations and `finalize()` is zero-copy!
+    data_buf: Vec<u8>,
+    data_present: Vec<bool>,
     received_parity: Vec<Option<Vec<u8>>>,
     data_count_present: u16,
     recovered_shards: u16,
@@ -149,18 +172,24 @@ struct PartialFrame {
 }
 
 impl PartialFrame {
-    fn new(hdr: &VideoShardHeader, shard_len: usize, now: Instant) -> Self {
-        Self {
+    fn new(hdr: &VideoShardHeader, shard_len: usize, now: Instant) -> Result<Self, ProtoError> {
+        let k = usize::from(hdr.data_shards);
+        let total_bytes = k
+            .checked_mul(shard_len)
+            .filter(|&n| n <= MAX_FRAME_REASSEMBLY_BYTES)
+            .ok_or(ProtoError::Corrupted("frame reassembly buffer exceeds limit"))?;
+        Ok(Self {
             codec: hdr.codec,
             frame_flags: hdr.frame_flags & !crate::frame_flags::IS_PARITY_SHARD,
             width: hdr.width,
             height: hdr.height,
-            original_frame_len: hdr.original_frame_len as usize,
+            original_frame_len: (hdr.original_frame_len as usize).min(total_bytes),
             capture_ts_us: hdr.capture_ts_us,
             data_shards: hdr.data_shards,
             parity_shards: hdr.parity_shards,
             shard_len,
-            received_data: vec![None; usize::from(hdr.data_shards)],
+            data_buf: vec![0u8; total_bytes],
+            data_present: vec![false; k],
             received_parity: vec![None; usize::from(hdr.parity_shards)],
             data_count_present: 0,
             recovered_shards: 0,
@@ -170,7 +199,7 @@ impl PartialFrame {
             first_gap_at: None,
             last_nack_at: None,
             nack_rounds: 0,
-        }
+        })
     }
 
     fn insert(&mut self, hdr: &VideoShardHeader, payload: &[u8], now: Instant) -> Result<(), ProtoError> {
@@ -184,8 +213,10 @@ impl PartialFrame {
         let idx = usize::from(hdr.shard_idx);
         let k = usize::from(self.data_shards);
         if idx < k {
-            if self.received_data[idx].is_none() {
-                self.received_data[idx] = Some(payload.to_vec());
+            if !self.data_present[idx] {
+                let start = idx * self.shard_len;
+                self.data_buf[start..start + self.shard_len].copy_from_slice(payload);
+                self.data_present[idx] = true;
                 self.data_count_present += 1;
             }
         } else {
@@ -220,8 +251,8 @@ impl PartialFrame {
             usize::from(self.highest_shard_seen).min(usize::from(self.data_shards))
         };
         let mut missing = Vec::new();
-        for (i, slot) in self.received_data.iter().enumerate().take(limit) {
-            if slot.is_none() {
+        for (i, &present) in self.data_present.iter().enumerate().take(limit) {
+            if !present {
                 missing.push(i as u16);
                 if missing.len() >= NackPacket::MAX_SHARDS_PER_PACKET {
                     break;
@@ -237,6 +268,7 @@ impl PartialFrame {
             return;
         }
         let k = usize::from(self.data_shards);
+        let slen = self.shard_len;
         for lane in 0..p {
             let Some(parity_buf) = self.received_parity[lane].as_ref() else {
                 continue;
@@ -245,7 +277,7 @@ impl PartialFrame {
             let mut missing_count = 0usize;
             let mut i = lane;
             while i < k {
-                if self.received_data[i].is_none() {
+                if !self.data_present[i] {
                     missing_idx = Some(i);
                     missing_count += 1;
                     if missing_count > 1 {
@@ -256,19 +288,23 @@ impl PartialFrame {
             }
             if missing_count == 1 {
                 let target = missing_idx.unwrap();
-                let mut recovered = parity_buf.clone();
+                let target_off = target * slen;
+                self.data_buf[target_off..target_off + slen].copy_from_slice(parity_buf);
                 let mut i = lane;
                 while i < k {
-                    if i != target {
-                        if let Some(existing) = self.received_data[i].as_ref() {
-                            for (dst, src) in recovered.iter_mut().zip(existing.iter()) {
-                                *dst ^= *src;
-                            }
+                    if i != target && self.data_present[i] {
+                        let src_off = i * slen;
+                        if src_off < target_off {
+                            let (left, right) = self.data_buf.split_at_mut(target_off);
+                            xor_slice_in_place(&mut right[..slen], &left[src_off..src_off + slen]);
+                        } else {
+                            let (left, right) = self.data_buf.split_at_mut(src_off);
+                            xor_slice_in_place(&mut left[target_off..target_off + slen], &right[..slen]);
                         }
                     }
                     i += p;
                 }
-                self.received_data[target] = Some(recovered);
+                self.data_present[target] = true;
                 self.data_count_present += 1;
                 self.recovered_shards += 1;
             }
@@ -279,15 +315,8 @@ impl PartialFrame {
         self.data_count_present == self.data_shards
     }
 
-    fn finalize(self, frame_id: u32) -> ReassembledFrame {
-        let mut bytes = Vec::with_capacity(self.original_frame_len);
-        for shard in self.received_data.into_iter().flatten() {
-            let remain = self.original_frame_len.saturating_sub(bytes.len());
-            if remain == 0 {
-                break;
-            }
-            bytes.extend_from_slice(&shard[..remain.min(shard.len())]);
-        }
+    fn finalize(mut self, frame_id: u32) -> ReassembledFrame {
+        self.data_buf.truncate(self.original_frame_len);
         ReassembledFrame {
             frame_id,
             codec: self.codec,
@@ -296,7 +325,7 @@ impl PartialFrame {
             height: self.height,
             capture_ts_us: self.capture_ts_us,
             recovered_shards: self.recovered_shards,
-            bytes,
+            bytes: self.data_buf,
         }
     }
 }
@@ -407,10 +436,13 @@ impl FecFrameAssembler {
         if hdr.frame_id > self.highest_frame_seen {
             self.highest_frame_seen = hdr.frame_id;
         }
-        let entry = self
-            .frames
-            .entry(hdr.frame_id)
-            .or_insert_with(|| PartialFrame::new(hdr, payload.len(), now));
+        let entry = match self.frames.entry(hdr.frame_id) {
+            std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+            std::collections::btree_map::Entry::Vacant(v) => {
+                let pf = PartialFrame::new(hdr, payload.len(), now)?;
+                v.insert(pf)
+            }
+        };
         entry.insert(hdr, payload, now)?;
 
         if entry.is_complete() {

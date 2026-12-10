@@ -12,7 +12,9 @@ mod win_impl {
     use anyhow::{anyhow, Context, Result};
     use std::cell::RefCell;
     use std::sync::mpsc::{self, Receiver, Sender};
-    use sw_codec_win::{create_gpu_texture, upload_nv12_to_texture, DecodedNv12Frame, GpuColorConverter};
+    use sw_codec_win::{
+        create_gpu_texture, upload_nv12_to_texture_cached, DecodedNv12Frame, GpuColorConverter,
+    };
     use sw_proto::{cursor::CursorShape, InputEvent, RemoteSystemAction};
     use windows::{
         core::{w, Interface, HSTRING},
@@ -88,6 +90,45 @@ mod win_impl {
     struct WindowState {
         tx: Sender<ViewerEvent>,
         cursor: NativeCursorManager,
+        video_rect: Option<RECT>,
+    }
+
+    /// Computes an aspect-ratio-preserving centered destination rect (letterbox/pillarbox) inside `(dst_w, dst_h)`.
+    pub(crate) fn compute_aspect_fit_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> RECT {
+        let dw = dst_w.max(1) as f64;
+        let dh = dst_h.max(1) as f64;
+        if src_w == 0 || src_h == 0 {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: dst_w.max(1) as i32,
+                bottom: dst_h.max(1) as i32,
+            };
+        }
+        let sw = src_w as f64;
+        let sh = src_h as f64;
+        let src_ar = sw / sh;
+        let dst_ar = dw / dh;
+        // Within 0.5% aspect difference, fill cleanly to avoid 1px subpixel border slivers.
+        if ((src_ar - dst_ar) / dst_ar).abs() < 0.005 {
+            return RECT {
+                left: 0,
+                top: 0,
+                right: dst_w.max(1) as i32,
+                bottom: dst_h.max(1) as i32,
+            };
+        }
+        let scale = (dw / sw).min(dh / sh);
+        let fit_w = (sw * scale).round().clamp(1.0, dw) as i32;
+        let fit_h = (sh * scale).round().clamp(1.0, dh) as i32;
+        let left = ((dst_w as i32 - fit_w) / 2).max(0);
+        let top = ((dst_h as i32 - fit_h) / 2).max(0);
+        RECT {
+            left,
+            top,
+            right: (left + fit_w).min(dst_w as i32),
+            bottom: (top + fit_h).min(dst_h as i32),
+        }
     }
 
     thread_local! {
@@ -316,10 +357,16 @@ mod win_impl {
     unsafe fn emit_mouse_abs_from_lparam(hwnd: HWND, lparam: LPARAM) {
         let mut rc = RECT::default();
         let _ = GetClientRect(hwnd, &mut rc);
-        let cw = (rc.right - rc.left).max(1) as f32;
-        let ch = (rc.bottom - rc.top).max(1) as f32;
-        let px = (lparam.0 & 0xFFFF) as i16 as f32;
-        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let active_rc = ACTIVE_STATE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|st| st.video_rect)
+                .filter(|r| (r.right - r.left) >= 16 && (r.bottom - r.top) >= 16)
+        }).unwrap_or(rc);
+        let cw = (active_rc.right - active_rc.left).max(1) as f32;
+        let ch = (active_rc.bottom - active_rc.top).max(1) as f32;
+        let px = ((lparam.0 & 0xFFFF) as i16 as f32) - (active_rc.left as f32);
+        let py = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) - (active_rc.top as f32);
         let nx = ((px / cw).clamp(0.0, 1.0) * 65535.0).round() as u16;
         let ny = ((py / ch).clamp(0.0, 1.0) * 65535.0).round() as u16;
         emit_event(ViewerEvent::Input(InputEvent::MouseMoveAbs { x: nx, y: ny }));
@@ -341,6 +388,7 @@ mod win_impl {
         waitable: HANDLE,
         converter: Option<GpuColorConverter>,
         nv12_upload: Option<ID3D11Texture2D>,
+        nv12_staging: Option<ID3D11Texture2D>,
         video_w: u32,
         video_h: u32,
         bb_w: u32,
@@ -408,6 +456,7 @@ mod win_impl {
                 *cell.borrow_mut() = Some(WindowState {
                     tx,
                     cursor: NativeCursorManager::new(),
+                    video_rect: None,
                 });
             });
 
@@ -528,6 +577,7 @@ mod win_impl {
                 waitable,
                 converter: None,
                 nv12_upload: None,
+                nv12_staging: None,
                 video_w: 0,
                 video_h: 0,
                 bb_w: init_w.max(64),
@@ -756,6 +806,10 @@ mod win_impl {
             let client_w = (rc.right - rc.left).max(0) as u32;
             let client_h = (rc.bottom - rc.top).max(0) as u32;
             if client_w >= 64 && client_h >= 64 && (client_w != self.bb_w || client_h != self.bb_h) {
+                // CRITICAL: release cached VideoProcessorOutputViews holding SwapChain backbuffers before ResizeBuffers!
+                if let Some(conv) = &self.converter {
+                    conv.clear_view_cache();
+                }
                 unsafe {
                     if self
                         .swap_chain
@@ -831,17 +885,23 @@ mod win_impl {
                 )?);
             }
 
+            let dst_rect = compute_aspect_fit_rect(frame.width, frame.height, out_w, out_h);
+            ACTIVE_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.video_rect = Some(dst_rect);
+                }
+            });
+
             if let Some(conv) = &self.converter {
                 if let Some(gpu_tex) = &frame.gpu_texture {
-                    // Fast path: zero-copy VideoProcessor blit straight from D3D11VA texture slice!
-                    let direct_res = conv.blit_slice(
+                    // Fast path: zero-copy VideoProcessor blit straight from D3D11VA texture slice with aspect-ratio lock!
+                    let direct_res = conv.blit_slice_rect(
                         gpu_tex,
                         frame.gpu_subresource_index,
                         frame.width,
                         frame.height,
                         &backbuffer,
-                        out_w,
-                        out_h,
+                        dst_rect,
                     );
                     if direct_res.is_err() {
                         // Driver fallback: VRAM-to-VRAM CopySubresourceRegion of the exact slice into NV12 RT texture.
@@ -858,7 +918,7 @@ mod win_impl {
                                     None,
                                 );
                             }
-                            conv.blit_slice(copy_tex, 0, frame.width, frame.height, &backbuffer, out_w, out_h)?;
+                            conv.blit_slice_rect(copy_tex, 0, frame.width, frame.height, &backbuffer, dst_rect)?;
                         } else {
                             direct_res?;
                         }
@@ -868,15 +928,16 @@ mod win_impl {
                         .nv12_upload
                         .as_ref()
                         .ok_or_else(|| anyhow!("missing NV12 upload texture"))?;
-                    upload_nv12_to_texture(
+                    upload_nv12_to_texture_cached(
                         &self.device,
                         &self.context,
+                        &mut self.nv12_staging,
                         &frame.nv12_bytes,
                         frame.width,
                         frame.height,
                         upload_tex,
                     )?;
-                    conv.blit_slice(upload_tex, 0, frame.width, frame.height, &backbuffer, out_w, out_h)?;
+                    conv.blit_slice_rect(upload_tex, 0, frame.width, frame.height, &backbuffer, dst_rect)?;
                 }
             }
 
@@ -892,6 +953,27 @@ mod win_impl {
     mod tests {
         use super::*;
         use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+
+        #[test]
+        fn aspect_fit_rect_preserves_ratio_for_letterbox_and_pillarbox() {
+            // 16:9 inside 16:10 -> vertical letterboxing (centered top/bottom)
+            let lb = compute_aspect_fit_rect(1920, 1080, 1920, 1200);
+            assert_eq!(lb.left, 0);
+            assert_eq!(lb.right, 1920);
+            assert_eq!(lb.top, 60);
+            assert_eq!(lb.bottom, 1140);
+
+            // 16:9 inside 21:9 -> horizontal pillarboxing (centered left/right)
+            let pb = compute_aspect_fit_rect(1920, 1080, 2560, 1080);
+            assert_eq!(pb.top, 0);
+            assert_eq!(pb.bottom, 1080);
+            assert_eq!(pb.left, 320);
+            assert_eq!(pb.right, 2240);
+
+            // Exact 16:9 -> full bleed
+            let full = compute_aspect_fit_rect(1920, 1080, 1280, 720);
+            assert_eq!((full.left, full.top, full.right, full.bottom), (0, 0, 1280, 720));
+        }
 
         #[test]
         fn embedded_brand_icon_loads_for_titlebar_and_taskbar() {

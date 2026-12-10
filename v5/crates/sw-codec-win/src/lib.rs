@@ -12,6 +12,8 @@
 #[cfg(windows)]
 mod win_impl {
     use anyhow::{anyhow, Context, Result};
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::sync::Once;
     use sw_proto::VideoCodec;
     use windows::{
@@ -26,11 +28,14 @@ mod win_impl {
                     D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
                     D3D11_MAP_READ, D3D11_MAP_WRITE, D3D11_MAPPED_SUBRESOURCE,
                     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-                    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-                    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+                    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+                    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+                    D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    D3D11_VPOV_DIMENSION_TEXTURE2D,
                 },
                 Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC},
             },
@@ -50,8 +55,10 @@ mod win_impl {
                 MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
                 MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
                 METransformHaveOutput, METransformNeedInput, MFSTARTUP_FULL,
-                MFSampleExtension_CleanPoint, CODECAPI_AVEncCommonMeanBitRate,
-                CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount,
+                MFSampleExtension_CleanPoint, CODECAPI_AVEncCommonBufferSize,
+                CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+                CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+                CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
                 CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
                 eAVEncCommonRateControlMode_CBR,
             },
@@ -88,11 +95,14 @@ mod win_impl {
     }
 
     /// GPU color-space converter & hardware scaler (`BGRA8_UNORM <-> NV12`) powered by `ID3D11VideoProcessor`.
+    /// Caches `OutputView` (and single-surface `InputView`) COM handles across frames and locks BT.709 colorimetry.
     pub struct GpuColorConverter {
         video_device: ID3D11VideoDevice,
         video_context: ID3D11VideoContext,
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
+        in_views: RefCell<HashMap<usize, ID3D11VideoProcessorInputView>>,
+        out_views: RefCell<HashMap<usize, ID3D11VideoProcessorOutputView>>,
         in_width: u32,
         in_height: u32,
         out_width: u32,
@@ -135,17 +145,43 @@ mod win_impl {
                 let processor = video_device
                     .CreateVideoProcessor(&enumerator, 0)
                     .context("CreateVideoProcessor failed")?;
+                // Explicit BT.709 YCbCr matrix + 16-235 studio YUV / 0-255 full RGB range prevents
+                // cross-GPU BT.601 color shift or double range-compression washed-out text!
+                let cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+                    _bitfield: (1u32 << 2) | (1u32 << 4),
+                };
+                video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &cs);
+                video_context.VideoProcessorSetOutputColorSpace(&processor, &cs);
+                let bg = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        RGBA: D3D11_VIDEO_COLOR_RGBA {
+                            R: 0.0,
+                            G: 0.0,
+                            B: 0.0,
+                            A: 1.0,
+                        },
+                    },
+                };
+                video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &bg);
                 Ok(Self {
                     video_device,
                     video_context,
                     enumerator,
                     processor,
+                    in_views: RefCell::new(HashMap::with_capacity(4)),
+                    out_views: RefCell::new(HashMap::with_capacity(4)),
                     in_width: in_width.max(64),
                     in_height: in_height.max(64),
                     out_width: out_width.max(64),
                     out_height: out_height.max(64),
                 })
             }
+        }
+
+        /// Releases cached COM views (MUST be called before `IDXGISwapChain::ResizeBuffers`).
+        pub fn clear_view_cache(&self) {
+            self.in_views.borrow_mut().clear();
+            self.out_views.borrow_mut().clear();
         }
 
         pub fn blit(&self, src: &ID3D11Texture2D, dst: &ID3D11Texture2D) -> Result<()> {
@@ -163,41 +199,103 @@ mod win_impl {
             dst_width: u32,
             dst_height: u32,
         ) -> Result<()> {
+            let dst_rect = RECT {
+                left: 0,
+                top: 0,
+                right: dst_width as i32,
+                bottom: dst_height as i32,
+            };
+            self.blit_slice_rect(src, array_slice, src_width, src_height, dst, dst_rect)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn blit_slice_rect(
+            &self,
+            src: &ID3D11Texture2D,
+            array_slice: u32,
+            src_width: u32,
+            src_height: u32,
+            dst: &ID3D11Texture2D,
+            dst_rect: RECT,
+        ) -> Result<()> {
             unsafe {
-                let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    FourCC: 0,
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
-                            MipSlice: 0,
-                            ArraySlice: array_slice,
-                        },
-                    },
-                };
-                let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
-                self.video_device
-                    .CreateVideoProcessorInputView(src, &self.enumerator, &in_desc, Some(&mut in_view))
-                    .context("CreateVideoProcessorInputView failed")?;
-                let in_view = in_view.ok_or_else(|| anyhow!("null input view"))?;
-
-                let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
-                        Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
-                            MipSlice: 0,
-                        },
-                    },
-                };
-                let mut out_view: Option<ID3D11VideoProcessorOutputView> = None;
-                self.video_device
-                    .CreateVideoProcessorOutputView(dst, &self.enumerator, &out_desc, Some(&mut out_view))
-                    .context("CreateVideoProcessorOutputView failed")?;
-                let out_view = out_view.ok_or_else(|| anyhow!("null output view"))?;
-
                 let mut src_desc = D3D11_TEXTURE2D_DESC::default();
                 src.GetDesc(&mut src_desc);
                 let mut dst_desc = D3D11_TEXTURE2D_DESC::default();
                 dst.GetDesc(&mut dst_desc);
+
+                // Cache InputView only for persistent single-slice textures (`ArraySize == 1`);
+                // D3D11VA Texture2DArray decoder surfaces use transient views so we never pin decoder pools!
+                let in_view: ID3D11VideoProcessorInputView = if array_slice == 0 && src_desc.ArraySize == 1 {
+                    let key = src.as_raw() as usize;
+                    if let Some(cached) = self.in_views.borrow().get(&key).cloned() {
+                        cached
+                    } else {
+                        let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                            FourCC: 0,
+                            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                                    MipSlice: 0,
+                                    ArraySlice: 0,
+                                },
+                            },
+                        };
+                        let mut created: Option<ID3D11VideoProcessorInputView> = None;
+                        self.video_device
+                            .CreateVideoProcessorInputView(src, &self.enumerator, &in_desc, Some(&mut created))
+                            .context("CreateVideoProcessorInputView failed")?;
+                        let v = created.ok_or_else(|| anyhow!("null input view"))?;
+                        let mut map = self.in_views.borrow_mut();
+                        if map.len() >= 8 {
+                            map.clear();
+                        }
+                        map.insert(key, v.clone());
+                        v
+                    }
+                } else {
+                    let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                        FourCC: 0,
+                        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                            Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPIV {
+                                MipSlice: 0,
+                                ArraySlice: array_slice,
+                            },
+                        },
+                    };
+                    let mut created: Option<ID3D11VideoProcessorInputView> = None;
+                    self.video_device
+                        .CreateVideoProcessorInputView(src, &self.enumerator, &in_desc, Some(&mut created))
+                        .context("CreateVideoProcessorInputView failed")?;
+                    created.ok_or_else(|| anyhow!("null input view"))?
+                };
+
+                let dst_key = dst.as_raw() as usize;
+                let out_view: ID3D11VideoProcessorOutputView =
+                    if let Some(cached) = self.out_views.borrow().get(&dst_key).cloned() {
+                        cached
+                    } else {
+                        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                            Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                                Texture2D: windows::Win32::Graphics::Direct3D11::D3D11_TEX2D_VPOV {
+                                    MipSlice: 0,
+                                },
+                            },
+                        };
+                        let mut created: Option<ID3D11VideoProcessorOutputView> = None;
+                        self.video_device
+                            .CreateVideoProcessorOutputView(dst, &self.enumerator, &out_desc, Some(&mut created))
+                            .context("CreateVideoProcessorOutputView failed")?;
+                        let v = created.ok_or_else(|| anyhow!("null output view"))?;
+                        let mut map = self.out_views.borrow_mut();
+                        if map.len() >= 8 {
+                            map.clear();
+                        }
+                        map.insert(dst_key, v.clone());
+                        v
+                    };
 
                 let src_rect = RECT {
                     left: 0,
@@ -205,18 +303,24 @@ mod win_impl {
                     right: src_width.min(src_desc.Width) as i32,
                     bottom: src_height.min(src_desc.Height) as i32,
                 };
-                let dst_rect = RECT {
+                let clamped_dst = RECT {
+                    left: dst_rect.left.clamp(0, dst_desc.Width as i32),
+                    top: dst_rect.top.clamp(0, dst_desc.Height as i32),
+                    right: dst_rect.right.clamp(1, dst_desc.Width as i32),
+                    bottom: dst_rect.bottom.clamp(1, dst_desc.Height as i32),
+                };
+                let full_target = RECT {
                     left: 0,
                     top: 0,
-                    right: dst_width.min(dst_desc.Width) as i32,
-                    bottom: dst_height.min(dst_desc.Height) as i32,
+                    right: dst_desc.Width as i32,
+                    bottom: dst_desc.Height as i32,
                 };
                 self.video_context
                     .VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src_rect));
                 self.video_context
-                    .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&dst_rect));
+                    .VideoProcessorSetStreamDestRect(&self.processor, 0, true, Some(&clamped_dst));
                 self.video_context
-                    .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&dst_rect));
+                    .VideoProcessorSetOutputTargetRect(&self.processor, true, Some(&full_target));
 
                 let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                     Enable: true.into(),
@@ -440,20 +544,25 @@ mod win_impl {
                 }
             }
 
-            // Configure low-latency, zero-B-frame, live-adjustable CBR via ICodecAPI.
+            // Configure low-latency, zero-B-frame, tight-VBV live-adjustable CBR via ICodecAPI.
             let codec_api = mft.cast::<ICodecAPI>().ok();
             if let Some(api) = &codec_api {
+                let bps = bitrate_kbps.saturating_mul(1000);
+                let max_bps = bitrate_kbps.saturating_mul(1250);
+                let vbv_bytes = (bps / 4).max(128 * 1024);
+                let gop_frames = fps.max(1).saturating_mul(10);
                 unsafe {
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &VARIANT::from(true));
                     let _ = api.SetValue(
                         &CODECAPI_AVEncCommonRateControlMode,
                         &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
                     );
-                    let _ = api.SetValue(
-                        &CODECAPI_AVEncCommonMeanBitRate,
-                        &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
-                    );
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
                     let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &VARIANT::from(0u32));
+                    let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &VARIANT::from(gop_frames));
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(10u32));
                 }
             }
 
@@ -543,17 +652,19 @@ mod win_impl {
             })
         }
 
-        /// Dynamically updates target bitrate **mid-stream with zero restart / zero black screen**.
+        /// Dynamically updates target bitrate & VBV ceiling **mid-stream with zero restart / zero black screen**.
         pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) -> bool {
             let Some(api) = &self.codec_api else {
                 return false;
             };
+            let bps = bitrate_kbps.saturating_mul(1000);
+            let max_bps = bitrate_kbps.saturating_mul(1250);
+            let vbv_bytes = (bps / 4).max(128 * 1024);
             unsafe {
-                api.SetValue(
-                    &CODECAPI_AVEncCommonMeanBitRate,
-                    &VARIANT::from(bitrate_kbps.saturating_mul(1000)),
-                )
-                .is_ok()
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &VARIANT::from(max_bps));
+                let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(vbv_bytes));
+                api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps))
+                    .is_ok()
             }
         }
 
@@ -704,9 +815,11 @@ mod win_impl {
                     fed = true;
                 }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+                let mut empty_polls: u32 = 0;
                 for _ in 0..512 {
                     match unsafe { gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                         Ok(ev) => {
+                            empty_polls = 0;
                             let ev_type = unsafe { ev.GetType()? };
                             if ev_type == METransformNeedInput.0 as u32 {
                                 if !fed {
@@ -734,7 +847,12 @@ mod win_impl {
                                 }
                                 break;
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            empty_polls = empty_polls.saturating_add(1);
+                            if empty_polls <= 8 {
+                                std::thread::yield_now();
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
                         }
                         Err(err) => return Err(err).context("async MF encoder GetEvent failed"),
                     }
@@ -982,33 +1100,47 @@ mod win_impl {
         }
     }
 
-    /// Uploads a CPU NV12 buffer into a GPU `DXGI_FORMAT_NV12` texture via a staging texture.
-    pub fn upload_nv12_to_texture(
+    /// Uploads a CPU NV12 buffer into a GPU `DXGI_FORMAT_NV12` texture, reusing a persistent staging texture.
+    pub fn upload_nv12_to_texture_cached(
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
+        staging_cache: &mut Option<ID3D11Texture2D>,
         nv12: &[u8],
         width: u32,
         height: u32,
         dst_tex: &ID3D11Texture2D,
     ) -> Result<()> {
-        let staging_desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_NV12,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            MiscFlags: 0,
+        let need_new = match staging_cache.as_ref() {
+            None => true,
+            Some(t) => {
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                unsafe { t.GetDesc(&mut d) };
+                d.Width != width || d.Height != height
+            }
         };
-        unsafe {
+        if need_new {
+            let staging_desc = D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                MiscFlags: 0,
+            };
             let mut staging = None;
-            device.CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
-            let staging = staging.ok_or_else(|| anyhow!("null NV12 upload staging tex"))?;
+            unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
+            *staging_cache = staging;
+        }
+        let staging = staging_cache
+            .as_ref()
+            .ok_or_else(|| anyhow!("null NV12 upload staging tex"))?;
+        unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(&staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
+            context.Map(staging, 0, D3D11_MAP_WRITE, 0, Some(&mut mapped))?;
             let w = width as usize;
             let h = height as usize;
             let row_pitch = mapped.RowPitch as usize;
@@ -1024,10 +1156,23 @@ mod win_impl {
                     std::ptr::copy_nonoverlapping(src_uv.add(row * w), dst_uv.add(row * row_pitch), w);
                 }
             }
-            context.Unmap(&staging, 0);
-            context.CopyResource(dst_tex, &staging);
+            context.Unmap(staging, 0);
+            context.CopyResource(dst_tex, staging);
         }
         Ok(())
+    }
+
+    /// Uploads a CPU NV12 buffer into a GPU `DXGI_FORMAT_NV12` texture via a one-shot staging texture.
+    pub fn upload_nv12_to_texture(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        nv12: &[u8],
+        width: u32,
+        height: u32,
+        dst_tex: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let mut temp = None;
+        upload_nv12_to_texture_cached(device, context, &mut temp, nv12, width, height, dst_tex)
     }
 
     // Keep unused import clean when PROPVARIANT isn't needed directly
@@ -1038,6 +1183,6 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{
     create_gpu_texture, create_hardware_d3d11_device, ensure_mf_initialized,
-    upload_nv12_to_texture, DecodedNv12Frame, EncodedPacket, GpuColorConverter, MfHardwareDecoder,
-    MfHardwareEncoder,
+    upload_nv12_to_texture, upload_nv12_to_texture_cached, DecodedNv12Frame, EncodedPacket,
+    GpuColorConverter, MfHardwareDecoder, MfHardwareEncoder,
 };

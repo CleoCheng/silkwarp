@@ -14,6 +14,8 @@ use tokio::net::UdpSocket;
 
 const HOST_TTL: Duration = Duration::from_secs(25);
 const ROUTE_TTL: Duration = Duration::from_secs(90);
+const MAX_HOSTS: usize = 10_000;
+const MAX_ROUTES: usize = 50_000;
 
 struct RegisteredHost {
     addr: SocketAddr,
@@ -66,29 +68,33 @@ pub async fn run_relay_loop(
     let mut rx_buf = vec![0u8; 65536];
     let mut tx_buf = Vec::with_capacity(256);
 
-    let mut last_gc = Instant::now();
+    let mut gc_interval = tokio::time::interval(Duration::from_secs(15));
+    gc_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so GC starts 15s after launch.
+    gc_interval.tick().await;
     let mut relayed_pkts: u64 = 0;
     let mut relayed_bytes: u64 = 0;
 
     loop {
-        let recv_res = tokio::time::timeout(Duration::from_secs(5), socket.recv_from(&mut rx_buf)).await;
-
-        if last_gc.elapsed() >= Duration::from_secs(15) {
-            last_gc = Instant::now();
-            let now = Instant::now();
-            hosts.retain(|_, h| now.duration_since(h.last_seen) <= HOST_TTL);
-            routes.retain(|_, r| now.duration_since(r.last_active) <= ROUTE_TTL);
-            tracing::info!(
-                hosts_online = hosts.len(),
-                active_routes = routes.len(),
-                relayed_pkts,
-                relayed_mb = format_args!("{:.2}", relayed_bytes as f64 / (1024.0 * 1024.0)),
-                "sw-relay health summary"
-            );
-        }
-
-        let Ok(Ok((n, src))) = recv_res else {
-            continue;
+        let (n, src) = tokio::select! {
+            biased;
+            res = socket.recv_from(&mut rx_buf) => match res {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            },
+            _ = gc_interval.tick() => {
+                let now = Instant::now();
+                hosts.retain(|_, h| now.duration_since(h.last_seen) <= HOST_TTL);
+                routes.retain(|_, r| now.duration_since(r.last_active) <= ROUTE_TTL);
+                tracing::info!(
+                    hosts_online = hosts.len(),
+                    active_routes = routes.len(),
+                    relayed_pkts,
+                    relayed_mb = format_args!("{:.2}", relayed_bytes as f64 / (1024.0 * 1024.0)),
+                    "sw-relay health summary"
+                );
+                continue;
+            }
         };
         let pkt = &rx_buf[..n];
 
@@ -115,7 +121,12 @@ pub async fn run_relay_loop(
                     None
                 };
                 if let Some(target) = dst {
-                    let _ = socket.send_to(pkt, target).await;
+                    // Non-blocking fast path avoids async poll overhead on >99.9% of forwarded datagrams.
+                    if let Err(err) = socket.try_send_to(pkt, target) {
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            let _ = socket.send_to(pkt, target).await;
+                        }
+                    }
                     relayed_pkts += 1;
                     relayed_bytes += n as u64;
                 }
@@ -135,6 +146,13 @@ pub async fn run_relay_loop(
             } => {
                 if let Some(req) = required_auth_hash {
                     if auth_hash != req {
+                        continue;
+                    }
+                }
+                if hosts.len() >= MAX_HOSTS && !hosts.contains_key(&host_id_hash) {
+                    let now = Instant::now();
+                    hosts.retain(|_, h| now.duration_since(h.last_seen) <= HOST_TTL);
+                    if hosts.len() >= MAX_HOSTS {
                         continue;
                     }
                 }
@@ -216,6 +234,12 @@ pub async fn run_relay_loop(
                 }
 
                 let host_addr = host.addr;
+                if routes.len() >= MAX_ROUTES {
+                    routes.retain(|_, r| now.duration_since(r.last_active) <= ROUTE_TTL);
+                    if routes.len() >= MAX_ROUTES {
+                        continue;
+                    }
+                }
                 let mut route_token = OsRng.next_u64();
                 if route_token == 0 {
                     route_token = 1;
@@ -276,6 +300,7 @@ mod tests {
         let host_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let relay_cfg = HostRelayConfig {
             relay_addrs: vec![relay_addr],
+            relay_hostnames: vec![],
             host_id: "device-alpha".into(),
             secret: "team-secret-123".into(),
         };
@@ -318,6 +343,7 @@ mod tests {
         let host_sock2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let relay_cfg2 = HostRelayConfig {
             relay_addrs: vec![relay_addr],
+            relay_hostnames: vec![],
             host_id: "device-beta".into(),
             secret: "team-secret-123".into(),
         };

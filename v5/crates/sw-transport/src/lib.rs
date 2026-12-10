@@ -18,18 +18,18 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sw_proto::{
     fec::encode_frame_shards,
     relay::{
         hash_auth_secret, hash_host_id, is_relay_packet, parse_relay_forward, wrap_relay_forward,
-        DialStatus, RelayMessage,
+        DialStatus, RelayMessage, RelayOp, RELAY_FORWARD_HEADER_LEN, RELAY_MAGIC,
     },
     FeedbackReport, HandshakePayload, NackPacket, PacketKind, VideoCodec, WireHeader,
     DEFAULT_MAX_SHARD_PAYLOAD, PROTOCOL_VERSION,
 };
-use tokio::net::UdpSocket;
+use tokio::net::{lookup_host, UdpSocket};
 
 /// Disables Windows `SIO_UDP_CONNRESET` (`WSAECONNRESET = 10054`) on UDP sockets so an
 /// ICMP Port Unreachable reply from any probed/closed peer never poisons `recv_from`.
@@ -92,11 +92,40 @@ pub async fn bind_udp_socket(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
     Ok(Arc::new(sock))
 }
 
+static MONO_EPOCH_ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
+
+/// Strictly monotonic microsecond clock anchored to the initial Unix epoch at process startup.
+/// Immune to NTP wall-clock jumps while remaining comparable across loopback processes on one host.
 pub fn now_us() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_micros() as u64
+    let &(base_us, base_inst) = MONO_EPOCH_ANCHOR.get_or_init(|| {
+        let unix_us = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as u64;
+        (unix_us, Instant::now())
+    });
+    base_us.saturating_add(base_inst.elapsed().as_micros() as u64)
+}
+
+/// Resolves raw `host:port` (or comma-separated) endpoint strings to deduplicated IPv4 `SocketAddr`s.
+pub async fn resolve_ipv4_endpoints(raw_list: &[String]) -> Vec<SocketAddr> {
+    let mut out = Vec::new();
+    for raw in raw_list {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(mut iter) = lookup_host(trimmed).await {
+                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
+                    if !out.contains(&addr) {
+                        out.push(addr);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 #[repr(u8)]
@@ -129,6 +158,8 @@ enum PeerRoute {
 #[derive(Debug, Clone)]
 pub struct HostRelayConfig {
     pub relay_addrs: Vec<SocketAddr>,
+    /// Optional raw `host:port` endpoints for periodic DDNS re-resolution if relay IP rotates.
+    pub relay_hostnames: Vec<String>,
     pub host_id: String,
     pub secret: String,
 }
@@ -152,12 +183,15 @@ fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
     }
 }
 
+/// Cached encrypted/framed shard list for one video frame (`(shard_idx, body)`).
+type CachedFrameShards = Arc<Vec<(u16, Vec<u8>)>>;
+
 /// Bounded ring buffer of recently transmitted video shards so the host can answer
 /// client `PacketKind::Nack` requests in <0.1ms (1-RTT recovery without huge IDR keyframes!).
 struct FrameShardCache {
     max_frames: usize,
     order: VecDeque<u32>,
-    frames: HashMap<u32, Vec<(u16, Vec<u8>)>>,
+    frames: HashMap<u32, CachedFrameShards>,
 }
 
 impl FrameShardCache {
@@ -169,7 +203,7 @@ impl FrameShardCache {
         }
     }
 
-    fn insert_frame(&mut self, frame_id: u32, shards: Vec<(u16, Vec<u8>)>) {
+    fn insert_frame(&mut self, frame_id: u32, shards: CachedFrameShards) {
         if self.frames.insert(frame_id, shards).is_none() {
             self.order.push_back(frame_id);
         }
@@ -216,30 +250,14 @@ impl EncryptedUdpSession {
         self.route_mode
     }
 
-    async fn send_raw(&self, payload: &[u8]) -> Result<()> {
-        match self.route {
-            PeerRoute::Direct(peer) => {
-                self.socket
-                    .send_to(payload, peer)
-                    .await
-                    .context("UDP direct send_to failed")?;
-            }
-            PeerRoute::Relayed {
-                relay_addr,
-                route_token,
-            } => {
-                let mut wrapped = Vec::with_capacity(payload.len() + 16);
-                wrap_relay_forward(route_token, payload, &mut wrapped);
-                self.socket
-                    .send_to(&wrapped, relay_addr)
-                    .await
-                    .context("UDP relayed send_to failed")?;
-            }
-        }
-        Ok(())
-    }
-
-    pub async fn send_packet(&self, kind: PacketKind, flags: u16, payload: &[u8]) -> Result<()> {
+    /// Seals and transmits a packet using a caller-owned scratch buffer (zero per-packet heap allocation!).
+    async fn send_packet_into(
+        &self,
+        kind: PacketKind,
+        flags: u16,
+        payload: &[u8],
+        wire_buf: &mut Vec<u8>,
+    ) -> Result<()> {
         let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
         let hdr = WireHeader {
             version: PROTOCOL_VERSION,
@@ -248,8 +266,38 @@ impl EncryptedUdpSession {
             seq,
             timestamp_us: now_us(),
         };
-        let sealed = self.cipher.seal(&hdr, payload)?;
-        self.send_raw(&sealed).await
+        match self.route {
+            PeerRoute::Direct(peer) => {
+                self.cipher.seal_into(&[], &hdr, payload, wire_buf)?;
+                self.socket
+                    .send_to(wire_buf, peer)
+                    .await
+                    .context("UDP direct send_to failed")?;
+            }
+            PeerRoute::Relayed {
+                relay_addr,
+                route_token,
+            } => {
+                let mut prefix = [0u8; RELAY_FORWARD_HEADER_LEN];
+                prefix[0..4].copy_from_slice(&RELAY_MAGIC);
+                prefix[4] = RelayOp::RelayForward as u8;
+                prefix[5..13].copy_from_slice(&route_token.to_le_bytes());
+                self.cipher.seal_into(&prefix, &hdr, payload, wire_buf)?;
+                self.socket
+                    .send_to(wire_buf, relay_addr)
+                    .await
+                    .context("UDP relayed send_to failed")?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn send_packet(&self, kind: PacketKind, flags: u16, payload: &[u8]) -> Result<()> {
+        let mut wire_buf = Vec::with_capacity(
+            RELAY_FORWARD_HEADER_LEN + sw_proto::WIRE_HEADER_LEN + payload.len() + crate::crypto::AEAD_TAG_LEN,
+        );
+        self.send_packet_into(kind, flags, payload, &mut wire_buf)
+            .await
     }
 
     /// Packetizes a video frame with adaptive striped FEC and sends all shards using
@@ -316,9 +364,11 @@ impl EncryptedUdpSession {
             cached_shards.push((shard.header.frame_flags, payload));
         }
 
-        // Store in the 24-frame ring cache BEFORE pacing finishes so early NACKs hit immediately!
+        let cached_shards = Arc::new(cached_shards);
+
+        // Store in the 24-frame ring cache via Arc (zero deep clone!) BEFORE pacing finishes so early NACKs hit immediately!
         if let Ok(mut cache) = self.shard_cache.lock() {
-            cache.insert_frame(frame_id, cached_shards.clone());
+            cache.insert_frame(frame_id, Arc::clone(&cached_shards));
         }
 
         // Route-aware dynamic token-bucket pacing:
@@ -349,9 +399,10 @@ impl EncryptedUdpSession {
         };
         let frame_start = Instant::now();
         let mut bytes_sent: u64 = 0;
+        let mut wire_buf = Vec::with_capacity(DEFAULT_MAX_SHARD_PAYLOAD + 128);
 
         for (idx, (flags, payload)) in cached_shards.iter().enumerate() {
-            self.send_packet(PacketKind::VideoShard, *flags, payload)
+            self.send_packet_into(PacketKind::VideoShard, *flags, payload, &mut wire_buf)
                 .await?;
             bytes_sent = bytes_sent.saturating_add(payload.len() as u64 + 64);
 
@@ -378,8 +429,9 @@ impl EncryptedUdpSession {
             .map(|c| c.lookup(nack.frame_id, &nack.missing_shards))
             .unwrap_or_default();
         let sent = to_send.len();
+        let mut wire_buf = Vec::with_capacity(DEFAULT_MAX_SHARD_PAYLOAD + 128);
         for (idx, (flags, payload)) in to_send.into_iter().enumerate() {
-            self.send_packet(PacketKind::VideoShard, flags, &payload)
+            self.send_packet_into(PacketKind::VideoShard, flags, &payload, &mut wire_buf)
                 .await?;
             if (idx + 1) % 6 == 0 && idx + 1 < sent {
                 tokio::time::sleep(Duration::from_millis(1)).await;
@@ -904,11 +956,28 @@ pub async fn accept_client_with_relay(
 ) -> Result<EncryptedUdpSession> {
     let mut rx_buf = vec![0u8; 4096];
     let mut last_reg = Instant::now() - Duration::from_secs(60);
+    let mut last_relay_ack = Instant::now();
+    let mut last_dns_refresh = Instant::now();
+    let mut live_relays: Vec<SocketAddr> = relay_cfg
+        .map(|c| c.relay_addrs.clone())
+        .unwrap_or_default();
     let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
     loop {
         if let Some(cfg) = relay_cfg {
-            if !cfg.relay_addrs.is_empty() && last_reg.elapsed() >= Duration::from_secs(8) {
+            // Re-resolve DDNS relay hostnames automatically if no HostRegisterAck arrived for >= 30s
+            // (handles dynamic residential/DDNS relay IP rotations cleanly without restarting sw-host!).
+            if !cfg.relay_hostnames.is_empty()
+                && last_relay_ack.elapsed() >= Duration::from_secs(30)
+                && last_dns_refresh.elapsed() >= Duration::from_secs(30)
+            {
+                last_dns_refresh = Instant::now();
+                let refreshed = resolve_ipv4_endpoints(&cfg.relay_hostnames).await;
+                if !refreshed.is_empty() {
+                    live_relays = refreshed;
+                }
+            }
+            if !live_relays.is_empty() && last_reg.elapsed() >= Duration::from_secs(8) {
                 last_reg = Instant::now();
                 let mut reg_buf = Vec::with_capacity(32);
                 RelayMessage::HostRegister {
@@ -917,7 +986,7 @@ pub async fn accept_client_with_relay(
                     local_port,
                 }
                 .encode(&mut reg_buf);
-                for &r_addr in &cfg.relay_addrs {
+                for &r_addr in &live_relays {
                     let _ = socket.send_to(&reg_buf, r_addr).await;
                 }
             }
@@ -990,7 +1059,10 @@ pub async fn accept_client_with_relay(
                         RelayMessage::PunchAck { route_token }.encode(&mut ack);
                         let _ = socket.send_to(&ack, peer).await;
                     }
-                    RelayMessage::HostRegisterAck { .. } | RelayMessage::PunchAck { .. } => {}
+                    RelayMessage::HostRegisterAck { .. } => {
+                        last_relay_ack = Instant::now();
+                    }
+                    RelayMessage::PunchAck { .. } => {}
                     _ => {}
                 }
             }
@@ -1138,29 +1210,43 @@ impl ReceiverTelemetry {
 
     pub fn observe_packet(&mut self, seq: u32, tx_ts_us: u64, payload_len: usize) {
         let now = Instant::now();
-        if let (Some(prev_tx), Some(prev_rx)) = (self.last_tx_ts_us, self.last_rx_at) {
-            let rx_delta = now.saturating_duration_since(prev_rx).as_micros() as i64;
-            let tx_delta = tx_ts_us.saturating_sub(prev_tx) as i64;
-            if tx_delta < 500_000 && rx_delta < 500_000 {
-                self.gradient_accum_us += rx_delta - tx_delta;
-                self.gradient_samples += 1;
-            }
-        }
-        self.last_tx_ts_us = Some(tx_ts_us);
-        self.last_rx_at = Some(now);
-
-        match self.highest_seq {
+        let is_in_order = match self.highest_seq {
             None => {
                 self.highest_seq = Some(seq);
                 self.window_expected += 1;
+                true
             }
-            Some(high) if seq > high => {
-                let step = seq - high;
-                self.window_expected = self.window_expected.saturating_add(step.min(512));
-                self.highest_seq = Some(seq);
+            Some(high) => {
+                let diff = seq.wrapping_sub(high) as i32;
+                if diff > 0 {
+                    let step = (diff as u32).min(512);
+                    self.window_expected = self.window_expected.saturating_add(step);
+                    self.highest_seq = Some(seq);
+                    true
+                } else {
+                    false
+                }
             }
-            _ => {}
+        };
+
+        // Only update inter-arrival queuing delay gradient on strictly advancing in-order packets!
+        // Out-of-order late packets carry an older `tx_ts_us` that would clamp `tx_delta` to 0
+        // and inject fake queuing-delay spikes into ABR.
+        if is_in_order {
+            if let (Some(prev_tx), Some(prev_rx)) = (self.last_tx_ts_us, self.last_rx_at) {
+                if tx_ts_us >= prev_tx {
+                    let rx_delta = now.saturating_duration_since(prev_rx).as_micros() as i64;
+                    let tx_delta = (tx_ts_us - prev_tx) as i64;
+                    if tx_delta < 500_000 && rx_delta < 500_000 {
+                        self.gradient_accum_us += rx_delta - tx_delta;
+                        self.gradient_samples += 1;
+                    }
+                }
+            }
+            self.last_tx_ts_us = Some(tx_ts_us);
+            self.last_rx_at = Some(now);
         }
+
         self.window_received = self.window_received.saturating_add(1);
         self.window_bytes = self.window_bytes.saturating_add(payload_len as u64);
     }
@@ -1284,6 +1370,24 @@ mod tests {
         let recovered = got_frame.unwrap();
         assert_eq!(recovered.bytes, expected_frame);
         assert_eq!(recovered.recovered_shards, 1);
+    }
+
+    #[test]
+    fn telemetry_ignores_out_of_order_packets_for_delay_gradient() {
+        let mut t = ReceiverTelemetry::new();
+        t.observe_packet(10, 1_000_000, 1100);
+        t.observe_packet(12, 1_005_000, 1100);
+        std::thread::sleep(Duration::from_millis(12));
+        // Packet seq=11 arrives 12ms late with an older tx timestamp (1_002_000 < 1_005_000):
+        // must NOT manufacture a false +12ms queuing-delay spike!
+        t.observe_packet(11, 1_002_000, 1100);
+        let report = t.build_report(1, false);
+        assert!(
+            report.delay_gradient_us < 4_000,
+            "out-of-order packet must not spike delay_gradient_us (got {})",
+            report.delay_gradient_us
+        );
+        assert_eq!(report.loss_permille, 0);
     }
 
     #[test]

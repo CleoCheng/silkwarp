@@ -26,9 +26,9 @@ use sw_proto::{
     InputEvent, NackPacket, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
-    accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us, HostRelayConfig,
+    accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us,
+    resolve_ipv4_endpoints, HostRelayConfig,
 };
-use tokio::net::lookup_host;
 use tokio::sync::mpsc;
 
 #[derive(Parser, Debug)]
@@ -520,23 +520,42 @@ fn wake_remote_display(allow_input_nudge: bool) {
 }
 
 #[cfg(windows)]
-fn enable_high_res_timer() {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(uperiod: u32) -> u32;
+struct HighResTimerGuard;
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn acquire() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
     }
-    unsafe {
-        let _ = timeBeginPeriod(1);
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeEndPeriod(uperiod: u32) -> u32;
+        }
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     #[cfg(windows)]
-    {
-        enable_high_res_timer();
+    let _timer_guard = {
         HOST_ELEVATED_CACHE.store(is_current_process_elevated(), Ordering::Relaxed);
-    }
+        HighResTimerGuard::acquire()
+    };
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -585,21 +604,7 @@ async fn main() -> Result<()> {
     };
     let mut resolved_relays: Vec<SocketAddr> = Vec::new();
     for attempt in 0..5 {
-        for raw in &args.relay {
-            for item in raw.split(',') {
-                let trimmed = item.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if let Ok(mut iter) = lookup_host(trimmed).await {
-                    if let Some(addr) = iter.find(|a| a.is_ipv4()) {
-                        if !resolved_relays.contains(&addr) {
-                            resolved_relays.push(addr);
-                        }
-                    }
-                }
-            }
-        }
+        resolved_relays = resolve_ipv4_endpoints(&args.relay).await;
         if !resolved_relays.is_empty() || args.relay.is_empty() {
             break;
         }
@@ -611,9 +616,12 @@ async fn main() -> Result<()> {
     } else {
         args.secret.clone()
     };
-    let relay_cfg = if !resolved_relays.is_empty() && !args.host_id.trim().is_empty() {
+    let relay_cfg = if (!resolved_relays.is_empty() || !args.relay.is_empty())
+        && !args.host_id.trim().is_empty()
+    {
         Some(HostRelayConfig {
             relay_addrs: resolved_relays.clone(),
+            relay_hostnames: args.relay.clone(),
             host_id: args.host_id.trim().to_string(),
             secret: effective_secret.trim().to_string(),
         })
@@ -884,6 +892,13 @@ async fn main() -> Result<()> {
         let mut disconnect = false;
         let mut last_encode_at = Instant::now();
         let mut last_relay_keepalive = Instant::now();
+        let mut last_relay_dns_refresh = Instant::now();
+        let mut active_relay_addrs: Vec<SocketAddr> = relay_cfg
+            .as_ref()
+            .map(|c| c.relay_addrs.clone())
+            .unwrap_or_default();
+        let mut reg_buf = Vec::with_capacity(32);
+        let mut cursor_state_buf = Vec::with_capacity(16);
         let mut last_display_keepawake = Instant::now();
         let mut last_black_wake = Instant::now() - Duration::from_secs(10);
         let mut consecutive_encode_errors: u32 = 0;
@@ -921,16 +936,27 @@ async fn main() -> Result<()> {
                 }
             }
             if let Some(cfg) = relay_cfg.as_ref() {
-                if !cfg.relay_addrs.is_empty() && last_relay_keepalive.elapsed() >= Duration::from_secs(15) {
+                if !cfg.relay_hostnames.is_empty()
+                    && last_relay_dns_refresh.elapsed() >= Duration::from_secs(60)
+                {
+                    last_relay_dns_refresh = Instant::now();
+                    let fresh = resolve_ipv4_endpoints(&cfg.relay_hostnames).await;
+                    if !fresh.is_empty() {
+                        active_relay_addrs = fresh;
+                    }
+                }
+                if !active_relay_addrs.is_empty()
+                    && last_relay_keepalive.elapsed() >= Duration::from_secs(15)
+                {
                     last_relay_keepalive = Instant::now();
-                    let mut reg_buf = Vec::with_capacity(32);
+                    reg_buf.clear();
                     RelayMessage::HostRegister {
                         host_id_hash: hash_host_id(&cfg.host_id),
                         auth_hash: hash_auth_secret(&cfg.secret),
                         local_port,
                     }
                     .encode(&mut reg_buf);
-                    for &r_addr in &cfg.relay_addrs {
+                    for &r_addr in &active_relay_addrs {
                         let _ = socket.send_to(&reg_buf, r_addr).await;
                     }
                 }
@@ -1176,9 +1202,11 @@ async fn main() -> Result<()> {
                     }
                 }
                 if let Some(state) = frame.cursor_state {
-                    let mut buf = Vec::with_capacity(16);
-                    state.encode(&mut buf);
-                    let _ = session.send_packet(PacketKind::CursorState, 0, &buf).await;
+                    cursor_state_buf.clear();
+                    state.encode(&mut cursor_state_buf);
+                    let _ = session
+                        .send_packet(PacketKind::CursorState, 0, &cursor_state_buf)
+                        .await;
                 }
                 tex_to_encode = frame.texture;
             }

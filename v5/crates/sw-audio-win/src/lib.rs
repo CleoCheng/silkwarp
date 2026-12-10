@@ -9,6 +9,7 @@
 #[cfg(windows)]
 mod win_impl {
     use anyhow::{Context, Result};
+    use std::collections::BTreeMap;
     use sw_proto::audio::{
         decode_ima_adpcm, encode_ima_adpcm, AudioCodec, AudioFramePacket, DEFAULT_CHANNELS,
         DEFAULT_SAMPLE_RATE,
@@ -65,12 +66,14 @@ mod win_impl {
         }
     }
 
-    /// Captures desktop playback audio via WASAPI loopback and emits 10ms IMA-ADPCM packets.
+    /// Captures desktop playback audio via WASAPI loopback and emits 10ms IMA-ADPCM packets
+    /// with automatic silence suppression (DTX) to save ~380 kbps on idle/weak links.
     pub struct WasapiLoopbackCapture {
         audio_client: IAudioClient,
         capture_client: IAudioCaptureClient,
         pending_pcm: Vec<i16>,
         seq: u32,
+        silent_frames_streak: u32,
     }
 
     // SAFETY: Driven exclusively from its dedicated host capture thread.
@@ -109,6 +112,7 @@ mod win_impl {
                     capture_client,
                     pending_pcm: Vec::with_capacity(FRAME_SAMPLES * 4),
                     seq: 1,
+                    silent_frames_streak: 0,
                 })
             }
         }
@@ -147,6 +151,17 @@ mod win_impl {
             let chunk_samples = FRAME_SAMPLES * usize::from(DEFAULT_CHANNELS);
             while self.pending_pcm.len() >= chunk_samples {
                 let pcm: Vec<i16> = self.pending_pcm.drain(..chunk_samples).collect();
+                let is_silent = pcm.iter().all(|&s| s.unsigned_abs() <= 4);
+                if is_silent {
+                    self.silent_frames_streak = self.silent_frames_streak.saturating_add(1);
+                    // After 100ms of pure digital silence, suppress redundant 390 kbps zero frames
+                    // (emit 1 gentle keepalive frame every 250ms; snap back in 0ms on first audio!).
+                    if self.silent_frames_streak > 10 && !self.silent_frames_streak.is_multiple_of(25) {
+                        continue;
+                    }
+                } else {
+                    self.silent_frames_streak = 0;
+                }
                 let payload = encode_ima_adpcm(&pcm, DEFAULT_CHANNELS);
                 let seq = self.seq;
                 self.seq = self.seq.wrapping_add(1);
@@ -171,11 +186,13 @@ mod win_impl {
         }
     }
 
-    /// Low-latency WASAPI render playback sink for received `AudioFramePacket`s.
+    /// Low-latency WASAPI render playback sink with compact 3-packet sequence reorder protection.
     pub struct WasapiAudioPlayer {
         audio_client: IAudioClient,
         render_client: IAudioRenderClient,
         buffer_frames: u32,
+        next_expected_seq: Option<u32>,
+        reorder_buf: BTreeMap<u32, AudioFramePacket>,
     }
 
     unsafe impl Send for WasapiAudioPlayer {}
@@ -202,11 +219,69 @@ mod win_impl {
                     audio_client,
                     render_client,
                     buffer_frames,
+                    next_expected_seq: None,
+                    reorder_buf: BTreeMap::new(),
                 })
             }
         }
 
         pub fn play_packet(&mut self, pkt: &AudioFramePacket) -> Result<()> {
+            match self.next_expected_seq {
+                None => {
+                    self.write_packet_to_wasapi(pkt)?;
+                    self.next_expected_seq = Some(pkt.seq.wrapping_add(1));
+                    return Ok(());
+                }
+                Some(expected) => {
+                    let diff = pkt.seq.wrapping_sub(expected) as i32;
+                    if diff < 0 {
+                        // Duplicate or stale packet already skipped past.
+                        return Ok(());
+                    }
+                    if diff == 0 {
+                        self.write_packet_to_wasapi(pkt)?;
+                        self.next_expected_seq = Some(expected.wrapping_add(1));
+                    } else if diff <= 3 {
+                        // Minor UDP reordering: hold briefly (max 3 packets / 30ms) so in-order playback avoids clicks.
+                        self.reorder_buf.insert(pkt.seq, pkt.clone());
+                    } else {
+                        // Large jump (e.g. DTX resume or burst drop): drain any buffered frames and resync immediately.
+                        let pending: Vec<AudioFramePacket> =
+                            std::mem::take(&mut self.reorder_buf).into_values().collect();
+                        for p in &pending {
+                            self.write_packet_to_wasapi(p)?;
+                        }
+                        self.write_packet_to_wasapi(pkt)?;
+                        self.next_expected_seq = Some(pkt.seq.wrapping_add(1));
+                        return Ok(());
+                    }
+                }
+            }
+
+            // Drain any contiguous packets that are now ready in sequence.
+            while let Some(expected) = self.next_expected_seq {
+                if let Some(next_pkt) = self.reorder_buf.remove(&expected) {
+                    self.write_packet_to_wasapi(&next_pkt)?;
+                    self.next_expected_seq = Some(expected.wrapping_add(1));
+                } else {
+                    break;
+                }
+            }
+            // Bound reorder queue to <= 2 buffered frames (~20ms) so audio latency never grows.
+            while self.reorder_buf.len() > 2 {
+                if let Some((&oldest_seq, _)) = self.reorder_buf.iter().next() {
+                    if let Some(p) = self.reorder_buf.remove(&oldest_seq) {
+                        self.write_packet_to_wasapi(&p)?;
+                        self.next_expected_seq = Some(oldest_seq.wrapping_add(1));
+                    }
+                } else {
+                    break;
+                }
+            }
+            Ok(())
+        }
+
+        fn write_packet_to_wasapi(&mut self, pkt: &AudioFramePacket) -> Result<()> {
             let pcm = match pkt.codec {
                 AudioCodec::ImaAdpcm => {
                     decode_ima_adpcm(&pkt.payload, pkt.channels, pkt.samples_per_channel)?

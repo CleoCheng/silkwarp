@@ -1340,24 +1340,15 @@ mod win_impl {
         }
 
         fn capture_next_wgc(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
-            let wait_limit = Instant::now() + Duration::from_millis(u64::from(timeout_ms.clamp(1, 14)));
-            let mut acquired = None;
             let out_idx = match &self.backend {
                 CaptureBackend::Wgc { output_index, .. } => *output_index,
                 _ => unreachable!(),
             };
-            loop {
-                if let CaptureBackend::Wgc { wgc, .. } = &self.backend {
-                    if let Some(pair) = wgc.try_acquire_latest_texture() {
-                        acquired = Some(pair);
-                        break;
-                    }
-                }
-                if Instant::now() >= wait_limit {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            let acquired = if let CaptureBackend::Wgc { wgc, .. } = &self.backend {
+                wgc.wait_for_latest_texture(Duration::from_millis(u64::from(timeout_ms.clamp(1, 14))))
+            } else {
+                None
+            };
 
             if let Some((tex, tw, th)) = acquired {
                 self.width = tw;

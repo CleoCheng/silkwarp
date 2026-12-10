@@ -10,6 +10,7 @@ use chacha20poly1305::{
 };
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
+use std::sync::Mutex;
 use sw_proto::{ProtoError, WireHeader, WIRE_HEADER_LEN};
 use thiserror::Error;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -24,6 +25,56 @@ pub enum CryptoError {
     TruncatedTag,
     #[error("AEAD authentication failed")]
     AuthFailed,
+    #[error("replayed or stale packet sequence rejected")]
+    ReplayedPacket,
+}
+
+/// 128-packet sliding-window anti-replay filter (checked strictly AFTER AEAD authentication).
+struct ReplayWindow {
+    initialized: bool,
+    max_seq: u32,
+    bitmap: u128,
+}
+
+impl ReplayWindow {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            max_seq: 0,
+            bitmap: 0,
+        }
+    }
+
+    fn check_and_accept(&mut self, seq: u32) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.max_seq = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        let diff = seq.wrapping_sub(self.max_seq) as i32;
+        if diff > 0 {
+            let shift = diff as u32;
+            if shift >= 128 {
+                self.bitmap = 1;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1;
+            }
+            self.max_seq = seq;
+            true
+        } else {
+            let back = (-diff) as u32;
+            if back >= 128 {
+                return false;
+            }
+            let mask = 1u128 << back;
+            if (self.bitmap & mask) != 0 {
+                return false;
+            }
+            self.bitmap |= mask;
+            true
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +116,7 @@ impl EphemeralKeypair {
             rx: ChaCha20Poly1305::new(&rx_key.into()),
             tx_dir,
             rx_dir,
+            replay: Mutex::new(ReplayWindow::new()),
         }
     }
 }
@@ -96,27 +148,46 @@ pub struct SessionCipher {
     rx: ChaCha20Poly1305,
     tx_dir: u32,
     rx_dir: u32,
+    replay: Mutex<ReplayWindow>,
 }
 
 impl SessionCipher {
+    /// Seals `(prefix, header, plaintext)` into caller-owned `out` with **zero extra heap allocations**:
+    /// `[prefix][20-byte header][ciphertext][16-byte tag]`.
+    pub fn seal_into(
+        &self,
+        prefix: &[u8],
+        header: &WireHeader,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), CryptoError> {
+        out.clear();
+        out.reserve(prefix.len() + WIRE_HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
+        out.extend_from_slice(prefix);
+        let hdr_start = out.len();
+        header.encode(out);
+        let body_start = out.len();
+        out.extend_from_slice(plaintext);
+        let kf = (u32::from(header.kind as u8) << 16) | u32::from(header.flags);
+        let nonce = build_nonce(self.tx_dir, header.seq, kf);
+        let (head, body) = out.split_at_mut(body_start);
+        let aad = &head[hdr_start..body_start];
+        let tag = self
+            .tx
+            .encrypt_in_place_detached(&nonce, aad, body)
+            .map_err(|_| CryptoError::AuthFailed)?;
+        out.extend_from_slice(tag.as_slice());
+        Ok(())
+    }
+
     /// Seals `(header, plaintext)` into `[20-byte header][ciphertext][16-byte tag]`.
     pub fn seal(&self, header: &WireHeader, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
         let mut out = Vec::with_capacity(WIRE_HEADER_LEN + plaintext.len() + AEAD_TAG_LEN);
-        header.encode(&mut out);
-        let aad = &out[..WIRE_HEADER_LEN];
-        let mut body = plaintext.to_vec();
-        let kf = (u32::from(header.kind as u8) << 16) | u32::from(header.flags);
-        let nonce = build_nonce(self.tx_dir, header.seq, kf);
-        let tag = self
-            .tx
-            .encrypt_in_place_detached(&nonce, aad, &mut body)
-            .map_err(|_| CryptoError::AuthFailed)?;
-        out.extend_from_slice(&body);
-        out.extend_from_slice(tag.as_slice());
+        self.seal_into(&[], header, plaintext, &mut out)?;
         Ok(out)
     }
 
-    /// Authenticates and opens a sealed datagram into `(header, plaintext)`.
+    /// Authenticates, enforces anti-replay protection, and opens a sealed datagram into `(header, plaintext)`.
     pub fn open(&self, datagram: &[u8]) -> Result<(WireHeader, Vec<u8>), CryptoError> {
         let (header, rest) = WireHeader::decode(datagram)?;
         if rest.len() < AEAD_TAG_LEN {
@@ -131,6 +202,11 @@ impl SessionCipher {
         self.rx
             .decrypt_in_place_detached(&nonce, aad, &mut body, tag)
             .map_err(|_| CryptoError::AuthFailed)?;
+        if let Ok(mut win) = self.replay.lock() {
+            if !win.check_and_accept(header.seq) {
+                return Err(CryptoError::ReplayedPacket);
+            }
+        }
         Ok((header, body))
     }
 }
@@ -141,7 +217,7 @@ mod tests {
     use sw_proto::{PacketKind, PROTOCOL_VERSION};
 
     #[test]
-    fn x25519_aead_round_trips_and_rejects_tampering() {
+    fn x25519_aead_round_trips_and_rejects_tampering_and_replays() {
         let host_kp = EphemeralKeypair::generate();
         let client_kp = EphemeralKeypair::generate();
         let c_nonce = [1u8; 16];
@@ -161,6 +237,19 @@ mod tests {
         let (dec_hdr, plain) = client_cipher.open(&sealed).unwrap();
         assert_eq!(dec_hdr, hdr);
         assert_eq!(plain, b"cursor-payload");
+
+        // Exact replay of an authenticated packet must be rejected
+        assert!(matches!(
+            client_cipher.open(&sealed),
+            Err(CryptoError::ReplayedPacket)
+        ));
+
+        // Slightly out-of-order prior packet within the 128-packet window must still be accepted
+        let hdr_earlier = WireHeader { seq: 7, ..hdr };
+        let sealed_earlier = host_cipher.seal(&hdr_earlier, b"ooo-ok").unwrap();
+        let (dec_earlier, plain_earlier) = client_cipher.open(&sealed_earlier).unwrap();
+        assert_eq!(dec_earlier.seq, 7);
+        assert_eq!(plain_earlier, b"ooo-ok");
 
         // Flip 1 bit in header (AAD) -> must fail auth
         sealed[10] ^= 0x01;

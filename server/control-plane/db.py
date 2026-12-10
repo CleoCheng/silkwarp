@@ -125,6 +125,13 @@ class Database:
                 expires_at TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+            CREATE INDEX IF NOT EXISTS idx_devices_owner_visibility ON devices(owner_user_id, visibility);
+            CREATE INDEX IF NOT EXISTS idx_devices_last_seen ON devices(last_seen);
+            CREATE INDEX IF NOT EXISTS idx_pair_requests_host_status ON pair_requests(host_device_id, status, created_at);
+            CREATE INDEX IF NOT EXISTS idx_invites_user_id ON invites(user_id);
             """
         )
         self._conn.commit()
