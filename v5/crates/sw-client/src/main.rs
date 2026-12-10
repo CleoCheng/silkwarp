@@ -60,10 +60,24 @@ struct Args {
     bench_seconds: u64,
 }
 
+#[cfg(windows)]
+fn enable_high_res_timer() {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(uperiod: u32) -> u32;
+    }
+    unsafe {
+        let _ = timeBeginPeriod(1);
+    }
+}
+
 // CRITICAL on Windows: Win32 HWND message queues (`PeekMessageW`) and `ACTIVE_STATE` thread_local
 // MUST stay on the exact OS thread that created the window across every `.await`!
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_high_res_timer();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

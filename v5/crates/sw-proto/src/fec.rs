@@ -142,6 +142,8 @@ struct PartialFrame {
     recovered_shards: u16,
     highest_shard_seen: u16,
     first_seen: Instant,
+    last_shard_at: Instant,
+    first_gap_at: Option<Instant>,
     last_nack_at: Option<Instant>,
     nack_rounds: u8,
 }
@@ -164,15 +166,18 @@ impl PartialFrame {
             recovered_shards: 0,
             highest_shard_seen: hdr.shard_idx,
             first_seen: now,
+            last_shard_at: now,
+            first_gap_at: None,
             last_nack_at: None,
             nack_rounds: 0,
         }
     }
 
-    fn insert(&mut self, hdr: &VideoShardHeader, payload: &[u8]) -> Result<(), ProtoError> {
+    fn insert(&mut self, hdr: &VideoShardHeader, payload: &[u8], now: Instant) -> Result<(), ProtoError> {
         if payload.len() != self.shard_len {
             return Err(ProtoError::Corrupted("mismatched shard length within frame"));
         }
+        self.last_shard_at = now;
         if hdr.shard_idx > self.highest_shard_seen {
             self.highest_shard_seen = hdr.shard_idx;
         }
@@ -193,6 +198,13 @@ impl PartialFrame {
             }
         }
         self.try_recover();
+        let has_gap = usize::from(self.data_count_present)
+            < usize::from(self.highest_shard_seen).min(usize::from(self.data_shards));
+        if has_gap {
+            self.first_gap_at.get_or_insert(now);
+        } else {
+            self.first_gap_at = None;
+        }
         Ok(())
     }
 
@@ -399,7 +411,7 @@ impl FecFrameAssembler {
             .frames
             .entry(hdr.frame_id)
             .or_insert_with(|| PartialFrame::new(hdr, payload.len(), now));
-        entry.insert(hdr, payload)?;
+        entry.insert(hdr, payload, now)?;
 
         if entry.is_complete() {
             let pf = self.frames.remove(&hdr.frame_id).unwrap();
@@ -466,7 +478,17 @@ impl FecFrameAssembler {
         let expired: Vec<u32> = self
             .frames
             .iter()
-            .filter(|(_, pf)| now.saturating_duration_since(pf.first_seen) >= self.reorder_grace(pf.is_keyframe()))
+            .filter(|(_, pf)| {
+                let age = now.saturating_duration_since(pf.first_seen);
+                let idle = now.saturating_duration_since(pf.last_shard_at);
+                let hard_cap = if pf.is_keyframe() {
+                    Duration::from_millis(280)
+                } else {
+                    Duration::from_millis(180)
+                };
+                age >= hard_cap
+                    || (age >= self.reorder_grace(pf.is_keyframe()) && idle >= Duration::from_millis(20))
+            })
             .map(|(&fid, _)| fid)
             .collect();
         for fid in expired {
@@ -484,8 +506,8 @@ impl FecFrameAssembler {
         out
     }
 
-    /// Generates targeted 1-RTT `NackPacket` retransmission requests for missing shards in
-    /// stalled/gapped incomplete frames so minor/burst drops heal without needing a huge IDR.
+    /// Generates targeted 1-RTT `NackPacket` retransmission requests for genuinely missing shards
+    /// without falsely firing while a large frame is still actively being paced across the wire!
     pub fn poll_nacks(&mut self, now: Instant) -> Vec<NackPacket> {
         let interval = self.nack_interval();
         let highest_seen = self.highest_frame_seen;
@@ -499,18 +521,20 @@ impl FecFrameAssembler {
                     continue;
                 }
             }
-            let age = now.saturating_duration_since(pf.first_seen);
+            let idle = now.saturating_duration_since(pf.last_shard_at);
             let newer_frame_arrived = highest_seen > fid;
-            let has_internal_gap = usize::from(pf.data_count_present)
-                < usize::from(pf.highest_shard_seen).min(usize::from(pf.data_shards));
-            let should_nack = (newer_frame_arrived && age >= Duration::from_millis(8))
-                || (has_internal_gap && age >= Duration::from_millis(12))
-                || (pf.is_keyframe() && age >= Duration::from_millis(18))
-                || age >= Duration::from_millis(28);
-            if !should_nack {
+            let gap_confirmed = pf
+                .first_gap_at
+                .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(10));
+            let next_frame_gap = newer_frame_arrived && idle >= Duration::from_millis(8);
+            let tail_stalled = idle >= Duration::from_millis(32);
+
+            if !gap_confirmed && !next_frame_gap && !tail_stalled {
                 continue;
             }
-            let up_to_end = newer_frame_arrived || age >= Duration::from_millis(18);
+            // Only request tail shards beyond `highest_shard_seen` if host moved on to a newer frame
+            // OR the current frame went completely silent for >= 32ms (zero spurious NACKs during pacing!).
+            let up_to_end = next_frame_gap || tail_stalled;
             let missing = pf.missing_data_shards(up_to_end);
             if !missing.is_empty() {
                 pf.last_nack_at = Some(now);
@@ -619,5 +643,42 @@ mod tests {
         assert_eq!(delivered[1].bytes, f2_data);
         assert_eq!(asm.dropped_frames, 0);
         assert_eq!(asm.nack_recovered_frames, 1);
+    }
+
+    #[test]
+    fn paced_large_frame_without_loss_emits_zero_spurious_nacks() {
+        let frame_data: Vec<u8> = (0..45_000u32).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        let shards = encode_frame_shards(
+            1,
+            VideoCodec::Hevc,
+            frame_flags::KEYFRAME,
+            2560,
+            1440,
+            1000,
+            &frame_data,
+            1024,
+            120,
+        );
+        let mut asm = FecFrameAssembler::new(12);
+        let t0 = Instant::now();
+        let mut delivered = None;
+
+        // Deliver all ~50 shards smoothly over 50ms (1ms per shard) with zero loss!
+        for (idx, s) in shards.iter().enumerate() {
+            let now = t0 + Duration::from_millis(idx as u64);
+            if let Some(f) = asm.push_shard_at(&s.header, &s.payload, now).unwrap() {
+                delivered = Some(f);
+            }
+            let nacks = asm.poll_nacks(now);
+            assert!(
+                nacks.is_empty(),
+                "actively paced lossless frame must emit 0 spurious NACKs (fired at shard {idx})"
+            );
+        }
+        let f = delivered.expect("frame must complete cleanly");
+        assert_eq!(f.bytes, frame_data);
+        assert_eq!(asm.total_nacks_sent, 0);
+        assert_eq!(asm.nack_recovered_frames, 0);
+        assert_eq!(asm.dropped_frames, 0);
     }
 }

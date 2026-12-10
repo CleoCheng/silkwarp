@@ -321,10 +321,32 @@ impl EncryptedUdpSession {
             cache.insert_frame(frame_id, cached_shards.clone());
         }
 
-        // Dynamic token-bucket pacing (~1.6x current ABR bitrate, bounded to [6 Mbps, 48 Mbps]):
-        // prevents both Wi-Fi/PPPoE tail-drop on huge 4K IDRs and bufferbloat during congestion!
-        let pace_kbps = (u64::from(pacing_bitrate_kbps.max(800)) * 16 / 10).clamp(6_000, 48_000);
-        let pace_enabled = count > 6;
+        // Route-aware dynamic token-bucket pacing:
+        // - DirectLan: gigabit links fly unthrottled for normal frames; only pace giant >28-shard bursts (>=60 Mbps).
+        // - PublicP2P / PublicRelay: smooth at ~2.2x live ABR bitrate (6–60 Mbps) so router/Wi-Fi queues never burst-drop
+        //   without artificially choking 2K/4K frame cadence!
+        let is_kf = (frame_flags & sw_proto::frame_flags::KEYFRAME) != 0;
+        let (pace_enabled, batch_shards, pace_kbps, max_budget_us) = match self.route_mode {
+            RouteMode::DirectLan => (
+                count > 28,
+                6usize,
+                (u64::from(pacing_bitrate_kbps.max(20_000)) * 3).clamp(60_000, 120_000),
+                if is_kf { 22_000u64 } else { 14_000u64 },
+            ),
+            RouteMode::PublicP2P | RouteMode::PublicRelay => {
+                let target_pace = if pacing_bitrate_kbps < 4_500 {
+                    (u64::from(pacing_bitrate_kbps.max(800)) * 22 / 10).clamp(4_000, 10_000)
+                } else {
+                    (u64::from(pacing_bitrate_kbps) * 22 / 10).clamp(10_000, 60_000)
+                };
+                (
+                    count > 8,
+                    4usize,
+                    target_pace,
+                    if is_kf { 45_000u64 } else { 22_000u64 },
+                )
+            }
+        };
         let frame_start = Instant::now();
         let mut bytes_sent: u64 = 0;
 
@@ -333,13 +355,12 @@ impl EncryptedUdpSession {
                 .await?;
             bytes_sent = bytes_sent.saturating_add(payload.len() as u64 + 64);
 
-            if pace_enabled && (idx + 1) % 2 == 0 && idx + 1 < count {
+            if pace_enabled && (idx + 1) % batch_shards == 0 && idx + 1 < count {
                 let elapsed_us = frame_start.elapsed().as_micros() as u64;
-                // Cap total per-frame pacing budget at 55ms so capture cadence never stalls indefinitely.
-                if elapsed_us < 55_000 {
+                if elapsed_us < max_budget_us {
                     let ideal_us = (bytes_sent * 8_000) / pace_kbps;
-                    if ideal_us > elapsed_us + 800 {
-                        let sleep_ms = ((ideal_us - elapsed_us) / 1000).clamp(1, 4);
+                    if ideal_us > elapsed_us + 1_200 {
+                        let sleep_ms = ((ideal_us - elapsed_us) / 1000).clamp(1, 3);
                         tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                     }
                 }
@@ -360,7 +381,7 @@ impl EncryptedUdpSession {
         for (idx, (flags, payload)) in to_send.into_iter().enumerate() {
             self.send_packet(PacketKind::VideoShard, flags, &payload)
                 .await?;
-            if (idx + 1) % 4 == 0 && idx + 1 < sent {
+            if (idx + 1) % 6 == 0 && idx + 1 < sent {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
