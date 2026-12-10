@@ -162,7 +162,7 @@ mod win_impl {
         last_pos: POINT,
         last_visible: bool,
         last_os_hcursor: isize,
-        last_os_cursor_poll: Instant,
+        last_os_cursor_poll: Option<Instant>,
         dxgi_empty_timeouts: u32,
         dxgi_reinit_no_frame: u32,
         dxgi_prefer_legacy_v1: bool,
@@ -175,7 +175,7 @@ mod win_impl {
         frozen_dxgi_fallback: bool,
         nudged_zero_dxgi: bool,
         last_gdi_hash: u64,
-        last_gdi_probe_at: Instant,
+        last_gdi_probe_at: Option<Instant>,
         last_input_seq: u64,
         last_input_at: Option<Instant>,
         input_events_since_dxgi_frame: u32,
@@ -351,7 +351,7 @@ mod win_impl {
                         last_pos: POINT { x: 0, y: 0 },
                         last_visible: false,
                         last_os_hcursor: 0,
-                        last_os_cursor_poll: Instant::now() - Duration::from_secs(1),
+                        last_os_cursor_poll: None,
                         dxgi_empty_timeouts: 0,
                         dxgi_reinit_no_frame: 0,
                         dxgi_prefer_legacy_v1: false,
@@ -364,7 +364,7 @@ mod win_impl {
                         frozen_dxgi_fallback: false,
                         nudged_zero_dxgi: false,
                         last_gdi_hash: 0,
-                        last_gdi_probe_at: Instant::now() - Duration::from_secs(1),
+                        last_gdi_probe_at: None,
                         last_input_seq: 0,
                         last_input_at: None,
                         input_events_since_dxgi_frame: 0,
@@ -410,7 +410,7 @@ mod win_impl {
                 last_pos: POINT { x: 0, y: 0 },
                 last_visible: false,
                 last_os_hcursor: 0,
-                last_os_cursor_poll: Instant::now() - Duration::from_secs(1),
+                last_os_cursor_poll: None,
                 dxgi_empty_timeouts: 0,
                 dxgi_reinit_no_frame: 0,
                 dxgi_prefer_legacy_v1: false,
@@ -423,7 +423,7 @@ mod win_impl {
                 frozen_dxgi_fallback: false,
                 nudged_zero_dxgi: false,
                 last_gdi_hash: 0,
-                last_gdi_probe_at: Instant::now() - Duration::from_secs(1),
+                last_gdi_probe_at: None,
                 last_input_seq: 0,
                 last_input_at: None,
                 input_events_since_dxgi_frame: 0,
@@ -742,7 +742,7 @@ mod win_impl {
                 x: i32::MIN,
                 y: i32::MIN,
             };
-            self.last_os_cursor_poll = Instant::now() - Duration::from_secs(1);
+            self.last_os_cursor_poll = None;
             if let CaptureBackend::GdiFallback { last_hcursor, .. } = &mut self.backend {
                 *last_hcursor = 0;
             }
@@ -992,7 +992,7 @@ mod win_impl {
                     self.frozen_dxgi_fallback = false;
                     self.nudged_zero_dxgi = false;
                     self.last_gdi_hash = 0;
-                    self.last_gdi_probe_at = Instant::now() - Duration::from_secs(1);
+                    self.last_gdi_probe_at = None;
                     self.input_events_since_dxgi_frame = 0;
                     self.gdi_probe_buf = None;
                     self.backend_name = "dxgi_duplication";
@@ -1536,7 +1536,7 @@ mod win_impl {
                 self.consecutive_black_frames = 0;
                 self.seeded_by_gdi = true;
                 self.last_gdi_hash = result.2;
-                self.last_gdi_probe_at = Instant::now();
+                self.last_gdi_probe_at = Some(Instant::now());
             }
             let (os_shape, os_state) = self.poll_os_cursor_hybrid(true);
             result.0.map(|tex| CapturedFrame {
@@ -1562,18 +1562,24 @@ mod win_impl {
             }
             let startup_zero = self.dxgi_real_frames == 0
                 && self.dxgi_started_at.elapsed() >= Duration::from_millis(450)
-                && self.last_gdi_probe_at.elapsed() >= Duration::from_millis(250);
+                && self
+                    .last_gdi_probe_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(250));
             let input_stalled = self
                 .last_input_at
                 .is_some_and(|t| t > self.last_dxgi_frame_at && t.elapsed() >= Duration::from_millis(240))
-                && self.last_gdi_probe_at.elapsed() >= Duration::from_millis(280);
+                && self
+                    .last_gdi_probe_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(280));
             let idle_check = self.last_dxgi_frame_at.elapsed() >= Duration::from_secs(3)
-                && self.last_gdi_probe_at.elapsed() >= Duration::from_secs(2);
+                && self
+                    .last_gdi_probe_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
 
             if !startup_zero && !input_stalled && !idle_check {
                 return None;
             }
-            self.last_gdi_probe_at = Instant::now();
+            self.last_gdi_probe_at = Some(Instant::now());
 
             // Give healthy DXGI one gentle desktop repaint nudge before declaring 0-frame DXGI frozen.
             if self.dxgi_real_frames == 0
@@ -1687,10 +1693,14 @@ mod win_impl {
         /// Polls Win32 `GetCursorInfo` as a hybrid fallback when DXGI Desktop Duplication on an Indirect
         /// Virtual Display (e.g. `GameViewer` / `SudoVDA` / Intel Iris Xe) leaves `LastMouseUpdateTime == 0`.
         fn poll_os_cursor_hybrid(&mut self, force_initial: bool) -> (Option<CursorShape>, Option<CursorState>) {
-            if !force_initial && self.last_os_cursor_poll.elapsed() < Duration::from_millis(16) {
+            if !force_initial
+                && self
+                    .last_os_cursor_poll
+                    .is_some_and(|t| t.elapsed() < Duration::from_millis(16))
+            {
                 return (None, None);
             }
-            self.last_os_cursor_poll = Instant::now();
+            self.last_os_cursor_poll = Some(Instant::now());
             unsafe {
                 let mut ci = CURSORINFO {
                     cbSize: std::mem::size_of::<CURSORINFO>() as u32,

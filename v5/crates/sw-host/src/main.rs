@@ -8,6 +8,8 @@
 //!   - Cursor: Independent cursor shape bitmap (RLE + 64-bit hash dedup) & state channel
 //!   - Multi-Platform Control: Multi-monitor live switch, Android/HarmonyOS multi-touch translation, bidirectional clipboard, remote system actions
 
+mod file_receiver;
+
 use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
@@ -18,8 +20,9 @@ use sw_audio_win::{get_host_master_mute, set_host_master_mute, WasapiLoopbackCap
 use sw_capture_win::DxgiCapture;
 use sw_codec_win::MfHardwareEncoder;
 use sw_proto::{
-    abr::{AbrConfig, AbrController, CongestionState},
+    abr::{AbrConfig, AbrController, CongestionState, ResolutionScale},
     cursor::CursorShapeCache,
+    file_transfer::FileTransferPacket,
     frame_flags,
     relay::{hash_auth_secret, hash_host_id, RelayMessage},
     ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, FeedbackReport,
@@ -27,9 +30,11 @@ use sw_proto::{
 };
 use sw_transport::{
     accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us,
-    resolve_ipv4_endpoints, HostRelayConfig,
+    resolve_ipv4_endpoints, EncryptedUdpSession, HostRelayConfig,
 };
 use tokio::sync::mpsc;
+
+const ARS_SWITCH_COOLDOWN: Duration = Duration::from_secs(6);
 
 #[derive(Parser, Debug)]
 #[command(name = "sw-host", about = "SilkWarp v5 Native Hardware Streaming Host")]
@@ -58,6 +63,9 @@ struct Args {
     /// Mute host speakers while client is connected (auto-restored on disconnect)
     #[arg(long, default_value_t = false)]
     mute_host: bool,
+    /// Disable Adaptive Resolution Scaling (ARS) on extreme weak links (ARS is enabled by default)
+    #[arg(long, default_value_t = false)]
+    no_ars: bool,
     /// Public sw-relay endpoint(s) (e.g. relay.example.com:19851), repeatable for multi-relay redundancy
     #[arg(long)]
     relay: Vec<String>,
@@ -549,6 +557,120 @@ impl Drop for HighResTimerGuard {
     }
 }
 
+async fn send_display_list(
+    session: &EncryptedUdpSession,
+    active_index: u8,
+    displays: &[DisplayInfo],
+) {
+    let pkt = DisplayListPacket {
+        active_index,
+        displays: displays.to_vec(),
+    };
+    let mut dl_buf = Vec::new();
+    pkt.encode(&mut dl_buf);
+    let _ = session.send_packet(PacketKind::DisplayList, 0, &dl_buf).await;
+}
+
+fn elapsed_since_or_ready(last: Option<Instant>) -> Duration {
+    last.map(|t| t.elapsed()).unwrap_or(Duration::MAX)
+}
+
+fn needs_topology_encoder_rebuild(
+    width: u32,
+    height: u32,
+    encoder_dev_gen: u64,
+    live_w: u32,
+    live_h: u32,
+    live_gen: u64,
+) -> bool {
+    live_w != width || live_h != height || live_gen != encoder_dev_gen
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_encoder_native_and_sync_displays(
+    capture: &DxgiCapture,
+    session: &EncryptedUdpSession,
+    codec: VideoCodec,
+    target_fps: u16,
+    active_monitor_idx: u8,
+    abr: &mut AbrController,
+    encoder: &mut MfHardwareEncoder,
+    width: &mut u32,
+    height: &mut u32,
+    active_ars_scale: &mut ResolutionScale,
+    last_ars_switch_at: &mut Option<Instant>,
+    encoder_dev_gen: &mut u64,
+    last_backend_name: &mut &'static str,
+    consecutive_encode_errors: &mut u32,
+    next_force_idr: &mut bool,
+    last_idr_at: &mut Option<Instant>,
+    displays: &mut Vec<DisplayInfo>,
+    reason: &'static str,
+) -> bool {
+    abr.reset_resolution_scale();
+    let (live_w, live_h) = capture.dimensions();
+    let live_gen = capture.device_generation();
+    match MfHardwareEncoder::new_scaled(
+        capture.device().clone(),
+        capture.context().clone(),
+        codec,
+        live_w,
+        live_h,
+        live_w,
+        live_h,
+        u32::from(target_fps.max(1)),
+        abr.current_bitrate_kbps().max(800),
+    ) {
+        Ok(rebuilt) => {
+            *encoder = rebuilt;
+            *width = live_w;
+            *height = live_h;
+            *active_ars_scale = ResolutionScale::Full;
+            *last_ars_switch_at = Some(Instant::now());
+            #[cfg(windows)]
+            sync_active_monitor_rect(capture.active_monitor_rect());
+            *encoder_dev_gen = live_gen;
+            *last_backend_name = capture.backend_name;
+            *consecutive_encode_errors = 0;
+            *next_force_idr = true;
+            *last_idr_at = None;
+            *displays = capture.list_displays();
+            #[cfg(windows)]
+            decorate_displays_with_input_status(displays);
+            send_display_list(session, active_monitor_idx, displays).await;
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                live_w,
+                live_h,
+                reason,
+                "Failed to rebuild native encoder; topology guard will retry"
+            );
+            false
+        }
+    }
+}
+
+fn should_trigger_ars_switch(
+    ars_enabled: bool,
+    active: ResolutionScale,
+    recommended: ResolutionScale,
+    elapsed_since_last: Duration,
+) -> Option<ResolutionScale> {
+    let desired = if ars_enabled {
+        recommended
+    } else {
+        ResolutionScale::Full
+    };
+    if desired != active && elapsed_since_last >= ARS_SWITCH_COOLDOWN {
+        Some(desired)
+    } else {
+        None
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     #[cfg(windows)]
@@ -582,7 +704,7 @@ async fn main() -> Result<()> {
             width,
             height,
             u32::from(args.fps.max(1)),
-            args.bitrate_kbps.max(2_500),
+            args.bitrate_kbps.max(800),
         ) {
             Ok(_) => VideoCodec::Hevc,
             Err(err) => {
@@ -637,6 +759,7 @@ async fn main() -> Result<()> {
         fps = args.fps,
         bitrate_kbps = args.bitrate_kbps,
         audio = !args.no_audio,
+        ars = !args.no_ars,
         public_relays = resolved_relays.len(),
         host_id = %args.host_id,
         "SilkWarp v5 native host ready; waiting for client handshake"
@@ -772,7 +895,7 @@ async fn main() -> Result<()> {
             width,
             height,
             u32::from(neg.target_fps.max(1)),
-            neg.target_bitrate_kbps.max(2_500),
+            neg.target_bitrate_kbps.max(800),
         ) {
             Ok(enc) => enc,
             Err(err) => {
@@ -808,6 +931,13 @@ async fn main() -> Result<()> {
             // Keep >=14% striped XOR FEC floor on public relay so single/double packet jitter recovers in 0ms!
             abr.set_baseline_fec_permille(140);
         }
+
+        let ars_enabled = !args.no_ars;
+        let mut active_ars_scale = ResolutionScale::Full;
+        let mut last_ars_switch_at: Option<Instant> = None;
+
+        let (ft_tx, ft_rx) = mpsc::channel::<FileTransferPacket>(256);
+        let ft_task = tokio::spawn(file_receiver::run_file_receiver_task(ft_rx, session.clone()));
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
         let rx_session = session.clone();
@@ -864,6 +994,12 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
+                        PacketKind::FileTransfer => {
+                            // Non-blocking try_send isolates disk I/O completely from the <0.1ms input/NACK hot path!
+                            if let Ok(fp) = FileTransferPacket::decode(&body) {
+                                let _ = ft_tx.try_send(fp);
+                            }
+                        }
                         PacketKind::Ping => {
                             let _ = rx_session.send_packet(PacketKind::Pong, 0, &body).await;
                         }
@@ -888,7 +1024,7 @@ async fn main() -> Result<()> {
         let frame_interval = Duration::from_micros(1_000_000 / u64::from(neg.target_fps.max(1)));
         let mut frame_id: u32 = 1;
         let mut next_force_idr = true;
-        let mut last_idr_at = Instant::now() - Duration::from_secs(10);
+        let mut last_idr_at: Option<Instant> = None;
         let mut disconnect = false;
         let mut last_encode_at = Instant::now();
         let mut last_relay_keepalive = Instant::now();
@@ -900,7 +1036,7 @@ async fn main() -> Result<()> {
         let mut reg_buf = Vec::with_capacity(32);
         let mut cursor_state_buf = Vec::with_capacity(16);
         let mut last_display_keepawake = Instant::now();
-        let mut last_black_wake = Instant::now() - Duration::from_secs(10);
+        let mut last_black_wake: Option<Instant> = None;
         let mut consecutive_encode_errors: u32 = 0;
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
@@ -965,12 +1101,69 @@ async fn main() -> Result<()> {
                 match msg {
                     HostControlMsg::Feedback(fb) => {
                         let decision = abr.on_feedback(&fb);
-                        if decision.should_reconfigure_encoder {
+                        let mut rebuilt_for_ars = false;
+                        if let Some(desired_scale) = should_trigger_ars_switch(
+                            ars_enabled,
+                            active_ars_scale,
+                            decision.recommended_scale,
+                            elapsed_since_or_ready(last_ars_switch_at),
+                        ) {
+                            let (enc_w, enc_h) = desired_scale.scale_dimensions(width, height);
+                            if (enc_w, enc_h) == encoder.encoded_dimensions() {
+                                active_ars_scale = desired_scale;
+                                last_ars_switch_at = Some(Instant::now());
+                            } else {
+                                // CRITICAL: keep `width`/`height` as capture source size and NEVER
+                                // touch `ACTIVE_MON_*` physical rect so mouse clicks stay pixel-exact!
+                                match MfHardwareEncoder::new_scaled(
+                                    capture.device().clone(),
+                                    capture.context().clone(),
+                                    neg.preferred_codec,
+                                    width,
+                                    height,
+                                    enc_w,
+                                    enc_h,
+                                    u32::from(neg.target_fps.max(1)),
+                                    decision.target_bitrate_kbps.max(800),
+                                ) {
+                                    Ok(rebuilt) => {
+                                        tracing::info!(
+                                            src_w = width,
+                                            src_h = height,
+                                            enc_w,
+                                            enc_h,
+                                            old_scale = active_ars_scale.percent(),
+                                            new_scale = desired_scale.percent(),
+                                            bitrate_kbps = decision.target_bitrate_kbps,
+                                            "ARS dynamic resolution switch applied (zero-copy GPU scale)"
+                                        );
+                                        encoder = rebuilt;
+                                        active_ars_scale = desired_scale;
+                                        last_ars_switch_at = Some(Instant::now());
+                                        consecutive_encode_errors = 0;
+                                        next_force_idr = true;
+                                        last_idr_at = None;
+                                        rebuilt_for_ars = true;
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            %err,
+                                            enc_w,
+                                            enc_h,
+                                            "ARS encoder rebuild failed; keeping current scale"
+                                        );
+                                        last_ars_switch_at = Some(Instant::now());
+                                    }
+                                }
+                            }
+                        }
+                        if !rebuilt_for_ars && decision.should_reconfigure_encoder {
                             let ok = encoder.set_bitrate_kbps(decision.target_bitrate_kbps);
                             tracing::info!(
                                 bitrate_kbps = decision.target_bitrate_kbps,
                                 fec_permille = decision.fec_ratio_permille,
                                 state = ?decision.state,
+                                scale_pct = active_ars_scale.percent(),
                                 applied_live = ok,
                                 "GCC-ABR live bitrate adjustment (zero restart)"
                             );
@@ -982,12 +1175,48 @@ async fn main() -> Result<()> {
                     HostControlMsg::Reconfig(rc) => {
                         if rc.target_bitrate_kbps > 0 {
                             let d = abr.set_user_target_bitrate(rc.target_bitrate_kbps);
-                            let ok = encoder.set_bitrate_kbps(d.target_bitrate_kbps);
-                            tracing::info!(
-                                target_bitrate_kbps = d.target_bitrate_kbps,
-                                applied_live = ok,
-                                "Client requested live bitrate reconfigure (zero restart)"
-                            );
+                            // When user explicitly raises bitrate >= 3500 kbps, bypass 6s cooldown and snap back to Full!
+                            if d.recommended_scale == ResolutionScale::Full
+                                && active_ars_scale != ResolutionScale::Full
+                            {
+                                match MfHardwareEncoder::new_scaled(
+                                    capture.device().clone(),
+                                    capture.context().clone(),
+                                    neg.preferred_codec,
+                                    width,
+                                    height,
+                                    width,
+                                    height,
+                                    u32::from(neg.target_fps.max(1)),
+                                    d.target_bitrate_kbps.max(800),
+                                ) {
+                                    Ok(rebuilt) => {
+                                        encoder = rebuilt;
+                                        active_ars_scale = ResolutionScale::Full;
+                                        last_ars_switch_at = Some(Instant::now());
+                                        consecutive_encode_errors = 0;
+                                        next_force_idr = true;
+                                        last_idr_at = None;
+                                        tracing::info!(
+                                            target_bitrate_kbps = d.target_bitrate_kbps,
+                                            width,
+                                            height,
+                                            "Client raised bitrate; restored native resolution immediately"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, "Failed to restore native resolution on user bitrate increase");
+                                        let _ = encoder.set_bitrate_kbps(d.target_bitrate_kbps);
+                                    }
+                                }
+                            } else {
+                                let ok = encoder.set_bitrate_kbps(d.target_bitrate_kbps);
+                                tracing::info!(
+                                    target_bitrate_kbps = d.target_bitrate_kbps,
+                                    applied_live = ok,
+                                    "Client requested live bitrate reconfigure (zero restart)"
+                                );
+                            }
                         }
                         if rc.host_mute_mode == 1 {
                             cur_host_muted = false;
@@ -1001,10 +1230,32 @@ async fn main() -> Result<()> {
                             && capture.switch_monitor(u32::from(rc.monitor_index)).unwrap_or(false)
                         {
                             active_monitor_idx = rc.monitor_index;
-                            #[cfg(windows)]
-                            sync_active_monitor_rect(capture.active_monitor_rect());
-                            next_force_idr = true;
-                            tracing::info!(monitor = active_monitor_idx, "Switched active host monitor live");
+                            let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
+                                &capture,
+                                &session,
+                                neg.preferred_codec,
+                                neg.target_fps,
+                                active_monitor_idx,
+                                &mut abr,
+                                &mut encoder,
+                                &mut width,
+                                &mut height,
+                                &mut active_ars_scale,
+                                &mut last_ars_switch_at,
+                                &mut encoder_dev_gen,
+                                &mut last_backend_name,
+                                &mut consecutive_encode_errors,
+                                &mut next_force_idr,
+                                &mut last_idr_at,
+                                &mut displays,
+                                "monitor_select",
+                            )
+                            .await;
+                            tracing::info!(
+                                monitor = active_monitor_idx,
+                                rebuilt_ok,
+                                "Switched active host monitor live"
+                            );
                         }
                         if rc.force_keyframe {
                             next_force_idr = true;
@@ -1014,7 +1265,8 @@ async fn main() -> Result<()> {
                                 && !rc.request_cursor_shape
                                 && frame_id > 15
                                 && (abr.state() == CongestionState::Overusing
-                                    || last_idr_at.elapsed() < Duration::from_secs(4))
+                                    || last_idr_at
+                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(4)))
                             {
                                 let d = abr.on_pli_loss_hint();
                                 if d.should_reconfigure_encoder {
@@ -1053,9 +1305,32 @@ async fn main() -> Result<()> {
                                     let next_mon = (active_monitor_idx + 1) % (displays.len() as u8);
                                     if capture.switch_monitor(u32::from(next_mon)).unwrap_or(false) {
                                         active_monitor_idx = next_mon;
-                                        #[cfg(windows)]
-                                        sync_active_monitor_rect(capture.active_monitor_rect());
-                                        next_force_idr = true;
+                                        let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
+                                            &capture,
+                                            &session,
+                                            neg.preferred_codec,
+                                            neg.target_fps,
+                                            active_monitor_idx,
+                                            &mut abr,
+                                            &mut encoder,
+                                            &mut width,
+                                            &mut height,
+                                            &mut active_ars_scale,
+                                            &mut last_ars_switch_at,
+                                            &mut encoder_dev_gen,
+                                            &mut last_backend_name,
+                                            &mut consecutive_encode_errors,
+                                            &mut next_force_idr,
+                                            &mut last_idr_at,
+                                            &mut displays,
+                                            "switch_next_monitor",
+                                        )
+                                        .await;
+                                        tracing::info!(
+                                            monitor = active_monitor_idx,
+                                            rebuilt_ok,
+                                            "Switched to next host monitor live"
+                                        );
                                     }
                                 }
                             } else {
@@ -1082,7 +1357,7 @@ async fn main() -> Result<()> {
             #[cfg(windows)]
             capture.observe_input_seq(INPUT_ACTIVITY_SEQ.load(Ordering::Relaxed));
 
-            let captured = match capture.capture_next(timeout_ms) {
+            let mut captured = match capture.capture_next(timeout_ms) {
                 Ok(c) => c,
                 Err(err) => {
                     tracing::warn!(%err, "Transient capture error; guarded capture self-heal");
@@ -1091,25 +1366,18 @@ async fn main() -> Result<()> {
                 }
             };
 
-            if capture.backend_name != last_backend_name {
-                last_backend_name = capture.backend_name;
-                displays = capture.list_displays();
-                #[cfg(windows)]
-                decorate_displays_with_input_status(&mut displays);
-                let pkt = DisplayListPacket {
-                    active_index: active_monitor_idx,
-                    displays: displays.clone(),
-                };
-                let mut dl_buf = Vec::new();
-                pkt.encode(&mut dl_buf);
-                let _ = session.send_packet(PacketKind::DisplayList, 0, &dl_buf).await;
-            }
-
             // Live hot-plug resilience: whenever UU 超级屏 attaches/detaches, monitor resolution changes,
             // or DXGI <-> GDI switches adapters, immediately rebuild the hardware encoder on the new device & size!
             let (live_w, live_h) = capture.dimensions();
             let live_gen = capture.device_generation();
-            if live_w != width || live_h != height || live_gen != encoder_dev_gen {
+            if needs_topology_encoder_rebuild(
+                width,
+                height,
+                encoder_dev_gen,
+                live_w,
+                live_h,
+                live_gen,
+            ) {
                 tracing::info!(
                     old_w = width,
                     old_h = height,
@@ -1120,46 +1388,42 @@ async fn main() -> Result<()> {
                     backend = capture.backend_name,
                     "Display topology / resolution changed live; rebuilding hardware encoder seamlessly"
                 );
-                match MfHardwareEncoder::new(
-                    capture.device().clone(),
-                    capture.context().clone(),
+                let _ = rebuild_encoder_native_and_sync_displays(
+                    &capture,
+                    &session,
                     neg.preferred_codec,
-                    live_w,
-                    live_h,
-                    u32::from(neg.target_fps.max(1)),
-                    abr.current_bitrate_kbps().max(2_500),
-                ) {
-                    Ok(rebuilt) => {
-                        encoder = rebuilt;
-                        width = live_w;
-                        height = live_h;
-                        #[cfg(windows)]
-                        sync_active_monitor_rect(capture.active_monitor_rect());
-                        encoder_dev_gen = live_gen;
-                        consecutive_encode_errors = 0;
-                        next_force_idr = true;
-                        displays = capture.list_displays();
-                        #[cfg(windows)]
-                        decorate_displays_with_input_status(&mut displays);
-                        let pkt = DisplayListPacket {
-                            active_index: active_monitor_idx,
-                            displays: displays.clone(),
-                        };
-                        let mut dl_buf = Vec::new();
-                        pkt.encode(&mut dl_buf);
-                        let _ = session.send_packet(PacketKind::DisplayList, 0, &dl_buf).await;
-                    }
-                    Err(err) => {
-                        tracing::warn!(%err, live_w, live_h, "Failed to rebuild encoder on topology change; retrying next tick");
-                    }
-                }
+                    neg.target_fps,
+                    active_monitor_idx,
+                    &mut abr,
+                    &mut encoder,
+                    &mut width,
+                    &mut height,
+                    &mut active_ars_scale,
+                    &mut last_ars_switch_at,
+                    &mut encoder_dev_gen,
+                    &mut last_backend_name,
+                    &mut consecutive_encode_errors,
+                    &mut next_force_idr,
+                    &mut last_idr_at,
+                    &mut displays,
+                    "topology_change",
+                )
+                .await;
+            } else if capture.backend_name != last_backend_name {
+                last_backend_name = capture.backend_name;
+                displays = capture.list_displays();
+                #[cfg(windows)]
+                decorate_displays_with_input_status(&mut displays);
+                send_display_list(&session, active_monitor_idx, &displays).await;
             }
 
             // If capture detects a sustained solid-black / sleeping output (e.g. closed lid or sleeping virtual screen),
             // fire a gentle display-wake impulse every 3 seconds and probe alternate attached displays if present!
             #[cfg(windows)]
-            if capture.is_likely_black_screen() && last_black_wake.elapsed() >= Duration::from_secs(3) {
-                last_black_wake = Instant::now();
+            if capture.is_likely_black_screen()
+                && last_black_wake.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+            {
+                last_black_wake = Some(Instant::now());
                 tracing::warn!(
                     backend = capture.backend_name,
                     attached = capture.has_attached_dxgi_output(),
@@ -1184,8 +1448,34 @@ async fn main() -> Result<()> {
                     let alt = (active_monitor_idx + 1) % (displays.len() as u8);
                     if capture.switch_monitor(u32::from(alt)).unwrap_or(false) {
                         active_monitor_idx = alt;
-                        next_force_idr = true;
-                        tracing::info!(monitor = alt, "Auto-switched away from black/inactive output to alternate display");
+                        // Discard stale frame captured on the previous device before rebuilding encoder.
+                        captured = None;
+                        let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
+                            &capture,
+                            &session,
+                            neg.preferred_codec,
+                            neg.target_fps,
+                            active_monitor_idx,
+                            &mut abr,
+                            &mut encoder,
+                            &mut width,
+                            &mut height,
+                            &mut active_ars_scale,
+                            &mut last_ars_switch_at,
+                            &mut encoder_dev_gen,
+                            &mut last_backend_name,
+                            &mut consecutive_encode_errors,
+                            &mut next_force_idr,
+                            &mut last_idr_at,
+                            &mut displays,
+                            "black_screen_auto_switch",
+                        )
+                        .await;
+                        tracing::info!(
+                            monitor = alt,
+                            rebuilt_ok,
+                            "Auto-switched away from black/inactive output to alternate display"
+                        );
                     }
                 }
             }
@@ -1220,10 +1510,12 @@ async fn main() -> Result<()> {
                 // Avoid periodic 2s IDR spikes that cause micro-stutters; use 10s periodic IDR + instant <1 RTT PLI recovery!
                 let periodic_idr = frame_id == 1 || frame_id % (u32::from(neg.target_fps.max(1)) * 10) == 0;
                 let force_idr = periodic_idr
-                    || (next_force_idr && last_idr_at.elapsed() >= Duration::from_millis(160));
+                    || (next_force_idr
+                        && last_idr_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(160)));
                 if force_idr {
                     next_force_idr = false;
-                    last_idr_at = Instant::now();
+                    last_idr_at = Some(Instant::now());
                 }
                 let packets = match encoder.encode_bgra(&tex, force_idr) {
                     Ok(pkts) => {
@@ -1236,14 +1528,17 @@ async fn main() -> Result<()> {
                         next_force_idr = true;
                         if consecutive_encode_errors >= 3 {
                             tracing::warn!("Recreating MF hardware encoder cleanly after consecutive encode errors");
-                            if let Ok(rebuilt) = MfHardwareEncoder::new(
+                            let (enc_w, enc_h) = active_ars_scale.scale_dimensions(width, height);
+                            if let Ok(rebuilt) = MfHardwareEncoder::new_scaled(
                                 capture.device().clone(),
                                 capture.context().clone(),
                                 neg.preferred_codec,
                                 width,
                                 height,
+                                enc_w,
+                                enc_h,
                                 u32::from(neg.target_fps.max(1)),
-                                abr.current_bitrate_kbps().max(2_500),
+                                abr.current_bitrate_kbps().max(800),
                             ) {
                                 encoder = rebuilt;
                                 consecutive_encode_errors = 0;
@@ -1253,6 +1548,7 @@ async fn main() -> Result<()> {
                     }
                 };
                 last_encode_at = Instant::now();
+                let (enc_w, enc_h) = encoder.encoded_dimensions();
                 for pkt in packets {
                     if pkt.bytes.is_empty() {
                         continue;
@@ -1276,8 +1572,8 @@ async fn main() -> Result<()> {
                             frame_id,
                             encoder.codec,
                             flags,
-                            width as u16,
-                            height as u16,
+                            enc_w as u16,
+                            enc_h as u16,
                             capture_ts,
                             &pkt.bytes,
                             frame_fec,
@@ -1294,6 +1590,9 @@ async fn main() -> Result<()> {
             let _ = t.join();
         }
         rx_task.abort();
+        let _ = rx_task.await;
+        // Wait briefly for ft_task to exit cleanly after ft_tx drops so RAII deletes any incomplete `.swpart`.
+        let _ = tokio::time::timeout(Duration::from_millis(500), ft_task).await;
         if let Some(orig) = orig_host_muted {
             if cur_host_muted != orig {
                 let _ = set_host_master_mute(orig);
@@ -1309,4 +1608,96 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ars_switch_gating_respects_cooldown_and_no_ars_flag() {
+        // Enabled + cooldown elapsed -> switches to Medium
+        assert_eq!(
+            should_trigger_ars_switch(
+                true,
+                ResolutionScale::Full,
+                ResolutionScale::Medium,
+                Duration::from_secs(6)
+            ),
+            Some(ResolutionScale::Medium)
+        );
+        // Inside 6s cooldown -> suppressed to avoid ping-pong encoder rebuilds
+        assert_eq!(
+            should_trigger_ars_switch(
+                true,
+                ResolutionScale::Full,
+                ResolutionScale::Medium,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        // Same scale -> no rebuild
+        assert_eq!(
+            should_trigger_ars_switch(
+                true,
+                ResolutionScale::Medium,
+                ResolutionScale::Medium,
+                Duration::from_secs(30)
+            ),
+            None
+        );
+        // --no-ars forces Full (never downscales)
+        assert_eq!(
+            should_trigger_ars_switch(
+                false,
+                ResolutionScale::Full,
+                ResolutionScale::Low,
+                Duration::from_secs(30)
+            ),
+            None
+        );
+        // If somehow downscaled while disabled, snaps back to Full once cooldown allows
+        assert_eq!(
+            should_trigger_ars_switch(
+                false,
+                ResolutionScale::Medium,
+                ResolutionScale::Low,
+                Duration::from_secs(10)
+            ),
+            Some(ResolutionScale::Full)
+        );
+    }
+
+    #[test]
+    fn host_cli_parses_no_ars_default_false_and_explicit_true() {
+        let def = Args::try_parse_from(["sw-host"]).expect("default args");
+        assert!(!def.no_ars);
+        let disabled = Args::try_parse_from(["sw-host", "--no-ars"]).expect("--no-ars flag");
+        assert!(disabled.no_ars);
+    }
+
+    #[test]
+    fn cold_start_elapsed_or_ready_triggers_without_instant_underflow() {
+        assert!(elapsed_since_or_ready(None) >= ARS_SWITCH_COOLDOWN);
+        assert_eq!(
+            should_trigger_ars_switch(
+                true,
+                ResolutionScale::Full,
+                ResolutionScale::Medium,
+                elapsed_since_or_ready(None)
+            ),
+            Some(ResolutionScale::Medium)
+        );
+        assert!(elapsed_since_or_ready(Some(Instant::now())) < ARS_SWITCH_COOLDOWN);
+    }
+
+    #[test]
+    fn topology_rebuild_predicate_prevents_double_rebuild_when_gen_is_synced() {
+        // After monitor switch rebuilds native encoder and syncs encoder_dev_gen = live_gen:
+        assert!(!needs_topology_encoder_rebuild(1920, 1080, 2, 1920, 1080, 2));
+        // If monitor switch rebuild failed and left encoder_dev_gen stale -> topology guard retries:
+        assert!(needs_topology_encoder_rebuild(1920, 1080, 1, 1920, 1080, 2));
+        // Dimension change always triggers rebuild:
+        assert!(needs_topology_encoder_rebuild(1920, 1080, 2, 2560, 1440, 2));
+    }
 }

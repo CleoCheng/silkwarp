@@ -9,6 +9,8 @@ import {
   Check,
   Cpu,
   Volume2,
+  VolumeX,
+  Headphones,
   Play,
   Square,
   Sliders,
@@ -24,11 +26,13 @@ import {
   Scissors,
   ClipboardPaste,
   CheckSquare,
+  FolderUp,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
 import { ActiveSessionTarget, SessionOverlay } from './components/SessionOverlay';
 import {
+  AudioOutputDevice,
   checkAppUpdate,
   ControlPlaneDevice,
   deleteControlPlaneDevice,
@@ -37,10 +41,12 @@ import {
   getRuntimeInfo,
   isTauriRuntime,
   launchNativeViewer,
+  listAudioOutputDevices,
   loginControlPlane,
   logoutControlPlane,
   NativeRuntimeInfo,
   restartElevatedHost,
+  saveAudioPrefs,
   sendControlPlaneHeartbeat,
   setAutoUpdateEnabled,
   startNativeHost,
@@ -127,6 +133,13 @@ export default function App() {
   const [defaultBitrate, setDefaultBitrate] = useState(20000);
   const [forceRelayMode, setForceRelayMode] = useState(false);
 
+  // Client audio playback preferences (persisted in session.json)
+  const [audioDevices, setAudioDevices] = useState<AudioOutputDevice[]>([]);
+  const [audioDevicesLoading, setAudioDevicesLoading] = useState(false);
+  const [audioDeviceId, setAudioDeviceId] = useState('');
+  const [audioVolume, setAudioVolume] = useState(100);
+  const audioSaveTimerRef = useRef<number | null>(null);
+
   // Host daemon settings
   const [hostBind, setHostBind] = useState('0.0.0.0:19850');
   const [hostCodec, setHostCodec] = useState<'hevc' | 'h264'>('hevc');
@@ -134,6 +147,7 @@ export default function App() {
   const [hostBitrate, setHostBitrate] = useState(20000);
   const [hostAudio, setHostAudio] = useState(true);
   const [hostAutoMute, setHostAutoMute] = useState(false);
+  const [hostArsEnabled, setHostArsEnabled] = useState(true);
 
   const [bannerMsg, setBannerMsg] = useState('');
   const [bannerKind, setBannerKind] = useState<'info' | 'ok' | 'err'>('info');
@@ -291,6 +305,95 @@ export default function App() {
     }
   };
 
+  const refreshAudioDevices = useCallback(async (showFeedback = false) => {
+    setAudioDevicesLoading(true);
+    try {
+      const list = await listAudioOutputDevices();
+      setAudioDevices(list);
+      if (showFeedback) {
+        setBannerKind('info');
+        setBannerMsg(
+          list.length > 0
+            ? `已刷新音频输出设备（检测到 ${list.length} 个可用播放端）`
+            : '未检测到可用音频输出设备，将自动跟随系统默认输出'
+        );
+      }
+    } catch (err) {
+      if (showFeedback) {
+        setBannerKind('err');
+        setBannerMsg(`刷新音频设备失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      setAudioDevicesLoading(false);
+    }
+  }, []);
+
+  const persistAudioPrefs = useCallback(async (next: { audioDeviceId?: string; audioVolume?: number }) => {
+    try {
+      const updated = await saveAudioPrefs(next);
+      setRuntime((prev) =>
+        prev
+          ? {
+              ...prev,
+              session: {
+                ...prev.session,
+                audioDeviceId: updated.audioDeviceId,
+                audioVolume: updated.audioVolume,
+              },
+            }
+          : prev
+      );
+    } catch (err) {
+      setBannerKind('err');
+      setBannerMsg(`保存音频设置失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }, []);
+
+  const handleAudioDeviceChange = (nextDeviceId: string) => {
+    setAudioDeviceId(nextDeviceId);
+    persistAudioPrefs({ audioDeviceId: nextDeviceId });
+  };
+
+  const handleAudioVolumeChange = (rawVolume: number) => {
+    const clamped = Math.max(0, Math.min(150, Math.round(rawVolume)));
+    setAudioVolume(clamped);
+    if (audioSaveTimerRef.current !== null) {
+      window.clearTimeout(audioSaveTimerRef.current);
+    }
+    audioSaveTimerRef.current = window.setTimeout(() => {
+      audioSaveTimerRef.current = null;
+      persistAudioPrefs({ audioVolume: clamped });
+    }, 150);
+  };
+
+  const handleToggleAudioMute = () => {
+    if (audioSaveTimerRef.current !== null) {
+      window.clearTimeout(audioSaveTimerRef.current);
+      audioSaveTimerRef.current = null;
+    }
+    const nextVol = audioVolume === 0 ? 100 : 0;
+    setAudioVolume(nextVol);
+    persistAudioPrefs({ audioVolume: nextVol });
+  };
+
+  const handleResetAudioVolume = () => {
+    if (audioSaveTimerRef.current !== null) {
+      window.clearTimeout(audioSaveTimerRef.current);
+      audioSaveTimerRef.current = null;
+    }
+    const nextVol = audioVolume === 100 ? 0 : 100;
+    setAudioVolume(nextVol);
+    persistAudioPrefs({ audioVolume: nextVol });
+  };
+
+  useEffect(() => {
+    return () => {
+      if (audioSaveTimerRef.current !== null) {
+        window.clearTimeout(audioSaveTimerRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     getRuntimeInfo()
       .then((info) => {
@@ -298,6 +401,13 @@ export default function App() {
         const prefAuto = info.session.autoUpdate !== false;
         setAutoUpdate(prefAuto);
         autoUpdateRef.current = prefAuto;
+        setAudioDeviceId(info.session.audioDeviceId || '');
+        setAudioVolume(
+          typeof info.session.audioVolume === 'number'
+            ? Math.max(0, Math.min(150, Math.round(info.session.audioVolume)))
+            : 100
+        );
+        setHostArsEnabled(info.session.arsEnabled !== false);
         if (info.suggestedApiUrl) {
           setLoginApiUrl(info.suggestedApiUrl);
         }
@@ -307,7 +417,8 @@ export default function App() {
         runUpdateCheck(info.suggestedApiUrl || undefined, true, prefAuto);
       })
       .catch(() => {});
-  }, [runUpdateCheck]);
+    refreshAudioDevices(false);
+  }, [refreshAudioDevices, runUpdateCheck]);
 
   // Periodically check custom domestic update mirror every 5 minutes for fast zero-intervention auto-update
   useEffect(() => {
@@ -342,10 +453,18 @@ export default function App() {
       });
       const updatedInfo = await getRuntimeInfo();
       setRuntime({ ...updatedInfo, session: sess });
+      setAudioDeviceId(sess.audioDeviceId || '');
+      setAudioVolume(
+        typeof sess.audioVolume === 'number'
+          ? Math.max(0, Math.min(150, Math.round(sess.audioVolume)))
+          : 100
+      );
+      setHostArsEnabled(sess.arsEnabled !== false);
       setLoginPass('');
       setGuestMode(false);
       setBannerKind('ok');
       setBannerMsg(`已登录 ${sess.displayName} · 本机受控已自动就绪 · 接入 ${sess.relayEndpoints.length} 个公网中继节点`);
+      refreshAudioDevices(false);
       runUpdateCheck(sess.apiUrl, true);
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : String(err));
@@ -385,6 +504,8 @@ export default function App() {
           codec: directCodec,
           fps: 60,
           bitrateKbps: defaultBitrate,
+          audioDeviceId,
+          audioVolume,
         });
         setBannerKind('ok');
         setBannerMsg(`${dev.name}：${msg}`);
@@ -407,7 +528,7 @@ export default function App() {
         setConnectingId(null);
       }
     },
-    [defaultBitrate, directCodec, forceRelayMode, runtime?.session]
+    [audioDeviceId, audioVolume, defaultBitrate, directCodec, forceRelayMode, runtime?.session]
   );
 
   const openEditDeviceModal = useCallback((dev: ControlPlaneDevice) => {
@@ -491,6 +612,8 @@ export default function App() {
         codec: directCodec,
         fps: 60,
         bitrateKbps: defaultBitrate,
+        audioDeviceId,
+        audioVolume,
       });
       setBannerKind('ok');
       setBannerMsg(msg);
@@ -520,34 +643,49 @@ export default function App() {
     window.setTimeout(() => setCopiedId(null), 1600);
   };
 
+  const startHostWithCurrentConfig = useCallback(async () => {
+    if (!runtime) return;
+    try {
+      const msg = await startNativeHost({
+        bind: hostBind,
+        codec: hostCodec,
+        fps: hostFps,
+        bitrateKbps: hostBitrate,
+        audioEnabled: hostAudio,
+        muteHostOnConnect: hostAutoMute,
+        arsEnabled: hostArsEnabled,
+      });
+      setRuntime((prev) =>
+        prev
+          ? {
+              ...prev,
+              hostRunning: true,
+              hostBind,
+              session: { ...prev.session, arsEnabled: hostArsEnabled },
+            }
+          : prev
+      );
+      setBannerKind('ok');
+      setBannerMsg(msg);
+      sendControlPlaneHeartbeat(true).catch(() => {});
+    } catch (err) {
+      setBannerKind('err');
+      setBannerMsg(err instanceof Error ? err.message : String(err));
+    }
+  }, [hostArsEnabled, hostAudio, hostAutoMute, hostBind, hostBitrate, hostCodec, hostFps, runtime]);
+
   const handleToggleHost = useCallback(async () => {
     if (!runtime) return;
     if (runtime.hostRunning) {
       const msg = await stopNativeHost();
-      setRuntime({ ...runtime, hostRunning: false });
+      setRuntime((prev) => (prev ? { ...prev, hostRunning: false } : prev));
       setBannerKind('info');
       setBannerMsg(msg);
       sendControlPlaneHeartbeat(false).catch(() => {});
     } else {
-      try {
-        const msg = await startNativeHost({
-          bind: hostBind,
-          codec: hostCodec,
-          fps: hostFps,
-          bitrateKbps: hostBitrate,
-          audioEnabled: hostAudio,
-          muteHostOnConnect: hostAutoMute,
-        });
-        setRuntime({ ...runtime, hostRunning: true, hostBind });
-        setBannerKind('ok');
-        setBannerMsg(msg);
-        sendControlPlaneHeartbeat(true).catch(() => {});
-      } catch (err) {
-        setBannerKind('err');
-        setBannerMsg(err instanceof Error ? err.message : String(err));
-      }
+      await startHostWithCurrentConfig();
     }
-  }, [hostAudio, hostAutoMute, hostBind, hostBitrate, hostCodec, hostFps, runtime]);
+  }, [runtime, startHostWithCurrentConfig]);
 
   const openDeviceContextMenu = useCallback(
     (x: number, y: number, dev: ControlPlaneDevice) => {
@@ -893,7 +1031,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.16'}
+                v{runtime?.appVersion || '5.0.0-beta.17'}
               </span>
               <button
                 type="button"
@@ -1010,7 +1148,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.16'}
+                v{runtime?.appVersion || '5.0.0-beta.17'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1185,6 +1323,98 @@ export default function App() {
                 悬浮舱预览
               </button>
             </section>
+
+            <section className="sw-audio-bar" aria-label="音频输出设备与本地音量设置">
+              <div className="sw-audio-group device">
+                <span className="sw-audio-label">
+                  <Headphones size={14} color="#38bdf8" />
+                  音频输出
+                </span>
+                <select
+                  className="sw-select"
+                  aria-label="音频输出设备"
+                  value={audioDeviceId}
+                  onChange={(e) => handleAudioDeviceChange(e.target.value)}
+                >
+                  <option value="">跟随系统默认输出</option>
+                  {audioDevices.map((dev) => (
+                    <option key={dev.id} value={dev.id}>
+                      {dev.name}
+                      {dev.isDefault ? '（系统默认）' : ''}
+                    </option>
+                  ))}
+                  {audioDeviceId && !audioDevices.some((d) => d.id === audioDeviceId) && (
+                    <option value={audioDeviceId}>已保存设备（未连接，将自动回退默认）</option>
+                  )}
+                </select>
+                <button
+                  type="button"
+                  className="sw-icon-btn sw-icon-btn-sm"
+                  title="刷新音频输出设备列表"
+                  aria-label="刷新音频输出设备"
+                  disabled={audioDevicesLoading}
+                  onClick={() => refreshAudioDevices(true)}
+                >
+                  <RefreshCw size={13} className={audioDevicesLoading ? 'sw-spin' : ''} />
+                </button>
+              </div>
+
+              <div className="sw-audio-group volume">
+                <button
+                  type="button"
+                  className={`sw-btn-ghost sw-audio-mute-btn ${audioVolume === 0 ? 'muted' : ''}`}
+                  title={audioVolume === 0 ? '点击恢复 100% 音量' : '点击一键静音'}
+                  aria-label={audioVolume === 0 ? '恢复 100% 音量' : '一键静音'}
+                  onClick={handleToggleAudioMute}
+                >
+                  {audioVolume === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+                  {audioVolume === 0 ? '已静音' : '音量'}
+                </button>
+                <input
+                  type="range"
+                  className="sw-volume-slider"
+                  min={0}
+                  max={150}
+                  step={5}
+                  list="sw-vol-ticks"
+                  value={audioVolume}
+                  title="远控播放音量 0%–150%（100% 为原生音量，100%–150% 支持增益放大）"
+                  aria-label="远控播放音量"
+                  onChange={(e) => handleAudioVolumeChange(Number(e.target.value))}
+                />
+                <datalist id="sw-vol-ticks">
+                  <option value="100" />
+                </datalist>
+                <button
+                  type="button"
+                  className="sw-audio-pct sw-mono"
+                  style={{
+                    color: audioVolume === 0 ? '#f87171' : audioVolume > 100 ? '#fbbf24' : '#38bdf8',
+                  }}
+                  title={audioVolume === 100 ? '点击一键静音' : '点击一键恢复 100%'}
+                  aria-label={`当前播放音量 ${audioVolume}%`}
+                  onClick={handleResetAudioVolume}
+                >
+                  {audioVolume}%
+                </button>
+              </div>
+            </section>
+
+            <div className="sw-session-tips" aria-label="远控会话操作提示">
+              <span className="sw-tip-item">
+                <FolderUp size={13} color="#38bdf8" />
+                支持拖入文件直传至远端桌面
+              </span>
+              <span className="sw-tip-item">
+                <Monitor size={13} color="#38bdf8" />
+                <kbd className="sw-kbd">Ctrl+Alt+F1..F4</kbd>
+                直切多屏（<kbd className="sw-kbd">F9</kbd>轮切）
+              </span>
+              <span className="sw-tip-item">
+                <Zap size={13} color="#38bdf8" />
+                弱网自动 ARS 保流畅 · 会话内 HUD 可实时调音量与热切音频设备
+              </span>
+            </div>
 
             {bannerMsg && (
               <div
@@ -1432,11 +1662,50 @@ export default function App() {
                   静默无窗托管原生 Rust sw-host（1.93 MB），零多余托盘图标；关闭主窗口自动缩进唯一 SilkWarp 蓝标托盘
                 </p>
               </div>
-              <button type="button" className="sw-btn-primary" onClick={handleToggleHost}>
-                {runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />}
-                {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {runtime?.hostRunning && (
+                  <button
+                    type="button"
+                    className={`sw-btn-ghost ${hostArsEnabled !== (sess?.arsEnabled !== false) ? 'active-chip' : ''}`}
+                    title="将当前编码、音频与 ARS 配置应用并平滑重启受控内核"
+                    onClick={startHostWithCurrentConfig}
+                  >
+                    <RefreshCw size={14} />
+                    应用并重启受控
+                  </button>
+                )}
+                <button type="button" className="sw-btn-primary" onClick={handleToggleHost}>
+                  {runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />}
+                  {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
+                </button>
+              </div>
             </header>
+
+            {bannerMsg && (
+              <div
+                style={{
+                  fontSize: 12.5,
+                  color: bannerKind === 'err' ? '#fca5a5' : bannerKind === 'ok' ? '#6ee7b7' : '#7dd3fc',
+                  padding: '9px 13px',
+                  background:
+                    bannerKind === 'err'
+                      ? 'rgba(239,68,68,0.12)'
+                      : bannerKind === 'ok'
+                        ? 'rgba(16,185,129,0.1)'
+                        : 'rgba(56,189,248,0.08)',
+                  border: `1px solid ${
+                    bannerKind === 'err'
+                      ? 'rgba(239,68,68,0.34)'
+                      : bannerKind === 'ok'
+                        ? 'rgba(16,185,129,0.32)'
+                        : 'rgba(56,189,248,0.2)'
+                  }`,
+                  borderRadius: 10,
+                }}
+              >
+                {bannerMsg}
+              </div>
+            )}
 
             {runtime?.os === 'windows' && (
               <div
@@ -1560,6 +1829,34 @@ export default function App() {
                       onChange={(e) => setHostBitrate(Number(e.target.value))}
                       style={{ width: '100%', accentColor: '#38bdf8' }}
                     />
+                  </div>
+                  <div className="sw-ars-row">
+                    <div className="sw-ars-meta">
+                      <span className="sw-ars-title">
+                        弱网动态分辨率保流畅 (ARS)
+                        <span className={`sw-badge ${hostArsEnabled ? 'online' : ''}`}>
+                          {hostArsEnabled ? '已开启' : '已关闭'}
+                        </span>
+                      </span>
+                      <span className="sw-ars-desc">
+                        持续弱网（&lt;1.6 Mbps）自动硬件降档 75% / 50% 分辨率保帧率，网络恢复后无感升回原生，鼠标像素精准不变。
+                        {runtime?.hostRunning && hostArsEnabled !== (sess?.arsEnabled !== false) && (
+                          <span style={{ color: '#fbbf24', marginLeft: 6 }}>
+                            （已变更，点击上方「应用并重启受控」立即生效）
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={hostArsEnabled}
+                      aria-label="弱网动态分辨率保流畅 (ARS) 开关"
+                      className={`sw-switch ${hostArsEnabled ? 'on' : ''}`}
+                      onClick={() => setHostArsEnabled((v) => !v)}
+                    >
+                      <span className="sw-switch-thumb" />
+                    </button>
                   </div>
                 </div>
               </div>

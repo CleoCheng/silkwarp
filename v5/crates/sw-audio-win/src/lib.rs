@@ -14,16 +14,104 @@ mod win_impl {
         decode_ima_adpcm, encode_ima_adpcm, AudioCodec, AudioFramePacket, DEFAULT_CHANNELS,
         DEFAULT_SAMPLE_RATE,
     };
+    use windows::core::HSTRING;
     use windows::Win32::{
+        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
         Media::Audio::{
             eConsole, eRender, Endpoints::IAudioEndpointVolume, IAudioCaptureClient,
-            IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+            IAudioClient, IAudioRenderClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
             AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
+            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+            WAVE_FORMAT_PCM,
         },
-        System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+            STGM_READ,
+        },
     };
+
+    /// Describes an active Windows WASAPI playback endpoint selectable by the client viewer.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AudioOutputDevice {
+        pub id: String,
+        pub name: String,
+        pub is_default: bool,
+    }
+
+    fn read_endpoint_id_and_name(dev: &IMMDevice) -> Option<(String, String)> {
+        unsafe {
+            let raw_id = dev.GetId().ok()?;
+            let id = raw_id.to_string().ok().unwrap_or_default();
+            CoTaskMemFree(Some(raw_id.0.cast()));
+            if id.is_empty() {
+                return None;
+            }
+            let name = dev
+                .OpenPropertyStore(STGM_READ)
+                .ok()
+                .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName).ok())
+                .map(|pv| pv.to_string())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "音频输出设备".to_string());
+            Some((id, name))
+        }
+    }
+
+    /// Enumerates all active Windows audio render endpoints with default device placed first.
+    pub fn list_audio_output_devices() -> Vec<AudioOutputDevice> {
+        let mut devices = Vec::new();
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return devices;
+            };
+            let default_id = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .ok()
+                .and_then(|d| read_endpoint_id_and_name(&d))
+                .map(|(id, _)| id);
+
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+                return devices;
+            };
+            let count = collection.GetCount().unwrap_or(0);
+            for i in 0..count {
+                if let Ok(dev) = collection.Item(i) {
+                    if let Some((id, name)) = read_endpoint_id_and_name(&dev) {
+                        let is_default = default_id.as_deref() == Some(id.as_str());
+                        devices.push(AudioOutputDevice {
+                            id,
+                            name,
+                            is_default,
+                        });
+                    }
+                }
+            }
+        }
+        devices.sort_by_key(|d| !d.is_default);
+        devices
+    }
+
+    /// Applies integer fixed-point volume scaling (`0..=150%`) with saturation clamping (0ms overhead).
+    #[inline]
+    pub fn apply_volume_pcm(samples: &mut [i16], volume_percent: u8) {
+        let vol = volume_percent.min(150);
+        if vol == 100 {
+            return;
+        }
+        if vol == 0 {
+            samples.fill(0);
+            return;
+        }
+        let gain = i32::from(vol);
+        for s in samples.iter_mut() {
+            let scaled = (i32::from(*s) * gain) / 100;
+            *s = scaled.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+    }
 
     const FRAME_SAMPLES: usize = 480; // 10 ms @ 48 kHz
 
@@ -186,25 +274,33 @@ mod win_impl {
         }
     }
 
-    /// Low-latency WASAPI render playback sink with compact 3-packet sequence reorder protection.
+    /// Low-latency WASAPI render playback sink with compact 3-packet sequence reorder protection,
+    /// live local volume scaling (`0..=150%`), and selectable output endpoint.
     pub struct WasapiAudioPlayer {
         audio_client: IAudioClient,
         render_client: IAudioRenderClient,
         buffer_frames: u32,
         next_expected_seq: Option<u32>,
         reorder_buf: BTreeMap<u32, AudioFramePacket>,
+        volume_percent: u8,
+        device_id: String,
+        device_name: String,
     }
 
     unsafe impl Send for WasapiAudioPlayer {}
 
     impl WasapiAudioPlayer {
         pub fn new() -> Result<Self> {
+            Self::new_for_device(None, 100)
+        }
+
+        fn init_player_on_device(device: IMMDevice, volume_percent: u8) -> Result<Self> {
             unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                let enumerator: IMMDeviceEnumerator =
-                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-                let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
-                let audio_client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+                let (device_id, device_name) = read_endpoint_id_and_name(&device)
+                    .unwrap_or_else(|| (String::new(), "默认输出".to_string()));
+                let audio_client: IAudioClient = device
+                    .Activate(CLSCTX_ALL, None)
+                    .context("activate WASAPI render IAudioClient failed")?;
                 let fmt = build_pcm_48k_stereo_format();
                 let flags =
                     AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -221,8 +317,72 @@ mod win_impl {
                     buffer_frames,
                     next_expected_seq: None,
                     reorder_buf: BTreeMap::new(),
+                    volume_percent: volume_percent.min(150),
+                    device_id,
+                    device_name,
                 })
             }
+        }
+
+        pub fn new_for_device(device_id: Option<&str>, volume_percent: u8) -> Result<Self> {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                if let Some(id) = device_id.map(str::trim).filter(|s| !s.is_empty()) {
+                    let id_h = HSTRING::from(id);
+                    match enumerator.GetDevice(&id_h) {
+                        Ok(dev) => {
+                            let state = dev.GetState().ok();
+                            if state == Some(DEVICE_STATE_ACTIVE) {
+                                match Self::init_player_on_device(dev, volume_percent) {
+                                    Ok(player) => return Ok(player),
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            device_id = id,
+                                            %err,
+                                            "Requested WASAPI audio endpoint failed to initialize; falling back to default render device"
+                                        );
+                                    }
+                                }
+                            } else {
+                                tracing::warn!(
+                                    device_id = id,
+                                    ?state,
+                                    "Requested WASAPI audio endpoint is not active; falling back to default render device"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                device_id = id,
+                                %err,
+                                "Requested WASAPI audio endpoint lookup failed; falling back to default render device"
+                            );
+                        }
+                    }
+                }
+                let default_device = enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .context("GetDefaultAudioEndpoint(eRender, eConsole) failed")?;
+                Self::init_player_on_device(default_device, volume_percent)
+            }
+        }
+
+        pub fn set_volume_percent(&mut self, percent: u8) {
+            self.volume_percent = percent.min(150);
+        }
+
+        pub fn volume_percent(&self) -> u8 {
+            self.volume_percent
+        }
+
+        pub fn device_id(&self) -> &str {
+            &self.device_id
+        }
+
+        pub fn device_name(&self) -> &str {
+            &self.device_name
         }
 
         pub fn play_packet(&mut self, pkt: &AudioFramePacket) -> Result<()> {
@@ -282,7 +442,7 @@ mod win_impl {
         }
 
         fn write_packet_to_wasapi(&mut self, pkt: &AudioFramePacket) -> Result<()> {
-            let pcm = match pkt.codec {
+            let mut pcm = match pkt.codec {
                 AudioCodec::ImaAdpcm => {
                     decode_ima_adpcm(&pkt.payload, pkt.channels, pkt.samples_per_channel)?
                 }
@@ -293,6 +453,7 @@ mod win_impl {
                     .collect(),
                 AudioCodec::Opus => return Ok(()),
             };
+            apply_volume_pcm(&mut pcm, self.volume_percent);
             let frames = (pcm.len() / usize::from(pkt.channels.max(1))) as u32;
             if frames == 0 {
                 return Ok(());
@@ -337,17 +498,117 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    get_host_master_mute, set_host_master_mute, WasapiAudioPlayer, WasapiLoopbackCapture,
+    apply_volume_pcm, get_host_master_mute, list_audio_output_devices, set_host_master_mute,
+    AudioOutputDevice, WasapiAudioPlayer, WasapiLoopbackCapture,
 };
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use windows::Win32::{
+        Media::Audio::{
+            eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE, DEVICE_STATE_DISABLED,
+            DEVICE_STATE_NOTPRESENT, DEVICE_STATE_UNPLUGGED,
+        },
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+        },
+    };
 
     #[test]
     fn wasapi_mute_query_does_not_panic() {
         // On machines with an active audio endpoint this returns Ok(bool);
         // headless CI without audio hardware returns Err gracefully without panicking.
         let _ = get_host_master_mute();
+        let _ = list_audio_output_devices();
+    }
+
+    #[test]
+    fn volume_scaling_handles_mute_unity_and_boost_saturation() {
+        let mut s = [0i16, 1000, -1000, 30_000, -30_000];
+        apply_volume_pcm(&mut s, 100);
+        assert_eq!(s, [0, 1000, -1000, 30_000, -30_000]);
+
+        apply_volume_pcm(&mut s, 150);
+        assert_eq!(s, [0, 1500, -1500, i16::MAX, i16::MIN]);
+
+        // Values above 150% (including u8::MAX = 255) must clamp strictly to 150% without overflow.
+        let mut s_max = [0i16, 1000, -1000, 30_000, -30_000];
+        apply_volume_pcm(&mut s_max, 255);
+        assert_eq!(s_max, [0, 1500, -1500, i16::MAX, i16::MIN]);
+
+        apply_volume_pcm(&mut s, 0);
+        assert_eq!(s, [0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn new_for_device_falls_back_to_default_for_invalid_and_inactive_endpoints() {
+        // Gracefully skip on headless hosts without an active default render endpoint.
+        let Ok(default_player) = WasapiAudioPlayer::new_for_device(None, 255) else {
+            eprintln!("No active default WASAPI render endpoint; skipping fallback hardware test");
+            return;
+        };
+        assert_eq!(default_player.volume_percent(), 150);
+        let default_name = default_player.device_name().to_string();
+        assert!(!default_name.is_empty());
+        drop(default_player);
+
+        // 1. Nonexistent/invalid endpoint ID must safely fall back to the default render endpoint.
+        let mut invalid_fallback = WasapiAudioPlayer::new_for_device(
+            Some("{0.0.0.00000000}.{00000000-0000-0000-0000-invalid00000}"),
+            255,
+        )
+        .expect("invalid device_id must fall back to default active endpoint");
+        assert_eq!(invalid_fallback.volume_percent(), 150);
+        assert_eq!(invalid_fallback.device_name(), default_name);
+        invalid_fallback.set_volume_percent(255);
+        assert_eq!(invalid_fallback.volume_percent(), 150);
+        drop(invalid_fallback);
+
+        // 2. Enumerate real inactive endpoints on this host (NOTPRESENT | UNPLUGGED | DISABLED)
+        //    and verify EVERY ONE falls back cleanly to the default active render device (no 0x88890004).
+        let inactive_endpoints: Vec<(String, u32)> = unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return;
+            };
+            let mask = DEVICE_STATE(
+                DEVICE_STATE_NOTPRESENT.0 | DEVICE_STATE_UNPLUGGED.0 | DEVICE_STATE_DISABLED.0,
+            );
+            let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, mask) else {
+                return;
+            };
+            let count = collection.GetCount().unwrap_or(0);
+            let mut found = Vec::new();
+            for i in 0..count {
+                if let Ok(dev) = collection.Item(i) {
+                    let state = dev.GetState().map(|s| s.0).unwrap_or(0);
+                    if let Ok(raw_id) = dev.GetId() {
+                        let id = raw_id.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(raw_id.0.cast()));
+                        if !id.is_empty() {
+                            found.push((id, state));
+                        }
+                    }
+                }
+            }
+            found
+        };
+
+        println!(
+            "Checked invalid endpoint ID + {} host inactive WASAPI endpoint(s) for default fallback",
+            inactive_endpoints.len()
+        );
+        for (inactive_id, state) in &inactive_endpoints {
+            let player = WasapiAudioPlayer::new_for_device(Some(inactive_id), 120)
+                .unwrap_or_else(|err| {
+                    panic!("inactive endpoint (state={state}) failed to fall back to default: {err}")
+                });
+            assert_eq!(player.volume_percent(), 120);
+            assert_eq!(player.device_name(), default_name);
+            println!("  [OK] inactive WASAPI endpoint state={state} safely fell back to default active device");
+        }
     }
 }

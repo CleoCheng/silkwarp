@@ -11,11 +11,14 @@ mod win_impl {
     use crate::native_cursor::NativeCursorManager;
     use anyhow::{anyhow, Context, Result};
     use std::cell::RefCell;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
     use sw_codec_win::{
         create_gpu_texture, upload_nv12_to_texture_cached, DecodedNv12Frame, GpuColorConverter,
     };
-    use sw_proto::{cursor::CursorShape, InputEvent, RemoteSystemAction};
+    use sw_proto::{cursor::CursorShape, DisplayInfo, InputEvent, RemoteSystemAction};
     use windows::{
         core::{w, Interface, HSTRING},
         Win32::{
@@ -47,27 +50,34 @@ mod win_impl {
                     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 },
                 Input::KeyboardAndMouse::{
-                    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F5, VK_F6, VK_F7, VK_F8,
-                    VK_F9, VK_MENU, VK_RETURN,
+                    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F1, VK_F2, VK_F3,
+                    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_MENU, VK_RETURN,
                 },
+                Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
                 WindowsAndMessaging::{
-                    CreateIconFromResourceEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-                    GetClientRect, GetCursorPos, GetSystemMetrics, GetWindowLongW,
-                    GetWindowPlacement, PeekMessageW, PostQuitMessage, RegisterClassW,
-                    SendMessageW, SetForegroundWindow, SetWindowLongW, SetWindowPlacement,
-                    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WindowFromPoint,
-                    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_STYLE, HICON, HTCLIENT, HWND_TOP,
-                    ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SC_KEYMENU, SM_CXSCREEN,
-                    SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-                    SWP_NOZORDER, SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-                    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-                    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN,
-                    WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-                    WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+                    ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateWindowExW,
+                    DefWindowProcW, DispatchMessageW, GetClientRect, GetCursorPos,
+                    GetSystemMetrics, GetWindowLongW, GetWindowPlacement, PeekMessageW,
+                    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
+                    SetWindowLongW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
+                    TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+                    GWL_STYLE, HICON, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
+                    MSG, MSGFLT_ALLOW, PM_REMOVE, SC_KEYMENU, SM_CXSCREEN, SM_CYSCREEN,
+                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                    SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
+                    WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
+                    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSCOMMAND,
+                    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+                    WS_VISIBLE,
                 },
             },
         },
     };
+
+    /// Undocumented Win32 Shell message needed alongside `WM_DROPFILES` & `WM_COPYDATA`
+    /// so an elevated viewer still accepts Explorer drag-and-drop across UIPI boundaries.
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
 
     #[derive(Debug, Clone)]
     pub enum ViewerEvent {
@@ -78,12 +88,16 @@ mod win_impl {
         ToggleHostMute,
         /// Switch next remote monitor (F9 / Ctrl+Alt+S / HUD).
         SwitchNextMonitor,
+        /// Switch directly to numbered remote monitor `0..=3` (Ctrl+Alt+F1..F4).
+        SelectMonitor(u8),
         /// Toggle UU-style borderless fullscreen (Alt+Enter / Ctrl+Alt+F / HUD).
         ToggleFullscreen,
         /// Toggle floating HUD toolbar expansion (Ctrl+Alt+T).
         ToggleHud,
         /// Send a remote system shortcut (Win+D, Alt+Tab, TaskManager, Win+E, LockScreen).
         RemoteAction(RemoteSystemAction),
+        /// Files dropped onto the viewer window via Windows Explorer drag-and-drop.
+        DropFiles(Vec<PathBuf>),
         Closed,
     }
 
@@ -129,6 +143,22 @@ mod win_impl {
             right: (left + fit_w).min(dst_w as i32),
             bottom: (top + fit_h).min(dst_h as i32),
         }
+    }
+
+    /// Determines whether the NV12 upload/fallback GPU surface must be recreated to match
+    /// incoming frame dimensions (strict equality so D3D11 `CopyResource` works on ARS downscale!).
+    pub(crate) fn nv12_surface_plan(
+        cur_dims: Option<(u32, u32)>,
+        frame_w: u32,
+        frame_h: u32,
+        gpu_tex_dims: Option<(u32, u32)>,
+    ) -> (bool, u32, u32) {
+        let (alloc_w, alloc_h) = match gpu_tex_dims {
+            Some((gw, gh)) => (frame_w.max(gw), frame_h.max(gh)),
+            None => (frame_w, frame_h),
+        };
+        let need = cur_dims != Some((alloc_w, alloc_h));
+        (need, alloc_w, alloc_h)
     }
 
     thread_local! {
@@ -252,6 +282,34 @@ mod win_impl {
                             }
                             true
                         }
+                        x if x == VK_F1.0 => {
+                            // Ctrl+Alt+F1: Switch directly to Monitor 1
+                            if down {
+                                emit_event(ViewerEvent::SelectMonitor(0));
+                            }
+                            true
+                        }
+                        x if x == VK_F2.0 => {
+                            // Ctrl+Alt+F2: Switch directly to Monitor 2
+                            if down {
+                                emit_event(ViewerEvent::SelectMonitor(1));
+                            }
+                            true
+                        }
+                        x if x == VK_F3.0 => {
+                            // Ctrl+Alt+F3: Switch directly to Monitor 3
+                            if down {
+                                emit_event(ViewerEvent::SelectMonitor(2));
+                            }
+                            true
+                        }
+                        x if x == VK_F4.0 => {
+                            // Ctrl+Alt+F4: Switch directly to Monitor 4
+                            if down {
+                                emit_event(ViewerEvent::SelectMonitor(3));
+                            }
+                            true
+                        }
                         0x31 => {
                             if down {
                                 emit_event(ViewerEvent::LiveBitrateKbps(5_000));
@@ -338,6 +396,28 @@ mod win_impl {
                     extended,
                     down,
                 }));
+                return LRESULT(0);
+            }
+            WM_DROPFILES => {
+                let hdrop = HDROP(wparam.0 as *mut core::ffi::c_void);
+                let count = DragQueryFileW(hdrop, u32::MAX, None).min(64);
+                let mut paths = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let needed = DragQueryFileW(hdrop, i, None);
+                    if needed == 0 || needed > 4096 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (needed as usize) + 1];
+                    let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if copied > 0 {
+                        let os_str = OsString::from_wide(&buf[..copied as usize]);
+                        paths.push(PathBuf::from(os_str));
+                    }
+                }
+                DragFinish(hdrop);
+                if !paths.is_empty() {
+                    emit_event(ViewerEvent::DropFiles(paths));
+                }
                 return LRESULT(0);
             }
             WM_CLOSE => {
@@ -509,6 +589,11 @@ mod win_impl {
                 if let Some(ico_big) = load_brand_hicon(32) {
                     let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(ico_big.0 as isize));
                 }
+                // Enable drag-and-drop file transfer onto the viewer window (including across UIPI when elevated).
+                DragAcceptFiles(hwnd, true);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+                let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, None);
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
@@ -675,6 +760,12 @@ mod win_impl {
             telemetry.is_fullscreen = self.is_fullscreen;
             if let Some(hud) = self.hud.as_mut() {
                 hud.update_telemetry(telemetry);
+            }
+        }
+
+        pub fn set_displays(&mut self, displays: &[DisplayInfo], active_index: u8) {
+            if let Some(hud) = self.hud.as_mut() {
+                hud.set_displays(displays, active_index);
             }
         }
 
@@ -859,23 +950,23 @@ mod win_impl {
                 self.bb_h = out_h;
             }
 
-            // Ensure NV12 upload/copy staging surface matches incoming texture dimensions if needed.
-            let need_nv12_surf = match &self.nv12_upload {
-                None => true,
-                Some(t) => {
-                    let mut d = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { t.GetDesc(&mut d) };
-                    d.Width < frame.width || d.Height < frame.height
-                }
-            };
+            // Ensure NV12 upload/copy staging surface matches incoming texture dimensions strictly
+            // so D3D11 `CopyResource` succeeds both when ARS scales DOWN and back UP!
+            let cur_nv12_dims = self.nv12_upload.as_ref().map(|t| {
+                let mut d = D3D11_TEXTURE2D_DESC::default();
+                unsafe { t.GetDesc(&mut d) };
+                (d.Width, d.Height)
+            });
+            let gpu_tex_dims = frame.gpu_texture.as_ref().map(|gpu_tex| {
+                let mut gd = D3D11_TEXTURE2D_DESC::default();
+                unsafe { gpu_tex.GetDesc(&mut gd) };
+                (gd.Width, gd.Height)
+            });
+            let (need_nv12_surf, alloc_w, alloc_h) =
+                nv12_surface_plan(cur_nv12_dims, frame.width, frame.height, gpu_tex_dims);
             if need_nv12_surf {
-                let mut alloc_w = frame.width;
-                let mut alloc_h = frame.height;
-                if let Some(gpu_tex) = &frame.gpu_texture {
-                    let mut gd = D3D11_TEXTURE2D_DESC::default();
-                    unsafe { gpu_tex.GetDesc(&mut gd) };
-                    alloc_w = alloc_w.max(gd.Width);
-                    alloc_h = alloc_h.max(gd.Height);
+                if let Some(conv) = &self.converter {
+                    conv.clear_view_cache();
                 }
                 self.nv12_upload = Some(create_gpu_texture(
                     &self.device,
@@ -883,6 +974,7 @@ mod win_impl {
                     alloc_h,
                     DXGI_FORMAT_NV12,
                 )?);
+                self.nv12_staging = None;
             }
 
             let dst_rect = compute_aspect_fit_rect(frame.width, frame.height, out_w, out_h);
@@ -973,6 +1065,41 @@ mod win_impl {
             // Exact 16:9 -> full bleed
             let full = compute_aspect_fit_rect(1920, 1080, 1280, 720);
             assert_eq!((full.left, full.top, full.right, full.bottom), (0, 0, 1280, 720));
+        }
+
+        #[test]
+        fn nv12_surface_plan_recreates_on_ars_downscale_and_upscale() {
+            // Initial allocation
+            assert_eq!(nv12_surface_plan(None, 2560, 1440, None), (true, 2560, 1440));
+            // Same size -> reuse
+            assert_eq!(
+                nv12_surface_plan(Some((2560, 1440)), 2560, 1440, None),
+                (false, 2560, 1440)
+            );
+            // ARS downscale 2560x1440 -> 1920x1080 MUST recreate so D3D11 CopyResource matches!
+            assert_eq!(
+                nv12_surface_plan(Some((2560, 1440)), 1920, 1080, None),
+                (true, 1920, 1080)
+            );
+            // ARS downscale 1920x1080 -> 1280x720
+            assert_eq!(
+                nv12_surface_plan(Some((1920, 1080)), 1280, 720, None),
+                (true, 1280, 720)
+            );
+            // ARS recovery 1280x720 -> 2560x1440
+            assert_eq!(
+                nv12_surface_plan(Some((1280, 720)), 2560, 1440, None),
+                (true, 2560, 1440)
+            );
+            // Padded GPU decoder surface (e.g. 1920x1088)
+            assert_eq!(
+                nv12_surface_plan(Some((1920, 1080)), 1920, 1080, Some((1920, 1088))),
+                (true, 1920, 1088)
+            );
+            assert_eq!(
+                nv12_surface_plan(Some((1920, 1088)), 1920, 1080, Some((1920, 1088))),
+                (false, 1920, 1088)
+            );
         }
 
         #[test]

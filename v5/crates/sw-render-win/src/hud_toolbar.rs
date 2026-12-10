@@ -13,7 +13,7 @@ mod win_hud {
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
     use std::time::{Duration, Instant};
-    use sw_proto::RemoteSystemAction;
+    use sw_proto::{DisplayInfo, RemoteSystemAction};
     use windows::{
         core::{w, HSTRING},
         Win32::{
@@ -52,7 +52,7 @@ mod win_hud {
     const PILL_H: i32 = 26;
     const BAR_W: i32 = 816;
     const BAR_H: i32 = 44;
-    const BAR_WITH_SHORTCUTS_H: i32 = 124;
+    const BAR_WITH_SHORTCUTS_H: i32 = 166;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HudAction {
@@ -61,7 +61,11 @@ mod win_hud {
         ToggleFullscreen,
         CycleBitrate,
         SwitchNextMonitor,
+        SelectMonitor(u8),
         ToggleHostMute,
+        VolumeStep(i8),
+        SetLocalVolume(u8),
+        CycleAudioDevice,
         ToggleShortcuts,
         SendClipboard,
         RemoteAction(RemoteSystemAction),
@@ -76,6 +80,11 @@ mod win_hud {
         pub bitrate_kbps: u32,
         pub is_fullscreen: bool,
         pub host_muted: bool,
+        pub local_volume_pct: u8,
+        pub audio_device_label: String,
+        pub stream_width: u16,
+        pub stream_height: u16,
+        pub ars_scale_pct: u8,
     }
 
     impl Default for HudTelemetry {
@@ -87,6 +96,11 @@ mod win_hud {
                 bitrate_kbps: 20_000,
                 is_fullscreen: false,
                 host_muted: false,
+                local_volume_pct: 100,
+                audio_device_label: "默认输出".to_string(),
+                stream_width: 0,
+                stream_height: 0,
+                ars_scale_pct: 100,
             }
         }
     }
@@ -112,6 +126,8 @@ mod win_hud {
         expanded: bool,
         shortcuts_open: bool,
         telemetry: HudTelemetry,
+        displays: Vec<DisplayInfo>,
+        active_display_index: u8,
         buttons: Vec<HudButton>,
         hover_idx: Option<usize>,
         drag_offset_x: i32,
@@ -130,6 +146,39 @@ mod win_hud {
     #[inline]
     fn dp(scale: f32, px: i32) -> i32 {
         ((px as f32) * scale).round() as i32
+    }
+
+    /// Truncates a UTF-8 device label by visual width units (CJK = 2, ASCII = 1) so it fits cleanly inside HUD buttons.
+    pub(crate) fn truncate_hud_label(raw: &str, max_units: usize) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return "默认输出".to_string();
+        }
+        let mut units = 0usize;
+        let mut out = String::with_capacity(trimmed.len());
+        for ch in trimmed.chars() {
+            let w = if ch.is_ascii() { 1 } else { 2 };
+            if units + w > max_units {
+                out.push('…');
+                return out;
+            }
+            units += w;
+            out.push(ch);
+        }
+        out
+    }
+
+    pub(crate) fn switch_monitor_button_label(displays: &[DisplayInfo], active_index: u8) -> String {
+        if displays.len() > 1 {
+            let active_pos = displays
+                .iter()
+                .position(|d| d.index == active_index)
+                .map(|i| i + 1)
+                .unwrap_or(usize::from(active_index) + 1);
+            format!("屏{}/{}", active_pos, displays.len())
+        } else {
+            "切屏".to_string()
+        }
     }
 
     impl Drop for HudRuntimeState {
@@ -234,7 +283,12 @@ mod win_hud {
             HudAction::CycleBitrate,
             ButtonAccent::Normal,
         );
-        push_btn(58, "切屏".into(), HudAction::SwitchNextMonitor, ButtonAccent::Normal);
+        push_btn(
+            58,
+            switch_monitor_button_label(&st.displays, st.active_display_index),
+            HudAction::SwitchNextMonitor,
+            ButtonAccent::Normal,
+        );
         push_btn(
             68,
             if st.telemetry.host_muted {
@@ -324,6 +378,84 @@ mod win_hud {
                     accent: acc,
                 });
             }
+
+            // Row 2 (y = 90..122): Left = numbered monitor buttons (屏1..屏4, 282px),
+            // Gap = 16px, Right = local audio controls (音量- | 🔊100% | 音量+ | 🎧设备, 494px).
+            let row2_top = dp(sc, 90);
+            let row2_bottom = dp(sc, 122);
+            let mon_w = dp(sc, 66);
+            let mon_gap = dp(sc, 6);
+            if st.displays.is_empty() {
+                st.buttons.push(HudButton {
+                    rect: RECT {
+                        left: pad_x,
+                        top: row2_top,
+                        right: pad_x + mon_w,
+                        bottom: row2_bottom,
+                    },
+                    label: "屏1".to_string(),
+                    action: HudAction::SelectMonitor(0),
+                    accent: ButtonAccent::Primary,
+                });
+            } else {
+                for (slot, disp) in st.displays.iter().take(4).enumerate() {
+                    let left = pad_x + (slot as i32) * (mon_w + mon_gap);
+                    let is_active = disp.index == st.active_display_index;
+                    st.buttons.push(HudButton {
+                        rect: RECT {
+                            left,
+                            top: row2_top,
+                            right: left + mon_w,
+                            bottom: row2_bottom,
+                        },
+                        label: format!("屏{}", usize::from(disp.index) + 1),
+                        action: HudAction::SelectMonitor(disp.index),
+                        accent: if is_active {
+                            ButtonAccent::Primary
+                        } else {
+                            ButtonAccent::Normal
+                        },
+                    });
+                }
+            }
+
+            let mut ax = dp(sc, 12 + 282 + 16);
+            let agap = dp(sc, 6);
+            let mut push_audio_btn =
+                |w_log: i32, label: String, action: HudAction, accent: ButtonAccent| {
+                    let w = dp(sc, w_log);
+                    st.buttons.push(HudButton {
+                        rect: RECT {
+                            left: ax,
+                            top: row2_top,
+                            right: ax + w,
+                            bottom: row2_bottom,
+                        },
+                        label,
+                        action,
+                        accent,
+                    });
+                    ax += w + agap;
+                };
+            push_audio_btn(64, "音量 -".into(), HudAction::VolumeStep(-10), ButtonAccent::Normal);
+            if st.telemetry.local_volume_pct == 0 {
+                push_audio_btn(88, "🔇 0%".into(), HudAction::SetLocalVolume(100), ButtonAccent::Warning);
+            } else {
+                push_audio_btn(
+                    88,
+                    format!("🔊 {}%", st.telemetry.local_volume_pct),
+                    HudAction::SetLocalVolume(0),
+                    ButtonAccent::Normal,
+                );
+            }
+            push_audio_btn(64, "音量 +".into(), HudAction::VolumeStep(10), ButtonAccent::Normal);
+            let dev_short = truncate_hud_label(&st.telemetry.audio_device_label, 22);
+            push_audio_btn(
+                260,
+                format!("🎧 {dev_short}"),
+                HudAction::CycleAudioDevice,
+                ButtonAccent::Normal,
+            );
         }
     }
 
@@ -388,10 +520,10 @@ mod win_hud {
 
                 let dot_color = if toast.is_some() {
                     rgb(56, 189, 248)
-                } else if st.telemetry.rtt_ms <= 60.0 {
-                    rgb(16, 185, 129)
-                } else {
+                } else if st.telemetry.ars_scale_pct < 100 || st.telemetry.rtt_ms > 60.0 {
                     rgb(245, 158, 11)
+                } else {
+                    rgb(16, 185, 129)
                 };
                 let db = CreateSolidBrush(dot_color);
                 let dp_pen = CreatePen(PS_SOLID, 1, dot_color);
@@ -422,6 +554,18 @@ mod win_hud {
                 );
                 let pill_txt = if let Some(msg) = toast {
                     msg.to_string()
+                } else if st.telemetry.ars_scale_pct < 100 {
+                    if st.telemetry.is_fullscreen {
+                        format!(
+                            "全屏 · ARS {}% · {:.0}fps ▾",
+                            st.telemetry.ars_scale_pct, st.telemetry.fps
+                        )
+                    } else {
+                        format!(
+                            "SilkWarp · ARS {}% · {:.0}ms ▾",
+                            st.telemetry.ars_scale_pct, st.telemetry.rtt_ms
+                        )
+                    }
                 } else if st.telemetry.is_fullscreen {
                     format!(
                         "全屏工具条 · {:.0}ms · {:.0}fps ▾",
@@ -471,10 +615,10 @@ mod win_hud {
             // Live status dot + telemetry OR transient confirmation toast (x = 26..242 logical)
             let dot_color = if toast.is_some() {
                 rgb(56, 189, 248)
-            } else if st.telemetry.rtt_ms <= 60.0 {
-                rgb(16, 185, 129)
-            } else {
+            } else if st.telemetry.ars_scale_pct < 100 || st.telemetry.rtt_ms > 60.0 {
                 rgb(245, 158, 11)
+            } else {
+                rgb(16, 185, 129)
             };
             let db = CreateSolidBrush(dot_color);
             let dp_pen = CreatePen(PS_SOLID, 1, dot_color);
@@ -505,6 +649,11 @@ mod win_hud {
             );
             let stat_str = if let Some(msg) = toast {
                 msg.to_string()
+            } else if st.telemetry.ars_scale_pct < 100 {
+                format!(
+                    "ARS {}% · {:.0}ms · {:.0}fps",
+                    st.telemetry.ars_scale_pct, st.telemetry.rtt_ms, st.telemetry.fps
+                )
             } else {
                 format!(
                     "{} · {:.0}ms · {:.0}fps",
@@ -561,11 +710,11 @@ mod win_hud {
             if st.shortcuts_open {
                 SelectObject(mem_dc, st.font_small);
                 SetTextColor(mem_dc, rgb(148, 163, 184));
-                let hint = "按住左侧可左右拖动工具条  ·  全屏: Alt+Enter / Ctrl+Alt+F  ·  收起/展开: Ctrl+Alt+T  ·  双向剪贴板已自动开启";
+                let hint = "拖动左侧移动 · 屏1-4: Ctrl+Alt+F1~F4 · 拖拽文件直传桌面 · 全屏: Alt+Enter";
                 let mut hw: Vec<u16> = HSTRING::from(hint).as_wide().to_vec();
                 let mut hrc = RECT {
                     left: dp(sc, 12),
-                    top: dp(sc, 90),
+                    top: dp(sc, 130),
                     right: w - dp(sc, 12),
                     bottom: h - dp(sc, 6),
                 };
@@ -786,6 +935,8 @@ mod win_hud {
                     expanded: false,
                     shortcuts_open: false,
                     telemetry: initial,
+                    displays: Vec::new(),
+                    active_display_index: 0,
                     buttons: Vec::new(),
                     hover_idx: None,
                     drag_offset_x: 0,
@@ -899,6 +1050,21 @@ mod win_hud {
             self.sync_to_owner(true);
         }
 
+        pub fn set_displays(&mut self, displays: &[DisplayInfo], active_index: u8) {
+            HUD_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.displays = displays.to_vec();
+                    st.active_display_index = active_index;
+                    st.hover_idx = None;
+                    rebuild_buttons(st);
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            self.sync_to_owner(true);
+        }
+
         pub fn update_telemetry(&mut self, telemetry: HudTelemetry) {
             let mut layout_changed = false;
             HUD_STATE.with(|cell| {
@@ -906,6 +1072,8 @@ mod win_hud {
                     if st.telemetry.is_fullscreen != telemetry.is_fullscreen
                         || st.telemetry.host_muted != telemetry.host_muted
                         || st.telemetry.bitrate_kbps != telemetry.bitrate_kbps
+                        || st.telemetry.local_volume_pct != telemetry.local_volume_pct
+                        || st.telemetry.audio_device_label != telemetry.audio_device_label
                     {
                         layout_changed = true;
                     }
@@ -1084,6 +1252,60 @@ mod win_hud {
             HUD_STATE.with(|cell| {
                 *cell.borrow_mut() = None;
             });
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn truncate_hud_label_respects_cjk_and_ascii_visual_width() {
+            assert_eq!(truncate_hud_label("", 20), "默认输出");
+            assert_eq!(truncate_hud_label("   ", 20), "默认输出");
+            assert_eq!(truncate_hud_label("Speakers", 20), "Speakers");
+            assert_eq!(truncate_hud_label("扬声器 (Realtek)", 22), "扬声器 (Realtek)");
+            let long = truncate_hud_label("扬声器 (Realtek High Definition Audio Device)", 18);
+            assert!(long.ends_with('…'));
+            assert!(long.chars().count() < 20);
+        }
+
+        #[test]
+        fn switch_monitor_button_label_formats_single_and_multi_displays() {
+            assert_eq!(switch_monitor_button_label(&[], 0), "切屏");
+            let single = vec![DisplayInfo {
+                index: 0,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 60,
+                primary: true,
+                name: "Primary".into(),
+            }];
+            assert_eq!(switch_monitor_button_label(&single, 0), "切屏");
+
+            let multi = vec![
+                single[0].clone(),
+                DisplayInfo {
+                    index: 1,
+                    width: 1920,
+                    height: 1080,
+                    refresh_hz: 60,
+                    primary: false,
+                    name: "Secondary".into(),
+                },
+            ];
+            assert_eq!(switch_monitor_button_label(&multi, 0), "屏1/2");
+            assert_eq!(switch_monitor_button_label(&multi, 1), "屏2/2");
+        }
+
+        #[test]
+        fn drawer_row2_geometry_fits_bar_width_without_overflow() {
+            let pad_x = 12;
+            let mon_group = 4 * 66 + 3 * 6; // 282
+            let gap = 16;
+            let audio_group = 64 + 6 + 88 + 6 + 64 + 6 + 260; // 494
+            assert_eq!(pad_x + mon_group + gap + audio_group + pad_x, BAR_W);
+            assert_eq!(BAR_WITH_SHORTCUTS_H, 166);
         }
     }
 }

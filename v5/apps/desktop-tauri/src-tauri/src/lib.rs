@@ -25,8 +25,18 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/CleoCheng/silkwarp/releases?per_page=10";
 
+const MAX_AUDIO_VOLUME_PERCENT: u8 = 150;
+
 fn default_true() -> bool {
     true
+}
+
+fn default_audio_volume() -> u8 {
+    100
+}
+
+fn clamp_audio_volume(vol: u8) -> u8 {
+    vol.min(MAX_AUDIO_VOLUME_PERCENT)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +54,12 @@ struct PersistedSession {
     network_secret: String,
     #[serde(default = "default_true")]
     auto_update: bool,
+    #[serde(default)]
+    audio_device_id: String,
+    #[serde(default = "default_audio_volume")]
+    audio_volume: u8,
+    #[serde(default = "default_true")]
+    ars_enabled: bool,
 }
 
 impl Default for PersistedSession {
@@ -60,6 +76,9 @@ impl Default for PersistedSession {
             relay_endpoints: Vec::new(),
             network_secret: String::new(),
             auto_update: true,
+            audio_device_id: String::new(),
+            audio_volume: default_audio_volume(),
+            ars_enabled: true,
         }
     }
 }
@@ -141,6 +160,23 @@ struct LoginParams {
     password: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioOutputDeviceInfo {
+    id: String,
+    name: String,
+    is_default: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AudioPrefsParams {
+    #[serde(default)]
+    audio_device_id: Option<String>,
+    #[serde(default)]
+    audio_volume: Option<u8>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LaunchClientParams {
@@ -153,6 +189,10 @@ struct LaunchClientParams {
     codec: String,
     fps: u16,
     bitrate_kbps: u32,
+    #[serde(default)]
+    audio_device_id: Option<String>,
+    #[serde(default)]
+    audio_volume: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -164,6 +204,8 @@ struct StartHostParams {
     bitrate_kbps: u32,
     audio_enabled: bool,
     mute_host_on_connect: bool,
+    #[serde(default = "default_true")]
+    ars_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -248,8 +290,17 @@ fn load_persisted_session() -> PersistedSession {
             .unwrap_or_else(|| "SilkWarp-v5-Node".to_string());
     }
     let cleaned = sanitize_relay_endpoints(&sess.relay_endpoints);
+    let mut needs_save = false;
     if cleaned != sess.relay_endpoints {
         sess.relay_endpoints = cleaned;
+        needs_save = true;
+    }
+    let clamped_vol = clamp_audio_volume(sess.audio_volume);
+    if clamped_vol != sess.audio_volume {
+        sess.audio_volume = clamped_vol;
+        needs_save = true;
+    }
+    if needs_save {
         save_persisted_session(&sess);
     }
     sess
@@ -329,6 +380,52 @@ fn logs_dir_path() -> PathBuf {
     dir
 }
 
+fn build_host_args(params: &StartHostParams, sess: &PersistedSession) -> Vec<String> {
+    let mut args = vec![
+        "--bind".to_string(),
+        params.bind.clone(),
+        "--codec".to_string(),
+        params.codec.clone(),
+        "--fps".to_string(),
+        params.fps.to_string(),
+        "--bitrate-kbps".to_string(),
+        params.bitrate_kbps.to_string(),
+    ];
+    if !sess.relay_endpoints.is_empty() && !sess.device_id.is_empty() {
+        args.push("--relay".to_string());
+        args.push(sess.relay_endpoints.join(","));
+        args.push("--host-id".to_string());
+        args.push(sess.device_id.clone());
+    }
+    if !params.audio_enabled {
+        args.push("--no-audio".to_string());
+    }
+    if params.mute_host_on_connect {
+        args.push("--mute-host".to_string());
+    }
+    if !params.ars_enabled {
+        args.push("--no-ars".to_string());
+    }
+    args
+}
+
+fn resolve_viewer_audio_args(params: &LaunchClientParams, sess: &PersistedSession) -> Vec<String> {
+    let mut args = Vec::new();
+    let effective_device_id = params
+        .audio_device_id
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_else(|| sess.audio_device_id.trim());
+    let effective_volume = clamp_audio_volume(params.audio_volume.unwrap_or(sess.audio_volume));
+    if !effective_device_id.is_empty() {
+        args.push("--audio-device".to_string());
+        args.push(effective_device_id.to_string());
+    }
+    args.push("--audio-volume".to_string());
+    args.push(effective_volume.to_string());
+    args
+}
+
 fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Result<String, String> {
     let bin = resolve_native_bin("sw-host")
         .ok_or_else(|| "未找到 sw-host 原生核心可执行文件，请检查安装包完整性".to_string())?;
@@ -345,28 +442,9 @@ fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Resu
             cmd.stderr(Stdio::from(err_file));
         }
     }
-    cmd.args([
-        "--bind",
-        &params.bind,
-        "--codec",
-        &params.codec,
-        "--fps",
-        &params.fps.to_string(),
-        "--bitrate-kbps",
-        &params.bitrate_kbps.to_string(),
-    ]);
-    if !sess.relay_endpoints.is_empty() && !sess.device_id.is_empty() {
-        cmd.args(["--relay", &sess.relay_endpoints.join(",")]);
-        cmd.args(["--host-id", &sess.device_id]);
-        if !sess.network_secret.is_empty() {
-            cmd.env("SILKWARP_NETWORK_SECRET", &sess.network_secret);
-        }
-    }
-    if !params.audio_enabled {
-        cmd.arg("--no-audio");
-    }
-    if params.mute_host_on_connect {
-        cmd.arg("--mute-host");
+    cmd.args(build_host_args(params, &sess));
+    if !sess.relay_endpoints.is_empty() && !sess.device_id.is_empty() && !sess.network_secret.is_empty() {
+        cmd.env("SILKWARP_NETWORK_SECRET", &sess.network_secret);
     }
 
     let child = cmd
@@ -397,6 +475,7 @@ fn ensure_host_running_default(state: &NativeAppState) {
     if already_running {
         return;
     }
+    let ars_enabled = state.session.lock().unwrap().ars_enabled;
     let default_params = StartHostParams {
         bind: format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}"),
         codec: "hevc".to_string(),
@@ -404,6 +483,7 @@ fn ensure_host_running_default(state: &NativeAppState) {
         bitrate_kbps: 20_000,
         audio_enabled: true,
         mute_host_on_connect: false,
+        ars_enabled,
     };
     let _ = spawn_host_internal(state, &default_params);
 }
@@ -673,6 +753,45 @@ fn v5_set_auto_update(enabled: bool, state: State<'_, NativeAppState>) -> bool {
 }
 
 #[tauri::command]
+async fn v5_list_audio_devices() -> Vec<AudioOutputDeviceInfo> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            sw_audio_win::list_audio_output_devices()
+                .into_iter()
+                .map(|d| AudioOutputDeviceInfo {
+                    id: d.id,
+                    name: d.name,
+                    is_default: d.is_default,
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[tauri::command]
+fn v5_set_audio_prefs(
+    params: AudioPrefsParams,
+    state: State<'_, NativeAppState>,
+) -> PersistedSession {
+    let mut s = state.session.lock().unwrap();
+    if let Some(dev_id) = params.audio_device_id {
+        s.audio_device_id = dev_id.trim().to_string();
+    }
+    if let Some(vol) = params.audio_volume {
+        s.audio_volume = clamp_audio_volume(vol);
+    }
+    save_persisted_session(&s);
+    s.clone()
+}
+
+#[tauri::command]
 fn v5_stop_legacy_apollo() -> Result<String, String> {
     #[cfg(windows)]
     {
@@ -707,9 +826,23 @@ async fn v5_login(
         return Err("请输入正确的控制中心地址（以 https:// 或 http:// 开头）".into());
     }
 
-    let (device_id, device_name, prev_auto_update) = {
+    let (
+        device_id,
+        device_name,
+        prev_auto_update,
+        prev_audio_device_id,
+        prev_audio_volume,
+        prev_ars_enabled,
+    ) = {
         let s = state.session.lock().unwrap();
-        (s.device_id.clone(), s.device_name.clone(), s.auto_update)
+        (
+            s.device_id.clone(),
+            s.device_name.clone(),
+            s.auto_update,
+            s.audio_device_id.clone(),
+            clamp_audio_volume(s.audio_volume),
+            s.ars_enabled,
+        )
     };
 
     let client = http_client(10)?;
@@ -808,6 +941,9 @@ async fn v5_login(
         relay_endpoints,
         network_secret,
         auto_update: prev_auto_update,
+        audio_device_id: prev_audio_device_id,
+        audio_volume: prev_audio_volume,
+        ars_enabled: prev_ars_enabled,
     };
 
     {
@@ -1388,6 +1524,13 @@ fn v5_start_host(
     params: StartHostParams,
     state: State<'_, NativeAppState>,
 ) -> Result<String, String> {
+    {
+        let mut s = state.session.lock().unwrap();
+        if s.ars_enabled != params.ars_enabled {
+            s.ars_enabled = params.ars_enabled;
+            save_persisted_session(&s);
+        }
+    }
     spawn_host_internal(&state, &params)
 }
 
@@ -1464,6 +1607,7 @@ async fn v5_launch_viewer(
         "--bitrate-kbps",
         &params.bitrate_kbps.to_string(),
     ]);
+    cmd.args(resolve_viewer_audio_args(&params, &sess));
 
     let mut child = cmd
         .spawn()
@@ -1680,6 +1824,8 @@ pub fn run() {
             v5_get_runtime_info,
             v5_restart_elevated,
             v5_set_auto_update,
+            v5_list_audio_devices,
+            v5_set_audio_prefs,
             v5_stop_legacy_apollo,
             v5_login,
             v5_logout,
@@ -1695,4 +1841,139 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SilkWarp v5 Tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_session_backwards_compatible_with_legacy_json() {
+        let legacy_json = r#"{
+            "apiUrl": "https://example.invalid",
+            "token": "tok-1",
+            "username": "alice",
+            "displayName": "Alice",
+            "role": "admin",
+            "deviceId": "sw5-legacy",
+            "deviceName": "Workstation",
+            "meshIp": "10.0.0.2",
+            "relayEndpoints": ["relay.example.invalid:19851"],
+            "networkSecret": "sec"
+        }"#;
+        let sess: PersistedSession =
+            serde_json::from_str(legacy_json).expect("legacy session.json should deserialize");
+        assert!(sess.auto_update);
+        assert_eq!(sess.audio_device_id, "");
+        assert_eq!(sess.audio_volume, 100);
+        assert!(sess.ars_enabled);
+    }
+
+    #[test]
+    fn start_host_params_default_ars_and_cli_passthrough() {
+        let json_default = r#"{
+            "bind": "0.0.0.0:19850",
+            "codec": "hevc",
+            "fps": 60,
+            "bitrateKbps": 20000,
+            "audioEnabled": true,
+            "muteHostOnConnect": false
+        }"#;
+        let params_on: StartHostParams =
+            serde_json::from_str(json_default).expect("StartHostParams default ars");
+        assert!(params_on.ars_enabled);
+
+        let sess = PersistedSession::default();
+        let args_on = build_host_args(&params_on, &sess);
+        assert!(!args_on.iter().any(|a| a == "--no-ars"));
+
+        let params_off = StartHostParams {
+            ars_enabled: false,
+            ..params_on
+        };
+        let args_off = build_host_args(&params_off, &sess);
+        assert!(args_off.iter().any(|a| a == "--no-ars"));
+    }
+
+    #[test]
+    fn viewer_audio_args_fallback_override_and_clamping() {
+        let sess = PersistedSession {
+            audio_device_id: "wasapi-dev-1".to_string(),
+            audio_volume: 120,
+            ..PersistedSession::default()
+        };
+
+        // 1. Omitted params fall back to persisted session preferences
+        let params_fallback = LaunchClientParams {
+            host: "127.0.0.1".to_string(),
+            port: 19850,
+            host_id: None,
+            relay_csv: None,
+            secret: None,
+            force_relay: None,
+            codec: "hevc".to_string(),
+            fps: 60,
+            bitrate_kbps: 20_000,
+            audio_device_id: None,
+            audio_volume: None,
+        };
+        assert_eq!(
+            resolve_viewer_audio_args(&params_fallback, &sess),
+            vec!["--audio-device", "wasapi-dev-1", "--audio-volume", "120"]
+        );
+
+        // 2. Explicit empty device resets to system default (no --audio-device), volume > 150 clamps to 150
+        let params_clamped = LaunchClientParams {
+            audio_device_id: Some("   ".to_string()),
+            audio_volume: Some(255),
+            ..params_fallback
+        };
+        assert_eq!(
+            resolve_viewer_audio_args(&params_clamped, &sess),
+            vec!["--audio-volume", "150"]
+        );
+
+        // 3. Explicit device and 0% mute
+        let params_muted = LaunchClientParams {
+            audio_device_id: Some("wasapi-headset".to_string()),
+            audio_volume: Some(0),
+            ..params_clamped
+        };
+        assert_eq!(
+            resolve_viewer_audio_args(&params_muted, &sess),
+            vec!["--audio-device", "wasapi-headset", "--audio-volume", "0"]
+        );
+    }
+
+    #[test]
+    fn list_audio_devices_does_not_panic() {
+        let devices = tauri::async_runtime::block_on(v5_list_audio_devices());
+        for d in devices {
+            assert!(!d.id.is_empty());
+        }
+    }
+
+    #[test]
+    fn audio_ipc_dto_uses_camel_case_and_partial_prefs_clamping() {
+        let dto = AudioOutputDeviceInfo {
+            id: "dev-1".to_string(),
+            name: "Speakers".to_string(),
+            is_default: true,
+        };
+        let val = serde_json::to_value(&dto).expect("serialize AudioOutputDeviceInfo");
+        assert_eq!(val["id"], "dev-1");
+        assert_eq!(val["name"], "Speakers");
+        assert_eq!(val["isDefault"], true);
+        assert!(val.get("is_default").is_none());
+
+        let only_vol: AudioPrefsParams =
+            serde_json::from_str(r#"{"audioVolume": 200}"#).expect("partial audio prefs");
+        assert!(only_vol.audio_device_id.is_none());
+        assert_eq!(clamp_audio_volume(only_vol.audio_volume.unwrap()), 150);
+
+        let only_dev: AudioPrefsParams =
+            serde_json::from_str(r#"{"audioDeviceId": "  headset-1  "}"#).expect("partial dev");
+        assert_eq!(only_dev.audio_device_id.as_deref().map(str::trim), Some("headset-1"));
+        assert!(only_dev.audio_volume.is_none());
+    }
 }

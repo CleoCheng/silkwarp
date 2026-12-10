@@ -955,7 +955,7 @@ pub async fn accept_client_with_relay(
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
     let mut rx_buf = vec![0u8; 4096];
-    let mut last_reg = Instant::now() - Duration::from_secs(60);
+    let mut last_reg: Option<Instant> = None;
     let mut last_relay_ack = Instant::now();
     let mut last_dns_refresh = Instant::now();
     let mut live_relays: Vec<SocketAddr> = relay_cfg
@@ -977,8 +977,10 @@ pub async fn accept_client_with_relay(
                     live_relays = refreshed;
                 }
             }
-            if !live_relays.is_empty() && last_reg.elapsed() >= Duration::from_secs(8) {
-                last_reg = Instant::now();
+            if !live_relays.is_empty()
+                && last_reg.is_none_or(|t| t.elapsed() >= Duration::from_secs(8))
+            {
+                last_reg = Some(Instant::now());
                 let mut reg_buf = Vec::with_capacity(32);
                 RelayMessage::HostRegister {
                     host_id_hash: hash_host_id(&cfg.host_id),

@@ -8,6 +8,7 @@ pub mod abr;
 pub mod audio;
 pub mod cursor;
 pub mod fec;
+pub mod file_transfer;
 pub mod relay;
 
 use thiserror::Error;
@@ -79,6 +80,8 @@ pub enum PacketKind {
     DisplayList = 42,
     ClipboardText = 43,
     SystemAction = 44,
+    /// End-to-end encrypted drag-and-drop file transfer (`Offer`/`Chunk`/`Ack`/`Cancel`).
+    FileTransfer = 45,
     Ping = 50,
     Pong = 51,
     Disconnect = 52,
@@ -101,6 +104,7 @@ impl PacketKind {
             42 => Ok(Self::DisplayList),
             43 => Ok(Self::ClipboardText),
             44 => Ok(Self::SystemAction),
+            45 => Ok(Self::FileTransfer),
             50 => Ok(Self::Ping),
             51 => Ok(Self::Pong),
             52 => Ok(Self::Disconnect),

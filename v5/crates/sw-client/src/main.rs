@@ -8,23 +8,26 @@
 //!   - Cursor: True 0ms zero-ghosting native Win32 `HCURSOR`
 //!   - Live Controls: `F5` host mute, `F6/F7/F8` live 10M/20M/35M bitrate (zero restart!), `F9` switch remote monitor
 
+mod file_sender;
+
 use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use sw_audio_win::WasapiAudioPlayer;
+use sw_audio_win::{list_audio_output_devices, WasapiAudioPlayer};
 use sw_codec_win::{create_hardware_d3d11_device, MfHardwareDecoder};
 use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
     fec::{FecFrameAssembler, ReassembledFrame},
-    frame_flags, ClipboardTextPacket, ControlReconfig, DisplayListPacket, InputEvent, PacketKind,
-    RemoteSystemAction, VideoCodec, VideoShardHeader,
+    file_transfer::FileTransferPacket,
+    frame_flags, ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, InputEvent,
+    PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
 use sw_render_win::{HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent};
 use sw_transport::{
     clipboard::ClipboardSync, connect_client_smart, now_us, resolve_ipv4_endpoints,
-    ReceiverTelemetry,
+    EncryptedUdpSession, ReceiverTelemetry,
 };
 use tokio::net::lookup_host;
 
@@ -58,9 +61,84 @@ struct Args {
     /// Disable local audio playback
     #[arg(long, default_value_t = false)]
     no_audio: bool,
+    /// Preferred Windows WASAPI audio output device ID (empty = system default)
+    #[arg(long, default_value = "")]
+    audio_device: String,
+    /// Initial local audio playback volume in percent (0..=150, default 100)
+    #[arg(long, default_value_t = 100)]
+    audio_volume: u8,
     /// Headless real-hardware end-to-end benchmark duration in seconds (0 = open GUI viewer)
     #[arg(long, default_value_t = 0)]
     bench_seconds: u64,
+}
+
+/// Derives display-friendly ARS scale percentage (`100` / `75` / `50`) from live stream width vs native width.
+fn derive_ars_scale_pct(stream_w: u16, native_w: u16) -> u8 {
+    if native_w > 0 && stream_w > 0 && stream_w < native_w {
+        let ratio_pct = (u32::from(stream_w) * 100) / u32::from(native_w);
+        if ratio_pct <= 60 {
+            50
+        } else if ratio_pct <= 88 {
+            75
+        } else {
+            100
+        }
+    } else {
+        100
+    }
+}
+
+fn step_local_volume(current: u8, delta: i8) -> u8 {
+    (i16::from(current) + i16::from(delta)).clamp(0, 150) as u8
+}
+
+async fn handle_select_monitor(
+    session: &EncryptedUdpSession,
+    viewer: &mut NativeViewerWindow,
+    display_list: &[DisplayInfo],
+    active_display_index: u8,
+    idx: u8,
+) {
+    if !display_list.is_empty() && !display_list.iter().any(|d| d.index == idx) {
+        viewer.show_hud_toast(&format!(
+            "未检测到 屏{}（当前共 {} 块屏）",
+            usize::from(idx) + 1,
+            display_list.len()
+        ));
+    } else if !display_list.is_empty() && idx == active_display_index {
+        viewer.show_hud_toast(&format!("当前已在 屏{}", usize::from(idx) + 1));
+    } else {
+        let rc = ControlReconfig {
+            target_bitrate_kbps: 0,
+            target_fps: 0,
+            force_keyframe: true,
+            request_cursor_shape: true,
+            monitor_index: idx,
+            host_mute_mode: 0,
+        };
+        let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+        rc.encode(&mut buf);
+        let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+        viewer.show_hud_toast(&format!("✓ 正在切换至 屏{}", usize::from(idx) + 1));
+    }
+}
+
+async fn send_file_step(
+    session: &EncryptedUdpSession,
+    viewer: &mut Option<NativeViewerWindow>,
+    ft_buf: &mut Vec<u8>,
+    step: file_sender::FileSenderStep,
+) {
+    for pkt in step.packets {
+        ft_buf.clear();
+        pkt.encode(ft_buf);
+        let _ = session.send_packet(PacketKind::FileTransfer, 0, ft_buf).await;
+    }
+    if let Some(msg) = step.toast {
+        if let Some(v) = viewer.as_mut() {
+            v.show_hud_toast(&msg);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -194,6 +272,34 @@ async fn main() -> Result<()> {
         sw_transport::RouteMode::PublicRelay => "公网中继",
     };
 
+    let mut audio_volume: u8 = args.audio_volume.min(150);
+    let mut audio_device_id: Option<String> = Some(args.audio_device.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut audio_player = if args.bench_seconds == 0 && !args.no_audio {
+        WasapiAudioPlayer::new_for_device(audio_device_id.as_deref(), audio_volume)
+            .or_else(|_| WasapiAudioPlayer::new_for_device(None, audio_volume))
+            .ok()
+    } else {
+        None
+    };
+    if let Some(id) = audio_player
+        .as_ref()
+        .map(|p| p.device_id())
+        .filter(|s| !s.is_empty())
+    {
+        audio_device_id = Some(id.to_string());
+    }
+    let mut audio_device_label = audio_player
+        .as_ref()
+        .map(|p| p.device_name().to_string())
+        .unwrap_or_else(|| {
+            if args.no_audio {
+                "已禁用音频".to_string()
+            } else {
+                "默认输出".to_string()
+            }
+        });
+
     let mut viewer = if args.bench_seconds == 0 {
         // Preserve remote display aspect ratio while fitting cleanly inside 1600x900 initially
         let src_w = f64::from(neg.max_width.max(640));
@@ -219,14 +325,13 @@ async fn main() -> Result<()> {
             bitrate_kbps: neg.target_bitrate_kbps,
             is_fullscreen: false,
             host_muted: false,
+            local_volume_pct: audio_volume,
+            audio_device_label: audio_device_label.clone(),
+            stream_width: neg.max_width,
+            stream_height: neg.max_height,
+            ars_scale_pct: 100,
         });
         Some(win)
-    } else {
-        None
-    };
-
-    let mut audio_player = if args.bench_seconds == 0 && !args.no_audio {
-        WasapiAudioPlayer::new().ok()
     } else {
         None
     };
@@ -274,18 +379,33 @@ async fn main() -> Result<()> {
             _ => {}
         }
     }
+    let mut display_list: Vec<DisplayInfo> = Vec::new();
+    let mut active_display_index: u8 = 0;
+    let mut native_w: u16 = neg.max_width;
     let mut initial_display_count: usize = 0;
     if let Some(dl) = initial_display_list {
         initial_display_count = dl.displays.len();
-        let uipi = dl.displays.iter().any(|d| d.name.contains("[UIPI]"));
+        active_display_index = dl.active_index;
+        display_list = dl.displays.clone();
+        if let Some(active_d) = display_list
+            .iter()
+            .find(|d| d.index == active_display_index)
+            .or_else(|| display_list.first())
+        {
+            if active_d.width >= 64 && active_d.height >= 64 {
+                native_w = active_d.width;
+            }
+        }
+        let uipi = display_list.iter().any(|d| d.name.contains("[UIPI]"));
         tracing::info!(
-            active = dl.active_index,
-            displays = dl.displays.len(),
-            details = ?dl.displays,
+            active = active_display_index,
+            displays = display_list.len(),
+            details = ?display_list,
             "Received initial host multi-monitor display list"
         );
-        if uipi {
-            if let Some(v) = viewer.as_mut() {
+        if let Some(v) = viewer.as_mut() {
+            v.set_displays(&display_list, active_display_index);
+            if uipi {
                 v.show_hud_toast("⚠ 远端前景窗口为管理员权限，请在被控端开启「管理员权限受控」");
             }
         }
@@ -310,7 +430,7 @@ async fn main() -> Result<()> {
     let mut last_feedback = Instant::now();
     let mut last_ping = Instant::now();
     let mut last_title_update = Instant::now();
-    let mut last_pli_sent = Instant::now() - Duration::from_secs(5);
+    let mut last_pli_sent: Option<Instant> = None;
     let mut last_rx_packet_at = Instant::now();
     let mut last_video_frame_at = Instant::now();
     let mut clipboard_sync = ClipboardSync::new();
@@ -319,7 +439,7 @@ async fn main() -> Result<()> {
     let mut awaiting_keyframe_since: Option<Instant> = None;
     let mut consecutive_decode_errors: u32 = 0;
     let mut reconnect_rx: Option<std::sync::mpsc::Receiver<Result<sw_transport::EncryptedUdpSession>>> = None;
-    let mut last_reconnect_attempt = Instant::now() - Duration::from_secs(10);
+    let mut last_reconnect_attempt: Option<Instant> = None;
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
     let mut stream_w: u16 = neg.max_width;
     let mut stream_h: u16 = neg.max_height;
@@ -341,6 +461,8 @@ async fn main() -> Result<()> {
     let mut input_buf: Vec<u8> = Vec::with_capacity(16);
     let mut nack_buf: Vec<u8> = Vec::with_capacity(64);
     let mut fb_buf: Vec<u8> = Vec::with_capacity(32);
+    let mut ft_buf: Vec<u8> = Vec::with_capacity(1200);
+    let mut file_sender = file_sender::FileSender::new();
 
     loop {
         if args.bench_seconds > 0 {
@@ -370,6 +492,7 @@ async fn main() -> Result<()> {
             }
         }
 
+        let mut dropped_files_batch: Vec<std::path::PathBuf> = Vec::new();
         if let Some(v) = viewer.as_mut() {
             // 1. Handle floating HUD toolbar mouse actions (works even when remote app steals hotkeys!)
             let hud_actions = v.poll_hud_actions();
@@ -419,6 +542,10 @@ async fn main() -> Result<()> {
                             .await;
                         v.show_hud_toast("✓ 已切换远程显示器");
                     }
+                    HudAction::SelectMonitor(idx) => {
+                        handle_select_monitor(&session, v, &display_list, active_display_index, idx)
+                            .await;
+                    }
                     HudAction::ToggleHostMute => {
                         host_muted = !host_muted;
                         let _ = session
@@ -434,6 +561,87 @@ async fn main() -> Result<()> {
                             "✓ 已恢复远程声音"
                         });
                         hud_needs_refresh = true;
+                    }
+                    HudAction::VolumeStep(delta) => {
+                        audio_volume = step_local_volume(audio_volume, delta);
+                        if let Some(player) = audio_player.as_mut() {
+                            player.set_volume_percent(audio_volume);
+                        }
+                        v.show_hud_toast(&format!("🔊 本地音量：{}%", audio_volume));
+                        hud_needs_refresh = true;
+                    }
+                    HudAction::SetLocalVolume(vol) => {
+                        audio_volume = vol.min(150);
+                        if let Some(player) = audio_player.as_mut() {
+                            player.set_volume_percent(audio_volume);
+                        }
+                        if audio_volume == 0 {
+                            v.show_hud_toast("🔇 本地音频已静音（点击恢复 100%）");
+                        } else {
+                            v.show_hud_toast(&format!("🔊 本地音量已恢复 {}%", audio_volume));
+                        }
+                        hud_needs_refresh = true;
+                    }
+                    HudAction::CycleAudioDevice => {
+                        if args.no_audio {
+                            v.show_hud_toast("当前会话已禁用音频播放");
+                        } else {
+                            let devices = list_audio_output_devices();
+                            if devices.is_empty() {
+                                v.show_hud_toast("未检测到可用音频输出设备");
+                            } else if devices.len() == 1 && audio_player.is_some() {
+                                v.show_hud_toast("当前仅检测到 1 个可用音频输出设备");
+                            } else {
+                                let cur_idx = audio_device_id
+                                    .as_deref()
+                                    .and_then(|id| devices.iter().position(|d| d.id == id))
+                                    .or_else(|| {
+                                        devices.iter().position(|d| d.name == audio_device_label)
+                                    })
+                                    .unwrap_or(0);
+                                let next_dev = &devices[(cur_idx + 1) % devices.len()];
+                                // Drop old WASAPI render client BEFORE opening the new endpoint (no reconnect!).
+                                drop(audio_player.take());
+                                match WasapiAudioPlayer::new_for_device(
+                                    Some(&next_dev.id),
+                                    audio_volume,
+                                ) {
+                                    Ok(player) => {
+                                        audio_device_id = if player.device_id().is_empty() {
+                                            Some(next_dev.id.clone())
+                                        } else {
+                                            Some(player.device_id().to_string())
+                                        };
+                                        audio_device_label = player.device_name().to_string();
+                                        audio_player = Some(player);
+                                        v.show_hud_toast(&format!(
+                                            "🎧 已切换输出：{}（{}%）",
+                                            audio_device_label, audio_volume
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(%err, device = %next_dev.name, "Failed to switch WASAPI output device; restoring default");
+                                        audio_player =
+                                            WasapiAudioPlayer::new_for_device(None, audio_volume)
+                                                .ok();
+                                        audio_device_id = audio_player
+                                            .as_ref()
+                                            .map(|p| p.device_id())
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+                                        audio_device_label = audio_player
+                                            .as_ref()
+                                            .map(|p| p.device_name().to_string())
+                                            .unwrap_or_else(|| "默认输出".to_string());
+                                        v.show_hud_toast(&format!(
+                                            "⚠ 切换失败，已回退：{}",
+                                            audio_device_label
+                                        ));
+                                    }
+                                }
+                                hud_needs_refresh = true;
+                            }
+                        }
                     }
                     HudAction::SendClipboard => {
                         if let Some(cp) = clipboard_sync.capture_current_now() {
@@ -460,6 +668,11 @@ async fn main() -> Result<()> {
                         v.show_hud_toast(tip);
                     }
                     HudAction::Disconnect => {
+                        if let Some(cancel) = file_sender.cancel_all() {
+                            ft_buf.clear();
+                            cancel.encode(&mut ft_buf);
+                            let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+                        }
                         let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
                         return Ok(());
                     }
@@ -520,6 +733,10 @@ async fn main() -> Result<()> {
                             )
                             .await;
                     }
+                    ViewerEvent::SelectMonitor(idx) => {
+                        handle_select_monitor(&session, v, &display_list, active_display_index, idx)
+                            .await;
+                    }
                     ViewerEvent::ToggleFullscreen => {
                         let fs = v.toggle_fullscreen();
                         v.show_hud_toast(if fs {
@@ -537,7 +754,15 @@ async fn main() -> Result<()> {
                             .send_packet(PacketKind::SystemAction, 0, &[act as u8])
                             .await;
                     }
+                    ViewerEvent::DropFiles(paths) => {
+                        dropped_files_batch.extend(paths);
+                    }
                     ViewerEvent::Closed => {
+                        if let Some(cancel) = file_sender.cancel_all() {
+                            ft_buf.clear();
+                            cancel.encode(&mut ft_buf);
+                            let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+                        }
                         let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
                         return Ok(());
                     }
@@ -559,11 +784,32 @@ async fn main() -> Result<()> {
                     bitrate_kbps: active_bitrate_kbps,
                     is_fullscreen: v.is_fullscreen(),
                     host_muted,
+                    local_volume_pct: audio_volume,
+                    audio_device_label: audio_device_label.clone(),
+                    stream_width: stream_w,
+                    stream_height: stream_h,
+                    ars_scale_pct: derive_ars_scale_pct(stream_w, native_w),
                 });
             }
             if v.is_closed() {
                 break;
             }
+        }
+        if !dropped_files_batch.is_empty() {
+            let step = file_sender.enqueue_files(dropped_files_batch);
+            send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
+        }
+        if args.bench_seconds == 0 && reconnect_rx.is_none() && file_sender.is_active_or_queued() {
+            let rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
+            let video_congested =
+                awaiting_keyframe || (current_rx_kbps > 0 && current_rx_kbps < 2_500);
+            let step = file_sender.poll_outbound(
+                Instant::now(),
+                session.route_mode(),
+                rtt_ms,
+                video_congested,
+            );
+            send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
         }
 
         // Automatic bidirectional local -> remote UTF-8 clipboard sync (loop-free)
@@ -615,11 +861,11 @@ async fn main() -> Result<()> {
                     Ok(Err(err)) => {
                         tracing::warn!(%err, "Background auto-reconnect attempt failed; will retry");
                         reconnect_rx = None;
-                        last_reconnect_attempt = Instant::now();
+                        last_reconnect_attempt = Some(Instant::now());
                     }
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                         reconnect_rx = None;
-                        last_reconnect_attempt = Instant::now();
+                        last_reconnect_attempt = Some(Instant::now());
                     }
                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
@@ -630,9 +876,9 @@ async fn main() -> Result<()> {
             if decoded_frames == 0
                 && reconnect_rx.is_none()
                 && started.elapsed() >= Duration::from_millis(1600)
-                && last_pli_sent.elapsed() >= Duration::from_millis(1000)
+                && last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(1000))
             {
-                last_pli_sent = Instant::now();
+                last_pli_sent = Some(Instant::now());
                 if !wake_toast_shown {
                     wake_toast_shown = true;
                     if let Some(v) = viewer.as_mut() {
@@ -657,9 +903,15 @@ async fn main() -> Result<()> {
                 decoded_frames > 0 && last_video_frame_at.elapsed() >= Duration::from_millis(4500);
             if (net_stalled || video_stalled)
                 && reconnect_rx.is_none()
-                && last_reconnect_attempt.elapsed() >= Duration::from_millis(1200)
+                && last_reconnect_attempt
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
             {
-                last_reconnect_attempt = Instant::now();
+                last_reconnect_attempt = Some(Instant::now());
+                if let Some(cancel) = file_sender.cancel_all() {
+                    ft_buf.clear();
+                    cancel.encode(&mut ft_buf);
+                    let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+                }
                 if let Some(v) = viewer.as_mut() {
                     v.show_hud_toast("网络波动，后台自动重连中...");
                     v.set_title("SilkWarp v5 | 网络波动，后台自动重连中...");
@@ -724,8 +976,8 @@ async fn main() -> Result<()> {
                 decoder.flush();
                 awaiting_keyframe = false;
                 awaiting_keyframe_since = None;
-            } else if last_pli_sent.elapsed() >= Duration::from_millis(180) {
-                last_pli_sent = Instant::now();
+            } else if last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
+                last_pli_sent = Some(Instant::now());
                 let rc = ControlReconfig {
                     target_bitrate_kbps: 0,
                     target_fps: 0,
@@ -745,9 +997,9 @@ async fn main() -> Result<()> {
         if decoded_frames > 0
             && reconnect_rx.is_none()
             && last_video_frame_at.elapsed() >= Duration::from_millis(650)
-            && last_pli_sent.elapsed() >= Duration::from_millis(320)
+            && last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
         {
-            last_pli_sent = Instant::now();
+            last_pli_sent = Some(Instant::now());
             if last_video_frame_at.elapsed() >= Duration::from_millis(1400) {
                 decoder.flush();
             }
@@ -801,11 +1053,18 @@ async fn main() -> Result<()> {
                 window_frames_in_period = 0;
                 last_title_update = Instant::now();
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                let ars_pct = derive_ars_scale_pct(stream_w, native_w);
+                let ars_tag = if ars_pct < 100 {
+                    format!(" [ARS {ars_pct}%]")
+                } else {
+                    String::new()
+                };
                 v.set_title(&format!(
-                    "SilkWarp v5 | {} {}x{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
+                    "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
                     route_cn,
                     stream_w,
                     stream_h,
+                    ars_tag,
                     fps_recent,
                     current_rx_kbps as f64 / 1000.0,
                     rtt_ms
@@ -817,6 +1076,11 @@ async fn main() -> Result<()> {
                     bitrate_kbps: active_bitrate_kbps,
                     is_fullscreen: v.is_fullscreen(),
                     host_muted,
+                    local_volume_pct: audio_volume,
+                    audio_device_label: audio_device_label.clone(),
+                    stream_width: stream_w,
+                    stream_height: stream_h,
+                    ars_scale_pct: ars_pct,
                 });
             }
         }
@@ -834,6 +1098,7 @@ async fn main() -> Result<()> {
         let prev_drops_batch = assembler.dropped_frames;
         let prev_kf_drops_batch = assembler.dropped_keyframes;
         let mut ready_batch: Vec<ReassembledFrame> = Vec::new();
+        let mut ft_rx_batch: Vec<FileTransferPacket> = Vec::new();
 
         while let Some((hdr, body)) = next_pkt {
             last_rx_packet_at = Instant::now();
@@ -863,15 +1128,27 @@ async fn main() -> Result<()> {
                 PacketKind::DisplayList => {
                     if let Ok(dl) = DisplayListPacket::decode(&body) {
                         display_count = dl.displays.len();
-                        let uipi = dl.displays.iter().any(|d| d.name.contains("[UIPI]"));
+                        active_display_index = dl.active_index;
+                        display_list = dl.displays.clone();
+                        if let Some(active_d) = display_list
+                            .iter()
+                            .find(|d| d.index == active_display_index)
+                            .or_else(|| display_list.first())
+                        {
+                            if active_d.width >= 64 && active_d.height >= 64 {
+                                native_w = active_d.width;
+                            }
+                        }
+                        let uipi = display_list.iter().any(|d| d.name.contains("[UIPI]"));
                         tracing::info!(
-                            active = dl.active_index,
+                            active = active_display_index,
                             displays = display_count,
-                            details = ?dl.displays,
+                            details = ?display_list,
                             "Received host multi-monitor display list"
                         );
-                        if uipi {
-                            if let Some(v) = viewer.as_mut() {
+                        if let Some(v) = viewer.as_mut() {
+                            v.set_displays(&display_list, active_display_index);
+                            if uipi {
                                 v.show_hud_toast("⚠ 远端前景窗口为管理员权限，请在被控端开启「管理员权限受控」");
                             }
                         }
@@ -904,6 +1181,13 @@ async fn main() -> Result<()> {
                         }
                     }
                 }
+                PacketKind::FileTransfer => {
+                    if args.bench_seconds == 0 {
+                        if let Ok(fp) = FileTransferPacket::decode(&body) {
+                            ft_rx_batch.push(fp);
+                        }
+                    }
+                }
                 PacketKind::Pong => {
                     if body.len() >= 8 {
                         let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
@@ -922,6 +1206,15 @@ async fn main() -> Result<()> {
                 next_pkt = session.try_recv_packet(&mut rx_buf);
             } else {
                 next_pkt = None;
+            }
+        }
+
+        if !ft_rx_batch.is_empty() {
+            let rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
+            let now_ft = Instant::now();
+            for fp in ft_rx_batch {
+                let step = file_sender.on_packet(fp, now_ft, rtt_ms);
+                send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
             }
         }
 
@@ -949,8 +1242,8 @@ async fn main() -> Result<()> {
                 awaiting_keyframe = true;
                 awaiting_keyframe_since.get_or_insert_with(Instant::now);
             }
-            if last_pli_sent.elapsed() >= Duration::from_millis(180) {
-                last_pli_sent = Instant::now();
+            if last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
+                last_pli_sent = Some(Instant::now());
                 let rc = ControlReconfig {
                     target_bitrate_kbps: 0,
                     target_fps: 0,
@@ -984,30 +1277,82 @@ async fn main() -> Result<()> {
                     continue;
                 }
             }
-            // Live mid-session resolution switch (e.g. remote host toggled virtual screen or adaptive scale):
+            // Live mid-session resolution switch (e.g. remote host toggled virtual screen or ARS dynamic scale):
+            // Wait for an IDR keyframe before rebuilding the hardware decoder so we never feed
+            // a P-frame of the new resolution into a freshly reset MFT!
             if frame.width >= 64
                 && frame.height >= 64
                 && (frame.width != stream_w || frame.height != stream_h)
             {
+                if !is_kf {
+                    awaiting_keyframe = true;
+                    awaiting_keyframe_since.get_or_insert_with(Instant::now);
+                    pending_pli = true;
+                    continue;
+                }
                 tracing::info!(
                     old_w = stream_w,
                     old_h = stream_h,
                     new_w = frame.width,
                     new_h = frame.height,
-                    "Remote host resolution changed mid-session; rebuilding hardware decoder live"
+                    native_w,
+                    "Remote host resolution changed mid-session; rebuilding hardware decoder on keyframe"
                 );
-                if let Ok(rebuilt) = MfHardwareDecoder::new(
+                match MfHardwareDecoder::new(
                     viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
                     neg.preferred_codec,
                     u32::from(frame.width),
                     u32::from(frame.height),
                 ) {
-                    decoder = rebuilt;
-                    stream_w = frame.width;
-                    stream_h = frame.height;
-                    consecutive_decode_errors = 0;
-                    if let Some(v) = viewer.as_mut() {
-                        v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
+                    Ok(rebuilt) => {
+                        let prev_ars = derive_ars_scale_pct(stream_w, native_w);
+                        decoder = rebuilt;
+                        stream_w = frame.width;
+                        stream_h = frame.height;
+                        consecutive_decode_errors = 0;
+                        let new_ars = derive_ars_scale_pct(stream_w, native_w);
+                        if let Some(v) = viewer.as_mut() {
+                            if new_ars < 100 {
+                                v.show_hud_toast(&format!(
+                                    "⚡ 弱网自适应流畅模式：{stream_w}×{stream_h}（{new_ars}%）"
+                                ));
+                            } else if prev_ars < 100 {
+                                v.show_hud_toast(&format!(
+                                    "✓ 网络恢复，已切回原生 {stream_w}×{stream_h}"
+                                ));
+                            } else {
+                                v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
+                            }
+                            let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                            v.update_hud_telemetry(HudTelemetry {
+                                route_label: route_cn.to_string(),
+                                rtt_ms,
+                                fps: (window_frames_in_period as f64)
+                                    / last_title_update.elapsed().as_secs_f64().max(0.1),
+                                bitrate_kbps: active_bitrate_kbps,
+                                is_fullscreen: v.is_fullscreen(),
+                                host_muted,
+                                local_volume_pct: audio_volume,
+                                audio_device_label: audio_device_label.clone(),
+                                stream_width: stream_w,
+                                stream_height: stream_h,
+                                ars_scale_pct: new_ars,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            %err,
+                            old_w = stream_w,
+                            old_h = stream_h,
+                            new_w = frame.width,
+                            new_h = frame.height,
+                            "Failed to rebuild hardware decoder on mid-session resolution switch; requesting recovery keyframe"
+                        );
+                        pending_pli = true;
+                        awaiting_keyframe = true;
+                        awaiting_keyframe_since.get_or_insert_with(Instant::now);
+                        continue;
                     }
                 }
             }
@@ -1043,14 +1388,24 @@ async fn main() -> Result<()> {
                     if consecutive_decode_errors >= 2 {
                         pending_pli = true;
                         if consecutive_decode_errors >= 3 {
-                            if let Ok(rebuilt) = MfHardwareDecoder::new(
+                            match MfHardwareDecoder::new(
                                 viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
                                 neg.preferred_codec,
                                 u32::from(stream_w),
                                 u32::from(stream_h),
                             ) {
-                                decoder = rebuilt;
-                                consecutive_decode_errors = 0;
+                                Ok(rebuilt) => {
+                                    decoder = rebuilt;
+                                    consecutive_decode_errors = 0;
+                                }
+                                Err(rebuild_err) => {
+                                    tracing::warn!(
+                                        %rebuild_err,
+                                        stream_w,
+                                        stream_h,
+                                        "Failed to rebuild hardware decoder after consecutive decode errors"
+                                    );
+                                }
                             }
                         }
                     }
@@ -1059,6 +1414,12 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Cancel any in-flight file transfer before disconnecting so host cleans `.swpart` immediately.
+    if let Some(cancel) = file_sender.cancel_all() {
+        ft_buf.clear();
+        cancel.encode(&mut ft_buf);
+        let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+    }
     // Notify host immediately so subsequent reconnects take <50ms instead of waiting for idle timeout.
     let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
 
@@ -1096,4 +1457,47 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_ars_scale_pct_classifies_native_medium_and_low_tiers() {
+        assert_eq!(derive_ars_scale_pct(2560, 2560), 100);
+        assert_eq!(derive_ars_scale_pct(1920, 2560), 75);
+        assert_eq!(derive_ars_scale_pct(1280, 2560), 50);
+        assert_eq!(derive_ars_scale_pct(1440, 1920), 75);
+        assert_eq!(derive_ars_scale_pct(960, 1920), 50);
+        assert_eq!(derive_ars_scale_pct(1920, 0), 100);
+        assert_eq!(derive_ars_scale_pct(3840, 2560), 100);
+    }
+
+    #[test]
+    fn step_local_volume_clamps_strictly_within_0_to_150() {
+        assert_eq!(step_local_volume(100, 10), 110);
+        assert_eq!(step_local_volume(145, 10), 150);
+        assert_eq!(step_local_volume(150, 10), 150);
+        assert_eq!(step_local_volume(5, -10), 0);
+        assert_eq!(step_local_volume(0, -10), 0);
+    }
+
+    #[test]
+    fn client_cli_parses_audio_device_and_audio_volume_flags() {
+        let def = Args::try_parse_from(["sw-client"]).expect("default args");
+        assert!(def.audio_device.is_empty());
+        assert_eq!(def.audio_volume, 100);
+
+        let custom = Args::try_parse_from([
+            "sw-client",
+            "--audio-device",
+            "{0.0.0.00000000}.{abc-123}",
+            "--audio-volume",
+            "135",
+        ])
+        .expect("audio args");
+        assert_eq!(custom.audio_device, "{0.0.0.00000000}.{abc-123}");
+        assert_eq!(custom.audio_volume, 135);
+    }
 }

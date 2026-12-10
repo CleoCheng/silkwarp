@@ -1,3 +1,14 @@
+export interface AudioOutputDevice {
+  id: string;
+  name: string;
+  isDefault: boolean;
+}
+
+export interface AudioPrefsParams {
+  audioDeviceId?: string;
+  audioVolume?: number;
+}
+
 export interface PersistedSession {
   apiUrl: string;
   token: string;
@@ -10,6 +21,9 @@ export interface PersistedSession {
   relayEndpoints: string[];
   networkSecret: string;
   autoUpdate: boolean;
+  audioDeviceId: string;
+  audioVolume: number;
+  arsEnabled: boolean;
 }
 
 export interface NativeRuntimeInfo {
@@ -82,6 +96,8 @@ export interface LaunchClientParams {
   codec: 'hevc' | 'h264';
   fps: number;
   bitrateKbps: number;
+  audioDeviceId?: string;
+  audioVolume?: number;
 }
 
 export interface StartHostParams {
@@ -91,6 +107,7 @@ export interface StartHostParams {
   bitrateKbps: number;
   audioEnabled: boolean;
   muteHostOnConnect: boolean;
+  arsEnabled: boolean;
 }
 
 declare global {
@@ -117,17 +134,60 @@ const EMPTY_SESSION: PersistedSession = {
   relayEndpoints: [],
   networkSecret: '',
   autoUpdate: true,
+  audioDeviceId: '',
+  audioVolume: 100,
+  arsEnabled: true,
 };
+
+const MOCK_WEB_AUDIO_DEVICES: AudioOutputDevice[] = [
+  {
+    id: 'mock-wasapi-speakers',
+    name: '扬声器 (Realtek High Definition Audio)',
+    isDefault: true,
+  },
+  {
+    id: 'mock-wasapi-headset',
+    name: '耳机 (USB-C Studio DAC)',
+    isDefault: false,
+  },
+  {
+    id: 'mock-wasapi-monitor',
+    name: '显示器音频 (DisplayPort Audio)',
+    isDefault: false,
+  },
+];
+
+function clampAudioVolume(value: number): number {
+  if (!Number.isFinite(value)) return 100;
+  return Math.max(0, Math.min(150, Math.round(value)));
+}
+
+function readWebSession(): PersistedSession {
+  try {
+    const saved = localStorage.getItem('sw5_web_session');
+    if (!saved) return { ...EMPTY_SESSION };
+    const parsed = JSON.parse(saved) as Partial<PersistedSession>;
+    return {
+      ...EMPTY_SESSION,
+      ...parsed,
+      audioDeviceId: typeof parsed.audioDeviceId === 'string' ? parsed.audioDeviceId : '',
+      audioVolume: clampAudioVolume(typeof parsed.audioVolume === 'number' ? parsed.audioVolume : 100),
+      arsEnabled: parsed.arsEnabled !== false,
+      autoUpdate: parsed.autoUpdate !== false,
+    };
+  } catch {
+    return { ...EMPTY_SESSION };
+  }
+}
 
 export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<NativeRuntimeInfo>('v5_get_runtime_info');
   }
-  const saved = localStorage.getItem('sw5_web_session');
-  const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : EMPTY_SESSION;
+  const session = readWebSession();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.16',
+    appVersion: '5.0.0-beta.17',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -140,10 +200,42 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   };
 }
 
+export async function listAudioOutputDevices(): Promise<AudioOutputDevice[]> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<AudioOutputDevice[]>('v5_list_audio_devices');
+  }
+  return MOCK_WEB_AUDIO_DEVICES.map((d) => ({ ...d }));
+}
+
+export async function saveAudioPrefs(params: AudioPrefsParams): Promise<PersistedSession> {
+  const payload: AudioPrefsParams = {};
+  if (params.audioDeviceId !== undefined) {
+    payload.audioDeviceId = params.audioDeviceId.trim();
+  }
+  if (params.audioVolume !== undefined) {
+    payload.audioVolume = clampAudioVolume(params.audioVolume);
+  }
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<PersistedSession>('v5_set_audio_prefs', {
+      params: payload,
+    });
+  }
+  const session = readWebSession();
+  if (payload.audioDeviceId !== undefined) {
+    session.audioDeviceId = payload.audioDeviceId;
+  }
+  if (payload.audioVolume !== undefined) {
+    session.audioVolume = payload.audioVolume;
+  }
+  localStorage.setItem('sw5_web_session', JSON.stringify(session));
+  return session;
+}
+
 export async function loginControlPlane(params: LoginParams): Promise<PersistedSession> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<PersistedSession>('v5_login', { params });
   }
+  const prev = readWebSession();
   const base = params.apiUrl.trim().replace(/\/+$/, '');
   const resp = await fetch(`${base}/api/auth/login`, {
     method: 'POST',
@@ -186,7 +278,10 @@ export async function loginControlPlane(params: LoginParams): Promise<PersistedS
     meshIp: String(bs?.mesh_ip || ''),
     relayEndpoints: relays,
     networkSecret: String(bs?.easytier?.network_secret || ''),
-    autoUpdate: true,
+    autoUpdate: prev.autoUpdate,
+    audioDeviceId: prev.audioDeviceId,
+    audioVolume: prev.audioVolume,
+    arsEnabled: prev.arsEnabled,
   };
   localStorage.setItem('sw5_web_session', JSON.stringify(sess));
   return sess;
@@ -197,7 +292,15 @@ export async function logoutControlPlane(): Promise<void> {
     await window.__TAURI_INTERNALS__!.invoke('v5_logout');
     return;
   }
-  localStorage.removeItem('sw5_web_session');
+  const prev = readWebSession();
+  const cleared: PersistedSession = {
+    ...prev,
+    token: '',
+    username: '',
+    displayName: '',
+    networkSecret: '',
+  };
+  localStorage.setItem('sw5_web_session', JSON.stringify(cleared));
 }
 
 export async function fetchControlPlaneDevices(session?: PersistedSession): Promise<ControlPlaneDevice[]> {
@@ -328,14 +431,18 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<string>('v5_launch_viewer', { params });
   }
-  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M)`;
+  const vol = clampAudioVolume(params.audioVolume ?? readWebSession().audioVolume);
+  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M · 音量 ${vol}%)`;
 }
 
 export async function startNativeHost(params: StartHostParams): Promise<string> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<string>('v5_start_host', { params });
   }
-  return `受控内核已就绪 (${params.bind} · ${params.codec.toUpperCase()} ${params.fps}fps)`;
+  const session = readWebSession();
+  session.arsEnabled = params.arsEnabled;
+  localStorage.setItem('sw5_web_session', JSON.stringify(session));
+  return `受控内核已就绪 (${params.bind} · ${params.codec.toUpperCase()} ${params.fps}fps · ${params.arsEnabled ? 'ARS 开启' : 'ARS 关闭'})`;
 }
 
 export async function stopNativeHost(): Promise<string> {
@@ -363,8 +470,7 @@ export async function setAutoUpdateEnabled(enabled: boolean): Promise<boolean> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<boolean>('v5_set_auto_update', { enabled });
   }
-  const saved = localStorage.getItem('sw5_web_session');
-  const session: PersistedSession = saved ? { ...EMPTY_SESSION, ...JSON.parse(saved) } : { ...EMPTY_SESSION };
+  const session = readWebSession();
   session.autoUpdate = enabled;
   localStorage.setItem('sw5_web_session', JSON.stringify(session));
   return enabled;
@@ -377,8 +483,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.16',
-    latestVersion: '5.0.0-beta.16',
+    currentVersion: '5.0.0-beta.17',
+    latestVersion: '5.0.0-beta.17',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

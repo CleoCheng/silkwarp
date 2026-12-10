@@ -509,10 +509,29 @@ mod win_impl {
             fps: u32,
             bitrate_kbps: u32,
         ) -> Result<Self> {
+            Self::new_scaled(device, context, codec, width, height, width, height, fps, bitrate_kbps)
+        }
+
+        /// Creates a hardware encoder that scales `(src_width, src_height)` -> `(enc_width, enc_height)`
+        /// in a single zero-copy GPU `ID3D11VideoProcessor` blit pass (used for Adaptive Resolution Scaling).
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_scaled(
+            device: ID3D11Device,
+            context: ID3D11DeviceContext,
+            codec: VideoCodec,
+            src_width: u32,
+            src_height: u32,
+            enc_width: u32,
+            enc_height: u32,
+            fps: u32,
+            bitrate_kbps: u32,
+        ) -> Result<Self> {
             ensure_mf_initialized()?;
             // Hardware YUV420 encoders require even pixel dimensions.
-            let width = (width & !1).max(64);
-            let height = (height & !1).max(64);
+            let src_width = (src_width & !1).max(64);
+            let src_height = (src_height & !1).max(64);
+            let width = (enc_width & !1).max(64);
+            let height = (enc_height & !1).max(64);
             let subtype = codec_subtype(codec)?;
 
             let out_info = MFT_REGISTER_TYPE_INFO {
@@ -592,7 +611,14 @@ mod win_impl {
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             }
 
-            let converter = GpuColorConverter::new(&device, &context, width, height)?;
+            let converter = GpuColorConverter::new_scaled(
+                &device,
+                &context,
+                src_width,
+                src_height,
+                width,
+                height,
+            )?;
             // Pre-allocate a 3-surface GPU NV12 ring buffer so encoding never allocates VRAM per frame!
             let nv12_pool = vec![
                 create_gpu_texture(&device, width, height, DXGI_FORMAT_NV12)?,
@@ -650,6 +676,10 @@ mod win_impl {
                 is_hardware,
                 codec,
             })
+        }
+
+        pub fn encoded_dimensions(&self) -> (u32, u32) {
+            (self.width, self.height)
         }
 
         /// Dynamically updates target bitrate & VBV ceiling **mid-stream with zero restart / zero black screen**.

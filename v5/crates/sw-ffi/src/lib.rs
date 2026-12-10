@@ -215,7 +215,7 @@ fn start_session_pump(
         let mut buf = vec![0u8; 65536];
         let mut last_fb = Instant::now();
         let mut last_ping = Instant::now();
-        let mut last_pli = Instant::now() - Duration::from_secs(1);
+        let mut last_pli: Option<Instant> = None;
         let mut last_video_frame_at = Instant::now();
         let mut decoded_frames: u64 = 0;
         let mut acked_frame_id = 0u32;
@@ -275,9 +275,9 @@ fn start_session_pump(
             // Video-stall watchdog for mobile & macOS clients: recover frozen stream in <0.7s!
             if decoded_frames > 0
                 && last_video_frame_at.elapsed() >= Duration::from_millis(650)
-                && last_pli.elapsed() >= Duration::from_millis(320)
+                && last_pli.is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
             {
-                last_pli = Instant::now();
+                last_pli = Some(Instant::now());
                 let rc = ControlReconfig {
                     target_bitrate_kbps: 0,
                     target_fps: 0,
@@ -431,8 +431,8 @@ fn start_session_pump(
                 .any(|f| (f.frame_flags & frame_flags::KEYFRAME) != 0);
             if assembler.dropped_frames > prev_drops && !batch_has_kf {
                 pending_pli = true;
-                if last_pli.elapsed() >= Duration::from_millis(200) {
-                    last_pli = Instant::now();
+                if last_pli.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+                    last_pli = Some(Instant::now());
                     let rc = ControlReconfig {
                         target_bitrate_kbps: 0,
                         target_fps: 0,

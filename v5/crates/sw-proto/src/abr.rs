@@ -14,6 +14,37 @@ pub enum CongestionState {
     Recovering,
 }
 
+/// Adaptive Resolution Scaling (ARS) tier used to preserve 60fps smoothness on extreme weak links (<1.5 Mbps).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResolutionScale {
+    /// 50% linear scale (25% pixel area) for severe <1.0 Mbps links.
+    Low = 50,
+    /// 75% linear scale (~56% pixel area, e.g. 1440p -> 1080p) for sustained <1.6 Mbps links.
+    Medium = 75,
+    /// 100% native display resolution.
+    Full = 100,
+}
+
+impl ResolutionScale {
+    /// Computes even-aligned GPU encode dimensions for a native display size `(src_w, src_h)`.
+    /// Small displays (<= 960x540) are never downscaled further so text stays legible.
+    pub fn scale_dimensions(self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let base_w = (src_w & !1).max(64);
+        let base_h = (src_h & !1).max(64);
+        if self == Self::Full || (base_w <= 960 && base_h <= 540) {
+            return (base_w, base_h);
+        }
+        let pct = self as u32;
+        let scaled_w = (((base_w * pct) / 100) & !1).clamp(640.min(base_w), base_w);
+        let scaled_h = (((base_h * pct) / 100) & !1).clamp(360.min(base_h), base_h);
+        (scaled_w, scaled_h)
+    }
+
+    pub fn percent(self) -> u32 {
+        self as u32
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AbrConfig {
     pub min_bitrate_kbps: u32,
@@ -43,6 +74,8 @@ pub struct AbrDecision {
     /// Recommended FEC redundancy in permille (0..=250).
     pub fec_ratio_permille: u16,
     pub state: CongestionState,
+    /// Recommended GPU encode resolution tier (hysteresis-smoothed to prevent oscillation).
+    pub recommended_scale: ResolutionScale,
     /// True when bitrate changed enough (>= 5%) to push a live `ICodecAPI` update.
     pub should_reconfigure_encoder: bool,
     pub force_keyframe: bool,
@@ -58,6 +91,9 @@ pub struct AbrController {
     smoothed_gradient_ms: f32,
     state: CongestionState,
     clean_ticks: u32,
+    resolution_scale: ResolutionScale,
+    low_bw_ticks: u32,
+    high_bw_ticks: u32,
 }
 
 impl AbrController {
@@ -74,7 +110,21 @@ impl AbrController {
             smoothed_gradient_ms: 0.0,
             state: CongestionState::Normal,
             clean_ticks: 0,
+            resolution_scale: ResolutionScale::Full,
+            low_bw_ticks: 0,
+            high_bw_ticks: 0,
         }
+    }
+
+    pub fn recommended_scale(&self) -> ResolutionScale {
+        self.resolution_scale
+    }
+
+    /// Resets ARS resolution scale back to native `Full` (used on monitor switch / display topology change).
+    pub fn reset_resolution_scale(&mut self) {
+        self.resolution_scale = ResolutionScale::Full;
+        self.low_bw_ticks = 0;
+        self.high_bw_ticks = 0;
     }
 
     /// Raises baseline FEC floor (e.g. `120` permille on public relay links) so burst drops recover in 0ms.
@@ -118,6 +168,7 @@ impl AbrController {
             target_bitrate_kbps: self.current_bitrate_kbps,
             fec_ratio_permille: self.fec_ratio_permille,
             state: self.state,
+            recommended_scale: self.resolution_scale,
             should_reconfigure_encoder,
             force_keyframe: true,
         }
@@ -130,10 +181,16 @@ impl AbrController {
         self.current_bitrate_kbps = clamped;
         self.last_applied_bitrate_kbps = clamped;
         self.clean_ticks = 0;
+        self.low_bw_ticks = 0;
+        self.high_bw_ticks = 0;
+        if clamped >= 3_500 {
+            self.resolution_scale = ResolutionScale::Full;
+        }
         AbrDecision {
             target_bitrate_kbps: clamped,
             fec_ratio_permille: self.fec_ratio_permille,
             state: self.state,
+            recommended_scale: self.resolution_scale,
             should_reconfigure_encoder: true,
             force_keyframe: false,
         }
@@ -229,10 +286,61 @@ impl AbrController {
             self.last_applied_bitrate_kbps = self.current_bitrate_kbps;
         }
 
+        // Hysteresis-guarded Adaptive Resolution Scaling (ARS):
+        // Step down only under sustained severe congestion (<1.6 Mbps / <1.0 Mbps), and step back up
+        // only after sustained clean bandwidth so resolution never ping-pongs!
+        match self.resolution_scale {
+            ResolutionScale::Full => {
+                self.high_bw_ticks = 0;
+                if self.current_bitrate_kbps <= 1_600 && self.cfg.max_bitrate_kbps > 1_600 {
+                    self.low_bw_ticks = self.low_bw_ticks.saturating_add(1);
+                    if self.low_bw_ticks >= 15 {
+                        self.resolution_scale = ResolutionScale::Medium;
+                        self.low_bw_ticks = 0;
+                    }
+                } else {
+                    self.low_bw_ticks = 0;
+                }
+            }
+            ResolutionScale::Medium => {
+                if self.current_bitrate_kbps <= 1_000 {
+                    self.high_bw_ticks = 0;
+                    self.low_bw_ticks = self.low_bw_ticks.saturating_add(1);
+                    if self.low_bw_ticks >= 20 {
+                        self.resolution_scale = ResolutionScale::Low;
+                        self.low_bw_ticks = 0;
+                    }
+                } else if self.state == CongestionState::Normal && self.current_bitrate_kbps >= 4_000 {
+                    self.low_bw_ticks = 0;
+                    self.high_bw_ticks = self.high_bw_ticks.saturating_add(1);
+                    if self.high_bw_ticks >= 40 {
+                        self.resolution_scale = ResolutionScale::Full;
+                        self.high_bw_ticks = 0;
+                    }
+                } else {
+                    self.low_bw_ticks = 0;
+                    self.high_bw_ticks = 0;
+                }
+            }
+            ResolutionScale::Low => {
+                self.low_bw_ticks = 0;
+                if self.state == CongestionState::Normal && self.current_bitrate_kbps >= 2_400 {
+                    self.high_bw_ticks = self.high_bw_ticks.saturating_add(1);
+                    if self.high_bw_ticks >= 35 {
+                        self.resolution_scale = ResolutionScale::Medium;
+                        self.high_bw_ticks = 0;
+                    }
+                } else {
+                    self.high_bw_ticks = 0;
+                }
+            }
+        }
+
         AbrDecision {
             target_bitrate_kbps: self.current_bitrate_kbps,
             fec_ratio_permille: self.fec_ratio_permille,
             state: self.state,
+            recommended_scale: self.resolution_scale,
             should_reconfigure_encoder,
             force_keyframe: report.request_pli,
         }
@@ -310,5 +418,79 @@ mod tests {
             d.target_bitrate_kbps
         );
         assert!(d.fec_ratio_permille >= 300, "heavy loss must boost FEC >=30%");
+    }
+
+    #[test]
+    fn ars_steps_down_on_sustained_weak_link_and_recovers_with_hysteresis() {
+        assert_eq!(ResolutionScale::Medium.scale_dimensions(2560, 1440), (1920, 1080));
+        assert_eq!(ResolutionScale::Low.scale_dimensions(2560, 1440), (1280, 720));
+        assert_eq!(ResolutionScale::Low.scale_dimensions(800, 600), (640, 360));
+
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 15_000,
+            ..Default::default()
+        });
+        // Sustained 900 kbps extreme weak link -> steps Full -> Medium -> Low
+        for i in 0..45 {
+            let _ = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 110_000,
+                delay_gradient_us: 15_000,
+                loss_permille: 60,
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+        }
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Low);
+
+        // Sustained clean recovery -> steps Low -> Medium -> Full smoothly
+        for i in 45..220 {
+            let _ = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 15_000,
+                delay_gradient_us: 0,
+                loss_permille: 0,
+                rx_bitrate_kbps: 15_000,
+                request_pli: false,
+            });
+        }
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Full);
+    }
+
+    #[test]
+    fn ars_reset_resolution_scale_restores_full_and_clears_hysteresis_counters() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 15_000,
+            ..Default::default()
+        });
+        for i in 0..45 {
+            let _ = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 100_000,
+                delay_gradient_us: 14_000,
+                loss_permille: 60,
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+        }
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Low);
+
+        abr.reset_resolution_scale();
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Full);
+
+        // One single low-bandwidth tick must NOT immediately drop back down because counters were cleared.
+        let d = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 46,
+            rtt_us: 90_000,
+            delay_gradient_us: 12_000,
+            loss_permille: 50,
+            rx_bitrate_kbps: 1_000,
+            request_pli: false,
+        });
+        assert_eq!(d.recommended_scale, ResolutionScale::Full);
     }
 }
