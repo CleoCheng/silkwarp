@@ -481,6 +481,8 @@ pub enum RemoteSystemAction {
     SwitchNextMonitor = 6,
     AltTab = 7,
     OpenExplorer = 8,
+    /// Request remote host to push its clipboard `CF_HDROP` files/folders back to the client.
+    PullClipboardFiles = 9,
 }
 
 impl RemoteSystemAction {
@@ -494,6 +496,7 @@ impl RemoteSystemAction {
             6 => Ok(Self::SwitchNextMonitor),
             7 => Ok(Self::AltTab),
             8 => Ok(Self::OpenExplorer),
+            9 => Ok(Self::PullClipboardFiles),
             _ => Err(ProtoError::Corrupted("unknown system action")),
         }
     }
@@ -855,5 +858,20 @@ mod tests {
             ev.encode(&mut buf);
             assert_eq!(InputEvent::decode(&buf).unwrap(), ev);
         }
+    }
+
+    #[test]
+    fn remote_system_action_decodes_all_variants_including_pull_clipboard_files() {
+        assert_eq!(RemoteSystemAction::from_u8(1), Ok(RemoteSystemAction::LockScreen));
+        assert_eq!(RemoteSystemAction::from_u8(4), Ok(RemoteSystemAction::CtrlAltDel));
+        assert_eq!(RemoteSystemAction::from_u8(7), Ok(RemoteSystemAction::AltTab));
+        assert_eq!(RemoteSystemAction::from_u8(8), Ok(RemoteSystemAction::OpenExplorer));
+        assert_eq!(
+            RemoteSystemAction::from_u8(9),
+            Ok(RemoteSystemAction::PullClipboardFiles)
+        );
+        assert_eq!(RemoteSystemAction::PullClipboardFiles as u8, 9);
+        assert!(RemoteSystemAction::from_u8(0).is_err());
+        assert!(RemoteSystemAction::from_u8(10).is_err());
     }
 }

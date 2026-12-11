@@ -20,7 +20,10 @@ use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
     cursor::{CursorShape, CursorState},
     fec::{FecFrameAssembler, ReassembledFrame},
-    file_transfer::FileTransferPacket,
+    file_transfer::{
+        is_host_originated, FileTransferPacket, FileTransferStatus, TransferDirection,
+        TRANSFER_ID_HOST_BIT,
+    },
     frame_flags, ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, InputEvent,
     PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
@@ -138,6 +141,37 @@ async fn send_file_step(
         if let Some(v) = viewer.as_mut() {
             v.show_hud_toast(&msg);
         }
+    }
+}
+
+async fn send_receiver_outcome(
+    session: &EncryptedUdpSession,
+    viewer: &mut Option<NativeViewerWindow>,
+    ft_buf: &mut Vec<u8>,
+    outcome: file_sender::FileReceiverOutcome,
+) {
+    for pkt in outcome.packets {
+        ft_buf.clear();
+        pkt.encode(ft_buf);
+        let _ = session.send_packet(PacketKind::FileTransfer, 0, ft_buf).await;
+    }
+    if let Some(ev) = outcome.event {
+        if let Some(v) = viewer.as_mut() {
+            v.show_hud_toast(&file_sender::format_receiver_event_toast(&ev));
+        }
+    }
+}
+
+fn remote_action_toast(act: RemoteSystemAction) -> &'static str {
+    match act {
+        RemoteSystemAction::ShowDesktop => "✓ 已发送显示桌面 (Win+D)",
+        RemoteSystemAction::AltTab => "✓ 已发送切换窗口 (Alt+Tab)",
+        RemoteSystemAction::TaskManager => "✓ 已打开远程任务管理器",
+        RemoteSystemAction::OpenExplorer => "✓ 已打开远程资源管理器",
+        RemoteSystemAction::LockScreen => "✓ 已发送远程锁屏",
+        RemoteSystemAction::CtrlAltDel => "✓ 已发送安全注意序列 (Ctrl+Alt+Del)",
+        RemoteSystemAction::PullClipboardFiles => "📥 正在向远端请求拉取剪贴板文件...",
+        _ => "✓ 快捷指令已发送",
     }
 }
 
@@ -462,7 +496,11 @@ async fn main() -> Result<()> {
     let mut nack_buf: Vec<u8> = Vec::with_capacity(64);
     let mut fb_buf: Vec<u8> = Vec::with_capacity(32);
     let mut ft_buf: Vec<u8> = Vec::with_capacity(1200);
-    let mut file_sender = file_sender::FileSender::new();
+    let mut file_sender = file_sender::FileSender::new(TransferDirection::ClientToHost, "远端桌面");
+    let mut file_receiver = file_sender::FileReceiver::new_with_resolver(Box::new(
+        file_sender::resolve_downloads_silkwarp_dir,
+    ));
+    let mut last_ft_rx_idle_check = Instant::now();
 
     loop {
         if args.bench_seconds > 0 {
@@ -657,18 +695,15 @@ async fn main() -> Result<()> {
                         let _ = session
                             .send_packet(PacketKind::SystemAction, 0, &[act as u8])
                             .await;
-                        let tip = match act {
-                            RemoteSystemAction::ShowDesktop => "✓ 已发送显示桌面 (Win+D)",
-                            RemoteSystemAction::AltTab => "✓ 已发送切换窗口 (Alt+Tab)",
-                            RemoteSystemAction::TaskManager => "✓ 已打开远程任务管理器",
-                            RemoteSystemAction::OpenExplorer => "✓ 已打开远程资源管理器",
-                            RemoteSystemAction::LockScreen => "✓ 已发送远程锁屏",
-                            _ => "✓ 快捷指令已发送",
-                        };
-                        v.show_hud_toast(tip);
+                        v.show_hud_toast(remote_action_toast(act));
                     }
                     HudAction::Disconnect => {
                         if let Some(cancel) = file_sender.cancel_all() {
+                            ft_buf.clear();
+                            cancel.encode(&mut ft_buf);
+                            let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+                        }
+                        if let Some(cancel) = file_receiver.cancel_active() {
                             ft_buf.clear();
                             cancel.encode(&mut ft_buf);
                             let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
@@ -753,12 +788,18 @@ async fn main() -> Result<()> {
                         let _ = session
                             .send_packet(PacketKind::SystemAction, 0, &[act as u8])
                             .await;
+                        v.show_hud_toast(remote_action_toast(act));
                     }
                     ViewerEvent::DropFiles(paths) => {
                         dropped_files_batch.extend(paths);
                     }
                     ViewerEvent::Closed => {
                         if let Some(cancel) = file_sender.cancel_all() {
+                            ft_buf.clear();
+                            cancel.encode(&mut ft_buf);
+                            let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+                        }
+                        if let Some(cancel) = file_receiver.cancel_active() {
                             ft_buf.clear();
                             cancel.encode(&mut ft_buf);
                             let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
@@ -810,6 +851,15 @@ async fn main() -> Result<()> {
                 video_congested,
             );
             send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
+        }
+        if args.bench_seconds == 0
+            && reconnect_rx.is_none()
+            && file_receiver.is_active()
+            && last_ft_rx_idle_check.elapsed() >= Duration::from_secs(2)
+        {
+            last_ft_rx_idle_check = Instant::now();
+            let outcome = file_receiver.poll_idle_timeout();
+            send_receiver_outcome(&session, &mut viewer, &mut ft_buf, outcome).await;
         }
 
         // Automatic bidirectional local -> remote UTF-8 clipboard sync (loop-free)
@@ -908,6 +958,11 @@ async fn main() -> Result<()> {
             {
                 last_reconnect_attempt = Some(Instant::now());
                 if let Some(cancel) = file_sender.cancel_all() {
+                    ft_buf.clear();
+                    cancel.encode(&mut ft_buf);
+                    let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+                }
+                if let Some(cancel) = file_receiver.cancel_active() {
                     ft_buf.clear();
                     cancel.encode(&mut ft_buf);
                     let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
@@ -1213,8 +1268,51 @@ async fn main() -> Result<()> {
             let rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
             let now_ft = Instant::now();
             for fp in ft_rx_batch {
-                let step = file_sender.on_packet(fp, now_ft, rtt_ms);
-                send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
+                match &fp {
+                    FileTransferPacket::Offer { transfer_id, .. }
+                    | FileTransferPacket::Chunk { transfer_id, .. } => {
+                        if is_host_originated(*transfer_id) {
+                            let outcome = file_receiver.handle_packet(fp);
+                            send_receiver_outcome(&session, &mut viewer, &mut ft_buf, outcome)
+                                .await;
+                        }
+                    }
+                    FileTransferPacket::Cancel { transfer_id } => {
+                        if is_host_originated(*transfer_id) {
+                            let outcome = file_receiver.handle_packet(fp);
+                            send_receiver_outcome(&session, &mut viewer, &mut ft_buf, outcome)
+                                .await;
+                        } else {
+                            let step = file_sender.on_packet(fp, now_ft, rtt_ms);
+                            send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
+                        }
+                    }
+                    FileTransferPacket::Ack {
+                        transfer_id,
+                        status,
+                        ..
+                    } => {
+                        if *transfer_id == TRANSFER_ID_HOST_BIT
+                            || *status == FileTransferStatus::NoClipboardFiles
+                        {
+                            let msg = match status {
+                                FileTransferStatus::NoClipboardFiles => {
+                                    "远端剪贴板暂无可拉取的文件或文件夹"
+                                }
+                                FileTransferStatus::RejectTooLarge => {
+                                    "⚠ 远端剪贴板文件/文件夹超过 512 MB 上限"
+                                }
+                                _ => "⚠ 远端剪贴板拉取请求未能启动",
+                            };
+                            if let Some(v) = viewer.as_mut() {
+                                v.show_hud_toast(msg);
+                            }
+                        } else if !is_host_originated(*transfer_id) {
+                            let step = file_sender.on_packet(fp, now_ft, rtt_ms);
+                            send_file_step(&session, &mut viewer, &mut ft_buf, step).await;
+                        }
+                    }
+                }
             }
         }
 
@@ -1414,8 +1512,13 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Cancel any in-flight file transfer before disconnecting so host cleans `.swpart` immediately.
+    // Cancel any in-flight file transfer before disconnecting so both sides clean `.swpart`/`.swzip.tmp` immediately.
     if let Some(cancel) = file_sender.cancel_all() {
+        ft_buf.clear();
+        cancel.encode(&mut ft_buf);
+        let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
+    }
+    if let Some(cancel) = file_receiver.cancel_active() {
         ft_buf.clear();
         cancel.encode(&mut ft_buf);
         let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;

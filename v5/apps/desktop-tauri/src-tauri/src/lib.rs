@@ -3,6 +3,8 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(any(windows, test))]
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -26,6 +28,19 @@ const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/CleoCheng/silkwarp/releases?per_page=10";
 
 const MAX_AUDIO_VOLUME_PERCENT: u8 = 150;
+#[cfg(any(windows, test))]
+const HOST_SERVICE_NAME: &str = "SilkWarpV5HostSvc";
+const VIRTUAL_DISPLAY_GUIDE_URL: &str = "https://github.com/ClassicOldSong/Apollo/releases";
+#[cfg(any(windows, test))]
+const SERVICE_CONFIG_SCHEMA_VERSION: u32 = 1;
+#[cfg(any(windows, test))]
+const MIN_HOST_FPS: u16 = 30;
+#[cfg(any(windows, test))]
+const MAX_HOST_FPS: u16 = 144;
+#[cfg(any(windows, test))]
+const MIN_HOST_BITRATE_KBPS: u32 = 800;
+#[cfg(any(windows, test))]
+const MAX_HOST_BITRATE_KBPS: u32 = 80_000;
 
 fn default_true() -> bool {
     true
@@ -90,7 +105,7 @@ struct NativeAppState {
     session: Mutex<PersistedSession>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NativeRuntimeInfo {
     is_tauri: bool,
@@ -103,7 +118,147 @@ struct NativeRuntimeInfo {
     native_binaries_ready: bool,
     suggested_api_url: String,
     legacy_apollo_running: bool,
+    #[serde(default)]
+    host_service_installed: bool,
+    #[serde(default)]
+    host_service_running: bool,
+    #[serde(default)]
+    host_service_state: String,
+    #[serde(default)]
+    virtual_display_driver_installed: bool,
+    #[serde(default)]
+    virtual_display_driver_version: String,
+    #[serde(default)]
     session: PersistedSession,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct HostServiceStatus {
+    #[serde(default)]
+    installed: bool,
+    #[serde(default)]
+    running: bool,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    binary_path: String,
+    #[serde(default)]
+    config_path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct VirtualDisplayDriverInfo {
+    #[serde(default)]
+    installed: bool,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    local_package_found: bool,
+    #[serde(default)]
+    local_package_path: String,
+    #[serde(default)]
+    guide_url: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct VirtualDisplayActionResult {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    installed: bool,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    guide_url: String,
+}
+
+#[cfg(any(windows, test))]
+fn default_service_schema_version() -> u32 {
+    SERVICE_CONFIG_SCHEMA_VERSION
+}
+
+#[cfg(any(windows, test))]
+fn default_host_bind() -> String {
+    format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}")
+}
+
+#[cfg(any(windows, test))]
+fn default_host_codec() -> String {
+    "hevc".to_string()
+}
+
+#[cfg(any(windows, test))]
+fn default_host_fps() -> u16 {
+    60
+}
+
+#[cfg(any(windows, test))]
+fn default_host_bitrate_kbps() -> u32 {
+    20_000
+}
+
+/// Shared JSON contract (`%ProgramData%\SilkWarpV5\service-config.json`) between
+/// `desktop-tauri` and `sw-host --install-service --import-config`.
+#[cfg(any(windows, test))]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServiceHostConfig {
+    #[serde(default = "default_service_schema_version")]
+    schema_version: u32,
+    #[serde(default = "default_host_bind")]
+    bind: String,
+    #[serde(default = "default_host_codec")]
+    codec: String,
+    #[serde(default = "default_host_fps")]
+    fps: u16,
+    #[serde(default = "default_host_bitrate_kbps")]
+    bitrate_kbps: u32,
+    #[serde(default)]
+    monitor: usize,
+    #[serde(default = "default_true")]
+    audio_enabled: bool,
+    #[serde(default)]
+    mute_host_on_connect: bool,
+    #[serde(default = "default_true")]
+    ars_enabled: bool,
+    #[serde(default)]
+    relay_endpoints: Vec<String>,
+    #[serde(default)]
+    host_id: String,
+    #[serde(default)]
+    network_secret: String,
+}
+
+#[cfg(any(windows, test))]
+impl std::fmt::Debug for ServiceHostConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceHostConfig")
+            .field("schema_version", &self.schema_version)
+            .field("bind", &self.bind)
+            .field("codec", &self.codec)
+            .field("fps", &self.fps)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("monitor", &self.monitor)
+            .field("audio_enabled", &self.audio_enabled)
+            .field("mute_host_on_connect", &self.mute_host_on_connect)
+            .field("ars_enabled", &self.ars_enabled)
+            .field("relay_endpoints", &self.relay_endpoints)
+            .field("host_id", &self.host_id)
+            .field(
+                "network_secret",
+                &if self.network_secret.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -464,7 +619,7 @@ fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Resu
     }
 }
 
-fn ensure_host_running_default(state: &NativeAppState) {
+fn ensure_user_host_running_default(state: &NativeAppState) {
     let already_running = {
         let mut guard = state.host_child.lock().unwrap();
         match guard.as_mut() {
@@ -486,6 +641,13 @@ fn ensure_host_running_default(state: &NativeAppState) {
         ars_enabled,
     };
     let _ = spawn_host_internal(state, &default_params);
+}
+
+fn ensure_host_running_default(state: &NativeAppState) {
+    if query_host_service_status_sync().running {
+        return;
+    }
+    ensure_user_host_running_default(state);
 }
 
 fn stop_managed_host(state: &NativeAppState) {
@@ -608,19 +770,273 @@ fn is_newer_version(candidate: &str, current: &str) -> bool {
     parse_version_tuple(candidate) > parse_version_tuple(current)
 }
 
+#[cfg(any(windows, test))]
+fn default_service_config_path() -> PathBuf {
+    let program_data = std::env::var("ProgramData")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| r"C:\ProgramData".to_string());
+    PathBuf::from(program_data)
+        .join("SilkWarpV5")
+        .join("service-config.json")
+}
+
+#[cfg(any(windows, test))]
+fn service_staging_config_path() -> PathBuf {
+    session_file_path()
+        .parent()
+        .map(|p| p.join("service-config.staging.json"))
+        .unwrap_or_else(|| PathBuf::from("service-config.staging.json"))
+}
+
+/// RAII cleanup guard ensuring the transient staging config file (which carries `networkSecret`)
+/// is unconditionally removed on drop, even when UAC is cancelled or an error occurs.
+#[cfg(any(windows, test))]
+struct StagingFileGuard(PathBuf);
+
+#[cfg(any(windows, test))]
+impl StagingFileGuard {
+    fn write_json(path: PathBuf, cfg: &ServiceHostConfig) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建暂存配置目录失败: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(cfg)
+            .map_err(|e| format!("序列化系统服务配置失败: {e}"))?;
+        fs::write(&path, json).map_err(|e| format!("写入系统服务暂存配置失败: {e}"))?;
+        Ok(Self(path))
+    }
+
+    #[cfg(windows)]
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(any(windows, test))]
+impl Drop for StagingFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(any(windows, test))]
+fn build_service_host_config(
+    params: &StartHostParams,
+    sess: &PersistedSession,
+) -> Result<ServiceHostConfig, String> {
+    let bind_trimmed = params.bind.trim();
+    let parsed_addr: std::net::SocketAddr = bind_trimmed
+        .parse()
+        .map_err(|_| format!("监听地址格式无效（应为 IP:端口，例如 0.0.0.0:19850）：{bind_trimmed}"))?;
+    let codec_norm = match params.codec.trim().to_ascii_lowercase().as_str() {
+        "h264" => "h264".to_string(),
+        "hevc" | "h265" | "" => "hevc".to_string(),
+        other => return Err(format!("不支持的视频编码器：{other}")),
+    };
+    let relays = sanitize_relay_endpoints(&sess.relay_endpoints);
+    Ok(ServiceHostConfig {
+        schema_version: SERVICE_CONFIG_SCHEMA_VERSION,
+        bind: parsed_addr.to_string(),
+        codec: codec_norm,
+        fps: params.fps.clamp(MIN_HOST_FPS, MAX_HOST_FPS),
+        bitrate_kbps: params
+            .bitrate_kbps
+            .clamp(MIN_HOST_BITRATE_KBPS, MAX_HOST_BITRATE_KBPS),
+        monitor: 0,
+        audio_enabled: params.audio_enabled,
+        mute_host_on_connect: params.mute_host_on_connect,
+        ars_enabled: params.ars_enabled,
+        relay_endpoints: relays,
+        host_id: sess.device_id.trim().to_string(),
+        network_secret: sess.network_secret.clone(),
+    })
+}
+
+#[cfg(any(windows, test))]
+fn build_host_service_install_args(staging_path: &str) -> Vec<String> {
+    vec![
+        "--install-service".to_string(),
+        "--import-config".to_string(),
+        staging_path.to_string(),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn service_state_name(dw_state: u32) -> &'static str {
+    match dw_state {
+        1 => "stopped",       // SERVICE_STOPPED
+        2 => "start_pending", // SERVICE_START_PENDING
+        3 => "stop_pending",  // SERVICE_STOP_PENDING
+        4 => "running",       // SERVICE_RUNNING
+        _ => "unknown",
+    }
+}
+
+#[cfg(any(windows, test))]
+fn extract_service_config_from_bin_path(bin_path: &str) -> Option<String> {
+    let idx = bin_path.find("--service-config")?;
+    let rest = bin_path[idx + "--service-config".len()..].trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        let val = after_quote[..end].trim();
+        if val.is_empty() {
+            None
+        } else {
+            Some(val.to_string())
+        }
+    } else {
+        let token = rest.split_whitespace().next()?.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token.to_string())
+        }
+    }
+}
+
+#[cfg(any(windows, test))]
+fn quote_win_arg(arg: &str) -> String {
+    if arg.is_empty() {
+        return "\"\"".to_string();
+    }
+    let needs_quotes = arg
+        .chars()
+        .any(|c| c == ' ' || c == '\t' || c == '"' || c == '\n' || c == '\r');
+    if !needs_quotes {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(any(windows, test))]
+fn join_win_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| quote_win_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(any(windows, test))]
+fn strip_win_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw.into_owned()
+    }
+}
+
 #[cfg(windows)]
-fn is_process_elevated() -> bool {
+mod win_native {
+    use super::*;
+    use std::os::windows::ffi::OsStrExt;
+
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_ELEVATION_CLASS: u32 = 20;
+    const SC_MANAGER_CONNECT: u32 = 0x0001;
+    const SERVICE_QUERY_CONFIG: u32 = 0x0001;
+    const SERVICE_QUERY_STATUS: u32 = 0x0004;
+    const SERVICE_RUNNING: u32 = 4;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_SERVICE_DOES_NOT_EXIST: u32 = 1060;
+    const ERROR_CANCELLED: u32 = 1223;
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNORMAL: i32 = 1;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+
     #[repr(C)]
     struct TokenElevation {
         token_is_elevated: u32,
     }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ServiceStatus {
+        dw_service_type: u32,
+        dw_current_state: u32,
+        dw_controls_accepted: u32,
+        dw_win32_exit_code: u32,
+        dw_service_specific_exit_code: u32,
+        dw_check_point: u32,
+        dw_wait_hint: u32,
+    }
+
+    #[repr(C)]
+    struct QueryServiceConfigW {
+        dw_service_type: u32,
+        dw_start_type: u32,
+        dw_error_control: u32,
+        lp_binary_path_name: *const u16,
+        lp_load_order_group: *const u16,
+        dw_tag_id: u32,
+        lp_dependencies: *const u16,
+        lp_service_start_name: *const u16,
+        lp_display_name: *const u16,
+    }
+
+    #[repr(C)]
+    pub(super) struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: isize,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: isize,
+        lp_id_list: *mut core::ffi::c_void,
+        lp_class: *const u16,
+        hkey_class: isize,
+        dw_hot_key: u32,
+        h_icon_or_monitor: isize,
+        h_process: isize,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn CloseHandle(h: isize) -> i32;
+        fn GetLastError() -> u32;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
     }
+
     #[link(name = "advapi32")]
     extern "system" {
         fn OpenProcessToken(proc_h: isize, access: u32, token: *mut isize) -> i32;
@@ -631,34 +1047,26 @@ fn is_process_elevated() -> bool {
             len: u32,
             ret_len: *mut u32,
         ) -> i32;
+        fn OpenSCManagerW(
+            lp_machine_name: *const u16,
+            lp_database_name: *const u16,
+            dw_desired_access: u32,
+        ) -> isize;
+        fn OpenServiceW(
+            h_sc_manager: isize,
+            lp_service_name: *const u16,
+            dw_desired_access: u32,
+        ) -> isize;
+        fn QueryServiceStatus(h_service: isize, lp_service_status: *mut ServiceStatus) -> i32;
+        fn QueryServiceConfigW(
+            h_service: isize,
+            lp_service_config: *mut u8,
+            cb_buf_size: u32,
+            pcb_bytes_needed: *mut u32,
+        ) -> i32;
+        fn CloseServiceHandle(h_sc_object: isize) -> i32;
     }
-    unsafe {
-        let mut token: isize = 0;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token == 0 {
-            return false;
-        }
-        let mut elev = TokenElevation { token_is_elevated: 0 };
-        let mut ret_len: u32 = 0;
-        let ok = GetTokenInformation(
-            token,
-            TOKEN_ELEVATION_CLASS,
-            (&mut elev as *mut TokenElevation).cast(),
-            std::mem::size_of::<TokenElevation>() as u32,
-            &mut ret_len,
-        );
-        let _ = CloseHandle(token);
-        ok != 0 && elev.token_is_elevated != 0
-    }
-}
 
-#[cfg(not(windows))]
-fn is_process_elevated() -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn relaunch_self_elevated() -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
     #[link(name = "shell32")]
     extern "system" {
         fn ShellExecuteW(
@@ -669,63 +1077,954 @@ fn relaunch_self_elevated() -> Result<(), String> {
             lp_directory: *const u16,
             n_show_cmd: i32,
         ) -> isize;
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
     }
-    let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file: Vec<u16> = exe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let res = unsafe {
-        ShellExecuteW(
-            0,
-            verb.as_ptr(),
-            file.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            1, // SW_SHOWNORMAL
-        )
-    };
-    if res > 32 {
-        Ok(())
-    } else {
-        Err("管理员权限授权已取消或失败，请点击 Windows UAC 弹窗中的「是」".to_string())
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    /// RAII STA COM guard required by Microsoft docs when invoking `ShellExecute(Ex)W`
+    /// from background (`spawn_blocking`) worker threads.
+    struct ComStaGuard {
+        should_uninit: bool,
+    }
+
+    impl ComStaGuard {
+        fn enter() -> Self {
+            let hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null_mut(),
+                    COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                )
+            };
+            // S_OK (0) or S_FALSE (1) require balanced CoUninitialize; RPC_E_CHANGED_MODE does not.
+            Self {
+                should_uninit: hr == 0 || hr == 1,
+            }
+        }
+    }
+
+    impl Drop for ComStaGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct WinHandleGuard(isize);
+
+    impl WinHandleGuard {
+        fn new(h: isize) -> Option<Self> {
+            if h == 0 || h == -1 {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+
+        fn raw(&self) -> isize {
+            self.0
+        }
+    }
+
+    impl Drop for WinHandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != -1 {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct ScHandleGuard(isize);
+
+    impl ScHandleGuard {
+        fn new(h: isize) -> Option<Self> {
+            if h == 0 {
+                None
+            } else {
+                Some(Self(h))
+            }
+        }
+
+        fn raw(&self) -> isize {
+            self.0
+        }
+    }
+
+    impl Drop for ScHandleGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseServiceHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn path_to_wide_null(p: &Path) -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+        if ptr.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < 32_768 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+
+    pub(super) fn is_process_elevated() -> bool {
+        unsafe {
+            let mut raw_token: isize = 0;
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) == 0 {
+                return false;
+            }
+            let Some(token) = WinHandleGuard::new(raw_token) else {
+                return false;
+            };
+            let mut elev = TokenElevation {
+                token_is_elevated: 0,
+            };
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token.raw(),
+                TOKEN_ELEVATION_CLASS,
+                (&mut elev as *mut TokenElevation).cast(),
+                std::mem::size_of::<TokenElevation>() as u32,
+                &mut ret_len,
+            );
+            ok != 0 && elev.token_is_elevated != 0
+        }
+    }
+
+    pub(super) fn relaunch_self_elevated() -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取程序路径: {e}"))?;
+        let verb = to_wide_null("runas");
+        let file = path_to_wide_null(&exe);
+        let res = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res > 32 {
+            Ok(())
+        } else {
+            Err("管理员权限授权已取消或失败，请点击 Windows UAC 弹窗中的「是」".to_string())
+        }
+    }
+
+    pub(super) fn open_url_in_browser(url: &str) -> Result<(), String> {
+        if !url.starts_with("https://") {
+            return Err("仅允许打开受信任的 HTTPS 官方引导页面".to_string());
+        }
+        let _com = ComStaGuard::enter();
+        let verb = to_wide_null("open");
+        let target = to_wide_null(url);
+        let res = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if res > 32 {
+            Ok(())
+        } else {
+            Err("无法自动拉起系统默认浏览器，请手动访问官方发布页".to_string())
+        }
+    }
+
+    pub(super) fn query_host_service_status() -> HostServiceStatus {
+        let default_cfg = default_service_config_path()
+            .to_string_lossy()
+            .to_string();
+        unsafe {
+            let Some(scm) = ScHandleGuard::new(OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                SC_MANAGER_CONNECT,
+            )) else {
+                return HostServiceStatus {
+                    installed: false,
+                    running: false,
+                    state: "unknown".to_string(),
+                    binary_path: String::new(),
+                    config_path: default_cfg,
+                };
+            };
+
+            let svc_name = to_wide_null(HOST_SERVICE_NAME);
+            let mut has_config_access = true;
+            let mut svc_opt = ScHandleGuard::new(OpenServiceW(
+                scm.raw(),
+                svc_name.as_ptr(),
+                SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            ));
+            if svc_opt.is_none() {
+                let err = GetLastError();
+                if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                    return HostServiceStatus {
+                        installed: false,
+                        running: false,
+                        state: "not_installed".to_string(),
+                        binary_path: String::new(),
+                        config_path: default_cfg,
+                    };
+                }
+                if err == ERROR_ACCESS_DENIED {
+                    has_config_access = false;
+                    svc_opt = ScHandleGuard::new(OpenServiceW(
+                        scm.raw(),
+                        svc_name.as_ptr(),
+                        SERVICE_QUERY_STATUS,
+                    ));
+                }
+            }
+
+            let Some(svc) = svc_opt else {
+                return HostServiceStatus {
+                    installed: false,
+                    running: false,
+                    state: "unknown".to_string(),
+                    binary_path: String::new(),
+                    config_path: default_cfg,
+                };
+            };
+
+            let mut status = ServiceStatus::default();
+            let state = if QueryServiceStatus(svc.raw(), &mut status) != 0 {
+                service_state_name(status.dw_current_state).to_string()
+            } else {
+                "unknown".to_string()
+            };
+            let running = status.dw_current_state == SERVICE_RUNNING;
+
+            let mut binary_path = String::new();
+            if has_config_access {
+                let mut needed: u32 = 0;
+                let _ = QueryServiceConfigW(svc.raw(), std::ptr::null_mut(), 0, &mut needed);
+                if needed > 0 && needed <= 65_536 {
+                    let words = (needed as usize).div_ceil(std::mem::size_of::<u64>()).max(16);
+                    let mut aligned_buf = vec![0u64; words];
+                    let buf_bytes = (aligned_buf.len() * std::mem::size_of::<u64>()) as u32;
+                    let mut needed2: u32 = 0;
+                    if QueryServiceConfigW(
+                        svc.raw(),
+                        aligned_buf.as_mut_ptr().cast::<u8>(),
+                        buf_bytes,
+                        &mut needed2,
+                    ) != 0
+                    {
+                        let cfg_ptr = aligned_buf.as_ptr().cast::<QueryServiceConfigW>();
+                        binary_path = wide_ptr_to_string((*cfg_ptr).lp_binary_path_name);
+                    }
+                }
+            }
+
+            let config_path = extract_service_config_from_bin_path(&binary_path)
+                .unwrap_or(default_cfg);
+
+            HostServiceStatus {
+                installed: true,
+                running,
+                state,
+                binary_path,
+                config_path,
+            }
+        }
+    }
+
+    pub(super) fn run_elevated_and_wait(
+        exe: &Path,
+        args: &[String],
+        timeout_ms: u32,
+    ) -> Result<u32, String> {
+        let canonical = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+        let clean_exe = strip_win_verbatim_prefix(&canonical);
+
+        if is_process_elevated() {
+            let mut cmd = Command::new(&clean_exe);
+            configure_hidden_cmd(&mut cmd);
+            cmd.args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let mut child = cmd.spawn().map_err(|e| format!("执行提权命令失败: {e}"))?;
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(timeout_ms));
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return Ok(status.code().unwrap_or(1) as u32);
+                    }
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err("等待管理员操作完成超时，请稍后刷新状态核查结果".to_string());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => return Err(format!("等待子进程状态失败: {e}")),
+                }
+            }
+        }
+
+        let _com = ComStaGuard::enter();
+        let verb = to_wide_null("runas");
+        let file = to_wide_null(&clean_exe);
+        let params_str = join_win_args(args);
+        let params_wide = to_wide_null(&params_str);
+        let mut sei = ShellExecuteInfoW {
+            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+            f_mask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+            hwnd: 0,
+            lp_verb: verb.as_ptr(),
+            lp_file: file.as_ptr(),
+            lp_parameters: if args.is_empty() {
+                std::ptr::null()
+            } else {
+                params_wide.as_ptr()
+            },
+            lp_directory: std::ptr::null(),
+            n_show: SW_HIDE,
+            h_inst_app: 0,
+            lp_id_list: std::ptr::null_mut(),
+            lp_class: std::ptr::null(),
+            hkey_class: 0,
+            dw_hot_key: 0,
+            h_icon_or_monitor: 0,
+            h_process: 0,
+        };
+
+        let ok = unsafe { ShellExecuteExW(&mut sei) };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_CANCELLED {
+                return Err(
+                    "管理员权限授权已取消，请点击 Windows UAC 弹窗中的「是」以完成操作"
+                        .to_string(),
+                );
+            }
+            return Err(format!("拉起管理员权限执行失败（Windows 错误码 {err}）"));
+        }
+
+        let Some(proc_guard) = WinHandleGuard::new(sei.h_process) else {
+            return Err("提权进程句柄无效，无法确认执行结果".to_string());
+        };
+
+        let wait_res = unsafe { WaitForSingleObject(proc_guard.raw(), timeout_ms) };
+        if wait_res == WAIT_TIMEOUT {
+            return Err("等待管理员操作完成超时，请稍后点击刷新核查状态".to_string());
+        }
+        if wait_res != WAIT_OBJECT_0 {
+            return Err("等待管理员进程退出时发生异常".to_string());
+        }
+
+        let mut exit_code: u32 = 1;
+        let got_code = unsafe { GetExitCodeProcess(proc_guard.raw(), &mut exit_code) };
+        if got_code == 0 {
+            return Err("无法读取管理员操作退出码".to_string());
+        }
+        Ok(exit_code)
+    }
+
+    pub(super) fn find_local_sudovda_inf() -> Option<String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(dir) = cur.parent() {
+                candidates.push(dir.join("drivers").join("sudovda").join("SudoVDA.inf"));
+                candidates.push(
+                    dir.join("bin")
+                        .join("drivers")
+                        .join("sudovda")
+                        .join("SudoVDA.inf"),
+                );
+            }
+        }
+        let program_data = std::env::var("ProgramData")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| r"C:\ProgramData".to_string());
+        candidates.push(
+            PathBuf::from(program_data)
+                .join("SilkWarpV5")
+                .join("drivers")
+                .join("sudovda")
+                .join("SudoVDA.inf"),
+        );
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Apollo\tools\sudovda\SudoVDA.inf",
+        ));
+
+        for cand in candidates {
+            let Ok(meta) = fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            let Ok(canonical) = fs::canonicalize(&cand) else {
+                continue;
+            };
+            let is_expected_inf = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.eq_ignore_ascii_case("SudoVDA.inf"))
+                .unwrap_or(false);
+            if is_expected_inf {
+                return Some(strip_win_verbatim_prefix(&canonical));
+            }
+        }
+        None
+    }
+
+    pub(super) fn pnputil_exe_path() -> PathBuf {
+        let sys_root = std::env::var("SystemRoot")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        PathBuf::from(sys_root).join("System32").join("pnputil.exe")
     }
 }
 
-#[cfg(not(windows))]
+fn is_process_elevated() -> bool {
+    #[cfg(windows)]
+    {
+        win_native::is_process_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn relaunch_self_elevated() -> Result<(), String> {
-    Err("当前平台无需 Windows 管理员提权".to_string())
+    #[cfg(windows)]
+    {
+        win_native::relaunch_self_elevated()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("当前平台无需 Windows 管理员提权".to_string())
+    }
+}
+
+fn query_host_service_status_sync() -> HostServiceStatus {
+    #[cfg(windows)]
+    {
+        win_native::query_host_service_status()
+    }
+    #[cfg(not(windows))]
+    {
+        HostServiceStatus {
+            installed: false,
+            running: false,
+            state: "unsupported".to_string(),
+            binary_path: String::new(),
+            config_path: String::new(),
+        }
+    }
+}
+
+fn probe_virtual_display_driver_sync() -> VirtualDisplayDriverInfo {
+    #[cfg(windows)]
+    {
+        let probe = sw_capture_win::virtual_display::probe_sudovda();
+        let (installed, version) = match probe {
+            Some(info) => (
+                true,
+                format!(
+                    "{}.{}.{}",
+                    info.version.major, info.version.minor, info.version.incremental
+                ),
+            ),
+            None => (false, String::new()),
+        };
+        let local_inf = win_native::find_local_sudovda_inf();
+        VirtualDisplayDriverInfo {
+            installed,
+            version,
+            local_package_found: local_inf.is_some(),
+            local_package_path: local_inf.unwrap_or_default(),
+            guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        VirtualDisplayDriverInfo {
+            installed: false,
+            version: String::new(),
+            local_package_found: false,
+            local_package_path: String::new(),
+            guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+        }
+    }
 }
 
 #[tauri::command]
-fn v5_get_runtime_info(state: State<'_, NativeAppState>) -> NativeRuntimeInfo {
-    let mut guard = state.host_child.lock().unwrap();
-    let running = match guard.as_mut() {
-        Some(child) => child.try_wait().ok().flatten().is_none(),
-        None => false,
+async fn v5_get_runtime_info(state: State<'_, NativeAppState>) -> Result<NativeRuntimeInfo, String> {
+    let user_running = {
+        let mut guard = state.host_child.lock().unwrap();
+        match guard.as_mut() {
+            Some(child) => child.try_wait().ok().flatten().is_none(),
+            None => false,
+        }
     };
     let bind = state.host_bind.lock().unwrap().clone();
     let sess = state.session.lock().unwrap().clone();
-    let suggested = if !sess.api_url.is_empty() {
-        sess.api_url.clone()
-    } else {
-        discover_external_api_url()
-    };
-    NativeRuntimeInfo {
+    let sess_api_url = sess.api_url.clone();
+
+    let (elevated, binaries_ready, suggested, legacy_apollo, svc_status, vda_info) =
+        tauri::async_runtime::spawn_blocking(move || {
+            let suggested = if !sess_api_url.is_empty() {
+                sess_api_url
+            } else {
+                discover_external_api_url()
+            };
+            let elevated = is_process_elevated();
+            let binaries_ready =
+                resolve_native_bin("sw-host").is_some() && resolve_native_bin("sw-client").is_some();
+            let legacy_apollo = is_legacy_apollo_running();
+            let svc_status = query_host_service_status_sync();
+            let vda_info = probe_virtual_display_driver_sync();
+            (
+                elevated,
+                binaries_ready,
+                suggested,
+                legacy_apollo,
+                svc_status,
+                vda_info,
+            )
+        })
+        .await
+        .map_err(|e| format!("异步探测运行时环境失败: {e}"))?;
+
+    Ok(NativeRuntimeInfo {
         is_tauri: true,
         app_version: APP_VERSION.to_string(),
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        host_running: running,
-        host_elevated: is_process_elevated(),
+        host_running: user_running || svc_status.running,
+        host_elevated: elevated,
         host_bind: if bind.is_empty() {
             format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}")
         } else {
             bind
         },
-        native_binaries_ready: resolve_native_bin("sw-host").is_some()
-            && resolve_native_bin("sw-client").is_some(),
+        native_binaries_ready: binaries_ready,
         suggested_api_url: suggested,
-        legacy_apollo_running: is_legacy_apollo_running(),
+        legacy_apollo_running: legacy_apollo,
+        host_service_installed: svc_status.installed,
+        host_service_running: svc_status.running,
+        host_service_state: svc_status.state,
+        virtual_display_driver_installed: vda_info.installed,
+        virtual_display_driver_version: vda_info.version,
         session: sess,
+    })
+}
+
+#[tauri::command]
+async fn v5_get_host_service_status() -> HostServiceStatus {
+    tauri::async_runtime::spawn_blocking(query_host_service_status_sync)
+        .await
+        .unwrap_or_else(|_| HostServiceStatus {
+            installed: false,
+            running: false,
+            state: "unknown".to_string(),
+            binary_path: String::new(),
+            config_path: String::new(),
+        })
+}
+
+#[tauri::command]
+async fn v5_install_host_service(
+    params: StartHostParams,
+    state: State<'_, NativeAppState>,
+) -> Result<HostServiceStatus, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (params, state);
+        Err("Windows 系统服务模式仅支持在 Windows 平台使用".to_string())
+    }
+    #[cfg(windows)]
+    {
+        let sess_snapshot = {
+            let mut s = state.session.lock().unwrap();
+            if s.ars_enabled != params.ars_enabled {
+                s.ars_enabled = params.ars_enabled;
+                save_persisted_session(&s);
+            }
+            s.clone()
+        };
+
+        let svc_cfg = build_service_host_config(&params, &sess_snapshot)?;
+        let validated_bind = svc_cfg.bind.clone();
+        let host_bin = resolve_native_bin("sw-host").ok_or_else(|| {
+            "未找到 sw-host 原生核心可执行文件，请检查安装包完整性".to_string()
+        })?;
+
+        let was_user_host_running = {
+            let mut guard = state.host_child.lock().unwrap();
+            match guard.as_mut() {
+                Some(child) => child.try_wait().ok().flatten().is_none(),
+                None => false,
+            }
+        };
+
+        // Write secret-bearing service config only to private staging file (NEVER CLI args)
+        let staging_guard = StagingFileGuard::write_json(service_staging_config_path(), &svc_cfg)?;
+        let staging_clean = strip_win_verbatim_prefix(
+            &fs::canonicalize(staging_guard.path())
+                .unwrap_or_else(|_| staging_guard.path().to_path_buf()),
+        );
+        let cli_args = build_host_service_install_args(&staging_clean);
+
+        // Stop conflicting user-mode sw-host before enabling the Windows service
+        stop_managed_host(&state);
+
+        let exec_res = tauri::async_runtime::spawn_blocking(move || {
+            let code = win_native::run_elevated_and_wait(&host_bin, &cli_args, 30_000)?;
+            let status = query_host_service_status_sync();
+            Ok::<(u32, HostServiceStatus), String>((code, status))
+        })
+        .await
+        .map_err(|e| format!("系统服务安装工作线程异常: {e}"));
+
+        // Unconditionally drop staging guard immediately after elevated command finishes
+        drop(staging_guard);
+
+        let result: Result<HostServiceStatus, String> = match exec_res {
+            Ok(Ok((0, status))) => {
+                if status.installed {
+                    *state.host_bind.lock().unwrap() = validated_bind;
+                    Ok(status)
+                } else {
+                    Err("系统服务安装命令返回成功，但未在 SCM 中检测到 SilkWarpV5HostSvc，请检查 %ProgramData%\\SilkWarpV5\\logs\\service-ctl.log".to_string())
+                }
+            }
+            Ok(Ok((code, _))) => Err(format!(
+                "安装或启用系统服务失败（退出码 {code}），请查看 %ProgramData%\\SilkWarpV5\\logs\\service-ctl.log"
+            )),
+            Ok(Err(e)) => Err(e),
+            Err(e) => Err(e),
+        };
+
+        if result.is_err() && was_user_host_running {
+            let svc_now_running =
+                tauri::async_runtime::spawn_blocking(|| query_host_service_status_sync().running)
+                    .await
+                    .unwrap_or(false);
+            if !svc_now_running {
+                let _ = spawn_host_internal(&state, &params);
+            }
+        }
+
+        result
+    }
+}
+
+#[tauri::command]
+async fn v5_uninstall_host_service(
+    state: State<'_, NativeAppState>,
+) -> Result<HostServiceStatus, String> {
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        Err("Windows 系统服务模式仅支持在 Windows 平台使用".to_string())
+    }
+    #[cfg(windows)]
+    {
+        let host_bin = resolve_native_bin("sw-host").ok_or_else(|| {
+            "未找到 sw-host 原生核心可执行文件，请检查安装包完整性".to_string()
+        })?;
+        let cli_args = vec!["--uninstall-service".to_string()];
+
+        let (code, status) = tauri::async_runtime::spawn_blocking(move || {
+            let code = win_native::run_elevated_and_wait(&host_bin, &cli_args, 30_000)?;
+            let status = query_host_service_status_sync();
+            Ok::<(u32, HostServiceStatus), String>((code, status))
+        })
+        .await
+        .map_err(|e| format!("卸载系统服务工作线程异常: {e}"))??;
+
+        if code != 0 {
+            return Err(format!(
+                "卸载系统服务失败（退出码 {code}），请查看 %ProgramData%\\SilkWarpV5\\logs\\service-ctl.log"
+            ));
+        }
+
+        // If logged in and service is no longer running, smoothly restore user-mode sw-host
+        let logged_in = !state.session.lock().unwrap().token.is_empty();
+        if !status.running && logged_in {
+            ensure_user_host_running_default(&state);
+        }
+
+        Ok(status)
+    }
+}
+
+#[tauri::command]
+async fn v5_check_virtual_display_driver() -> VirtualDisplayDriverInfo {
+    tauri::async_runtime::spawn_blocking(probe_virtual_display_driver_sync)
+        .await
+        .unwrap_or_else(|_| VirtualDisplayDriverInfo {
+            installed: false,
+            version: String::new(),
+            local_package_found: false,
+            local_package_path: String::new(),
+            guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+        })
+}
+
+#[cfg(any(windows, test))]
+const PNPUTIL_EXIT_OK: u32 = 0;
+#[cfg(any(windows, test))]
+const PNPUTIL_EXIT_NO_MORE_ITEMS: u32 = 259;
+#[cfg(any(windows, test))]
+const PNPUTIL_EXIT_REBOOT_REQUIRED: u32 = 3010;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PnpUtilOutcome {
+    /// Exit code 0 (`ERROR_SUCCESS`): driver package added/installed.
+    Success,
+    /// Exit code 3010 (`ERROR_SUCCESS_REBOOT_REQUIRED`): registered, reboot needed to activate.
+    RebootRequired,
+    /// Exit code 259 (`ERROR_NO_MORE_ITEMS`): driver package already exists / no update needed.
+    NoUpdateNeeded,
+    /// Any other non-zero exit code: installation failed.
+    Failed(u32),
+}
+
+#[cfg(any(windows, test))]
+fn classify_pnputil_exit_code(code: u32) -> PnpUtilOutcome {
+    match code {
+        PNPUTIL_EXIT_OK => PnpUtilOutcome::Success,
+        PNPUTIL_EXIT_REBOOT_REQUIRED => PnpUtilOutcome::RebootRequired,
+        PNPUTIL_EXIT_NO_MORE_ITEMS => PnpUtilOutcome::NoUpdateNeeded,
+        other => PnpUtilOutcome::Failed(other),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn build_pnputil_action_result(
+    outcome: PnpUtilOutcome,
+    recheck_installed: bool,
+    recheck_version: &str,
+    browser_opened: bool,
+) -> Result<VirtualDisplayActionResult, String> {
+    let guide_url = VIRTUAL_DISPLAY_GUIDE_URL.to_string();
+    match outcome {
+        PnpUtilOutcome::Success => {
+            if recheck_installed {
+                Ok(VirtualDisplayActionResult {
+                    action: "installed_local".to_string(),
+                    installed: true,
+                    version: recheck_version.to_string(),
+                    message: format!(
+                        "已通过本机驱动包完成 SudoVDA 虚拟屏驱动部署（v{}），无头受控已就绪。",
+                        recheck_version
+                    ),
+                    guide_url,
+                })
+            } else {
+                let guide_hint = if browser_opened {
+                    "已为您打开官方发布页，安装完整签名驱动包后点击「复检状态」即可生效。"
+                } else {
+                    "请访问官方发布页下载安装完整签名驱动包后点击「复检状态」。"
+                };
+                Ok(VirtualDisplayActionResult {
+                    action: "opened_guide".to_string(),
+                    installed: false,
+                    version: String::new(),
+                    message: format!(
+                        "本机驱动 INF 已成功注册（pnputil 退出码 0），但尚未检测到 SudoVDA 虚拟显示设备；{guide_hint}"
+                    ),
+                    guide_url,
+                })
+            }
+        }
+        PnpUtilOutcome::RebootRequired => {
+            if recheck_installed {
+                Ok(VirtualDisplayActionResult {
+                    action: "reboot_required".to_string(),
+                    installed: true,
+                    version: recheck_version.to_string(),
+                    message: format!(
+                        "本机 SudoVDA 虚拟屏驱动已注册（v{}，pnputil 退出码 3010），系统提示需重启 Windows 以确保驱动完全生效。",
+                        recheck_version
+                    ),
+                    guide_url,
+                })
+            } else {
+                Ok(VirtualDisplayActionResult {
+                    action: "reboot_required".to_string(),
+                    installed: false,
+                    version: String::new(),
+                    message: "本机 SudoVDA 虚拟屏驱动已注册（pnputil 退出码 3010），需重启 Windows 系统后生效；重启后点击「复检状态」即可确认就绪。".to_string(),
+                    guide_url,
+                })
+            }
+        }
+        PnpUtilOutcome::NoUpdateNeeded => {
+            if recheck_installed {
+                Ok(VirtualDisplayActionResult {
+                    action: "installed_local".to_string(),
+                    installed: true,
+                    version: recheck_version.to_string(),
+                    message: format!(
+                        "本机驱动包已存在且无需更新（v{}，pnputil 退出码 259），SudoVDA 虚拟屏已就绪。",
+                        recheck_version
+                    ),
+                    guide_url,
+                })
+            } else {
+                let guide_hint = if browser_opened {
+                    "已为您打开官方发布页，安装完整签名驱动包后点击「复检状态」即可生效。"
+                } else {
+                    "请访问官方发布页下载安装完整签名驱动包后点击「复检状态」。"
+                };
+                Ok(VirtualDisplayActionResult {
+                    action: "opened_guide".to_string(),
+                    installed: false,
+                    version: String::new(),
+                    message: format!(
+                        "本机驱动存储中已存在该驱动包且无需更新（pnputil 退出码 259），但尚未检测到 SudoVDA 虚拟显示设备；{guide_hint}"
+                    ),
+                    guide_url,
+                })
+            }
+        }
+        PnpUtilOutcome::Failed(code) => {
+            let guide_hint = if browser_opened {
+                format!(
+                    "已为您打开官方发布页（{VIRTUAL_DISPLAY_GUIDE_URL}），请下载安装官方签名驱动包后点击「复检状态」。"
+                )
+            } else {
+                format!(
+                    "请手动访问官方发布页（{VIRTUAL_DISPLAY_GUIDE_URL}）下载安装官方签名驱动包后点击「复检状态」。"
+                )
+            };
+            Err(format!(
+                "本机驱动包安装失败（pnputil 退出码 {code} / 0x{code:08X}），未能完成驱动注册；{guide_hint}"
+            ))
+        }
+    }
+}
+
+#[tauri::command]
+async fn v5_install_or_guide_virtual_display_driver() -> Result<VirtualDisplayActionResult, String> {
+    #[cfg(not(windows))]
+    {
+        Ok(VirtualDisplayActionResult {
+            action: "unsupported".to_string(),
+            installed: false,
+            version: String::new(),
+            message: "无头虚拟屏驱动（SudoVDA IddCx）仅适用于 Windows 受控端".to_string(),
+            guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+        })
+    }
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(|| -> Result<VirtualDisplayActionResult, String> {
+            let initial = probe_virtual_display_driver_sync();
+            if initial.installed {
+                return Ok(VirtualDisplayActionResult {
+                    action: "already_installed".to_string(),
+                    installed: true,
+                    version: initial.version.clone(),
+                    message: format!(
+                        "SudoVDA 无头虚拟屏驱动已就绪（协议 v{}），无显示器或息屏时将按需自动拉起虚拟屏。",
+                        initial.version
+                    ),
+                    guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+                });
+            }
+
+            if initial.local_package_found && !initial.local_package_path.is_empty() {
+                let pnputil = win_native::pnputil_exe_path();
+                let args = vec![
+                    "/add-driver".to_string(),
+                    initial.local_package_path.clone(),
+                    "/install".to_string(),
+                ];
+                let exit_code = win_native::run_elevated_and_wait(&pnputil, &args, 45_000)?;
+                let outcome = classify_pnputil_exit_code(exit_code);
+                match outcome {
+                    PnpUtilOutcome::Success | PnpUtilOutcome::NoUpdateNeeded => {
+                        for _ in 0..3 {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                            let recheck = probe_virtual_display_driver_sync();
+                            if recheck.installed {
+                                return build_pnputil_action_result(
+                                    outcome,
+                                    true,
+                                    &recheck.version,
+                                    false,
+                                );
+                            }
+                        }
+                        let browser_opened =
+                            win_native::open_url_in_browser(VIRTUAL_DISPLAY_GUIDE_URL).is_ok();
+                        return build_pnputil_action_result(outcome, false, "", browser_opened);
+                    }
+                    PnpUtilOutcome::RebootRequired => {
+                        let recheck = probe_virtual_display_driver_sync();
+                        return build_pnputil_action_result(
+                            outcome,
+                            recheck.installed,
+                            &recheck.version,
+                            false,
+                        );
+                    }
+                    PnpUtilOutcome::Failed(_) => {
+                        let browser_opened =
+                            win_native::open_url_in_browser(VIRTUAL_DISPLAY_GUIDE_URL).is_ok();
+                        return build_pnputil_action_result(outcome, false, "", browser_opened);
+                    }
+                }
+            }
+
+            win_native::open_url_in_browser(VIRTUAL_DISPLAY_GUIDE_URL)?;
+            Ok(VirtualDisplayActionResult {
+                action: "opened_guide".to_string(),
+                installed: false,
+                version: String::new(),
+                message: "已为您打开官方 SudoVDA（Apollo）签名驱动发布页；下载安装驱动后，返回点击「复检状态」即可立即检测就绪。".to_string(),
+                guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+            })
+        })
+        .await
+        .map_err(|e| format!("虚拟屏驱动部署工作线程异常: {e}"))?
     }
 }
 
@@ -792,23 +2091,27 @@ fn v5_set_audio_prefs(
 }
 
 #[tauri::command]
-fn v5_stop_legacy_apollo() -> Result<String, String> {
+async fn v5_stop_legacy_apollo() -> Result<String, String> {
     #[cfg(windows)]
     {
-        for svc in ["ApolloService", "SunshineService"] {
-            let mut sc = Command::new("sc");
-            configure_hidden_cmd(&mut sc);
-            let _ = sc.args(["stop", svc]).output();
-        }
-        for proc_name in ["Apollo.exe", "sunshine.exe"] {
-            let mut tk = Command::new("taskkill");
-            configure_hidden_cmd(&mut tk);
-            let _ = tk.args(["/F", "/IM", proc_name]).output();
-        }
-        if is_legacy_apollo_running() {
-            return Err("旧版 Apollo 以管理员服务运行，请在系统「服务」中停止 ApolloService 或右键托盘退出".into());
-        }
-        Ok("已停止旧版 Apollo 托盘进程，托盘现在仅保留唯一 SilkWarp v5 蓝标".into())
+        tauri::async_runtime::spawn_blocking(|| {
+            for svc in ["ApolloService", "SunshineService"] {
+                let mut sc = Command::new("sc");
+                configure_hidden_cmd(&mut sc);
+                let _ = sc.args(["stop", svc]).output();
+            }
+            for proc_name in ["Apollo.exe", "sunshine.exe"] {
+                let mut tk = Command::new("taskkill");
+                configure_hidden_cmd(&mut tk);
+                let _ = tk.args(["/F", "/IM", proc_name]).output();
+            }
+            if is_legacy_apollo_running() {
+                return Err("旧版 Apollo 以管理员服务运行，请在系统「服务」中停止 ApolloService 或右键托盘退出".into());
+            }
+            Ok("已停止旧版 Apollo 托盘进程，托盘现在仅保留唯一 SilkWarp v5 蓝标".into())
+        })
+        .await
+        .map_err(|e| format!("停止旧版 Apollo 线程异常: {e}"))?
     }
     #[cfg(not(windows))]
     {
@@ -952,9 +2255,15 @@ async fn v5_login(
         save_persisted_session(&s);
     }
 
-    // Always restart background sw-host with the freshly authenticated relay endpoints & network secret!
+    // Restart background user-mode sw-host with freshly authenticated relay endpoints & network secret
+    // only when Windows system service is NOT already hosting sw-host.
     stop_managed_host(&state);
-    ensure_host_running_default(&state);
+    let svc_running = tauri::async_runtime::spawn_blocking(|| query_host_service_status_sync().running)
+        .await
+        .unwrap_or(false);
+    if !svc_running {
+        ensure_user_host_running_default(&state);
+    }
 
     // Send immediate heartbeat so other devices see this machine as `v5 受控在线` within 1s
     let _ = client
@@ -1379,6 +2688,35 @@ async fn v5_check_update(
 
 /// Downloads installer from the fastest mirror (`high-bandwidth mirror -> control-plane -> GitHub`),
 /// enforces SHA-256 verification when provided, launches the NSIS installer, and cleanly exits.
+#[cfg(any(windows, test))]
+const SILENT_UPDATE_PS_SCRIPT: &str = r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$pidToWait = [int]$env:SW_UPD_PID
+$installer = $env:SW_UPD_INSTALLER
+$relaunchExe = $env:SW_UPD_EXE
+$progData = if ($env:ProgramData) { $env:ProgramData } else { 'C:\ProgramData' }
+$svcBinDir = (Join-Path $progData 'SilkWarpV5\bin').TrimEnd('\') + '\'
+for ($i = 0; $i -lt 40; $i++) {
+  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 200
+}
+Get-Process -Name 'sw-client' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Get-Process -Name 'sw-host' -ErrorAction SilentlyContinue | Where-Object {
+  $p = $_.Path
+  -not ($p -and $p.StartsWith($svcBinDir, [System.StringComparison]::OrdinalIgnoreCase))
+} | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 300
+if ($installer -and (Test-Path $installer)) {
+  Start-Process -FilePath $installer -ArgumentList '/S' -Wait -WindowStyle Hidden
+}
+Start-Sleep -Milliseconds 500
+$defaultExe = Join-Path $env:LOCALAPPDATA 'SilkWarp v5\silkwarp-v5-tauri.exe'
+$target = if ($relaunchExe -and (Test-Path $relaunchExe)) { $relaunchExe } elseif (Test-Path $defaultExe) { $defaultExe } else { '' }
+if ($target) {
+  Start-Process -FilePath $target
+}
+"#;
+
 #[tauri::command]
 async fn v5_download_and_install_update(
     params: InstallUpdateParams,
@@ -1441,32 +2779,14 @@ async fn v5_download_and_install_update(
     {
         if params.silent {
             // Fully silent, zero-CMD, zero-wizard upgrade: wait for current PID exit -> NSIS `/S` -> relaunch app!
+            // SilkWarpV5HostSvc runs from isolated `%ProgramData%\SilkWarpV5\bin\sw-host.exe` (never locking
+            // `%LOCALAPPDATA%\SilkWarp v5\bin\sw-host.exe`), so NSIS `/S` replaces user-dir binaries cleanly
+            // without stopping the SYSTEM service or dropping an active remote session.
             let current_pid = std::process::id().to_string();
             let current_exe = std::env::current_exe()
                 .ok()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let ps_script = r#"
-$ErrorActionPreference = 'SilentlyContinue'
-$pidToWait = [int]$env:SW_UPD_PID
-$installer = $env:SW_UPD_INSTALLER
-$relaunchExe = $env:SW_UPD_EXE
-for ($i = 0; $i -lt 40; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 200
-}
-Get-Process -Name 'sw-host','sw-client' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
-if ($installer -and (Test-Path $installer)) {
-  Start-Process -FilePath $installer -ArgumentList '/S' -Wait -WindowStyle Hidden
-}
-Start-Sleep -Milliseconds 500
-$defaultExe = Join-Path $env:LOCALAPPDATA 'SilkWarp v5\silkwarp-v5-tauri.exe'
-$target = if ($relaunchExe -and (Test-Path $relaunchExe)) { $relaunchExe } elseif (Test-Path $defaultExe) { $defaultExe } else { '' }
-if ($target) {
-  Start-Process -FilePath $target
-}
-"#;
             let mut helper = Command::new("powershell.exe");
             configure_hidden_cmd(&mut helper);
             helper
@@ -1478,7 +2798,7 @@ if ($target) {
                     "-ExecutionPolicy",
                     "Bypass",
                     "-Command",
-                    ps_script,
+                    SILENT_UPDATE_PS_SCRIPT,
                 ])
                 .env("SW_UPD_PID", current_pid)
                 .env("SW_UPD_INSTALLER", target_path.to_string_lossy().to_string())
@@ -1520,10 +2840,19 @@ if ($target) {
 }
 
 #[tauri::command]
-fn v5_start_host(
+async fn v5_start_host(
     params: StartHostParams,
     state: State<'_, NativeAppState>,
 ) -> Result<String, String> {
+    let svc_running = tauri::async_runtime::spawn_blocking(|| query_host_service_status_sync().running)
+        .await
+        .unwrap_or(false);
+    if svc_running {
+        return Err(
+            "Windows 系统服务（SilkWarpV5HostSvc）正在托管受控内核，请点击「同步当前配置到服务」更新配置，或先卸载系统服务再切换用户态"
+                .to_string(),
+        );
+    }
     {
         let mut s = state.session.lock().unwrap();
         if s.ars_enabled != params.ars_enabled {
@@ -1535,8 +2864,26 @@ fn v5_start_host(
 }
 
 #[tauri::command]
-fn v5_stop_host(state: State<'_, NativeAppState>) -> Result<String, String> {
-    stop_managed_host(&state);
+async fn v5_stop_host(state: State<'_, NativeAppState>) -> Result<String, String> {
+    let had_user_child = {
+        let mut guard = state.host_child.lock().unwrap();
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            true
+        } else {
+            false
+        }
+    };
+    let svc_running = tauri::async_runtime::spawn_blocking(|| query_host_service_status_sync().running)
+        .await
+        .unwrap_or(false);
+    if svc_running && !had_user_child {
+        return Err(
+            "当前由 Windows 系统服务（SilkWarpV5HostSvc）托管受控内核，请在「系统服务模式」卡片中卸载并切回用户态"
+                .to_string(),
+        );
+    }
     Ok("受控内核已停止".to_string())
 }
 
@@ -1822,6 +3169,11 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             v5_get_runtime_info,
+            v5_get_host_service_status,
+            v5_install_host_service,
+            v5_uninstall_host_service,
+            v5_check_virtual_display_driver,
+            v5_install_or_guide_virtual_display_driver,
             v5_restart_elevated,
             v5_set_auto_update,
             v5_list_audio_devices,
@@ -1975,5 +3327,375 @@ mod tests {
             serde_json::from_str(r#"{"audioDeviceId": "  headset-1  "}"#).expect("partial dev");
         assert_eq!(only_dev.audio_device_id.as_deref().map(str::trim), Some("headset-1"));
         assert!(only_dev.audio_volume.is_none());
+    }
+
+    #[test]
+    fn native_runtime_info_backwards_compatible_with_legacy_json() {
+        let legacy_json = r#"{
+            "isTauri": true,
+            "appVersion": "5.0.0-beta.17",
+            "os": "windows",
+            "arch": "x86_64",
+            "hostRunning": true,
+            "hostElevated": false,
+            "hostBind": "0.0.0.0:19850",
+            "nativeBinariesReady": true,
+            "suggestedApiUrl": "https://example.invalid",
+            "legacyApolloRunning": false,
+            "session": {
+                "apiUrl": "https://example.invalid",
+                "token": "tok-legacy",
+                "username": "alice",
+                "displayName": "Alice",
+                "role": "admin",
+                "deviceId": "sw5-legacy",
+                "deviceName": "Workstation",
+                "meshIp": "10.0.0.2",
+                "relayEndpoints": [],
+                "networkSecret": ""
+            }
+        }"#;
+        let info: NativeRuntimeInfo = serde_json::from_str(legacy_json)
+            .expect("legacy NativeRuntimeInfo JSON without beta.18 fields should deserialize");
+        assert!(!info.host_service_installed);
+        assert!(!info.host_service_running);
+        assert_eq!(info.host_service_state, "");
+        assert!(!info.virtual_display_driver_installed);
+        assert_eq!(info.virtual_display_driver_version, "");
+        assert!(info.session.ars_enabled);
+        assert_eq!(info.session.audio_volume, 100);
+
+        let serialized = serde_json::to_value(&info).expect("serialize NativeRuntimeInfo");
+        assert_eq!(serialized["hostServiceInstalled"], false);
+        assert_eq!(serialized["hostServiceRunning"], false);
+        assert_eq!(serialized["hostServiceState"], "");
+        assert_eq!(serialized["virtualDisplayDriverInstalled"], false);
+        assert_eq!(serialized["virtualDisplayDriverVersion"], "");
+        assert!(serialized.get("host_service_installed").is_none());
+    }
+
+    #[test]
+    fn host_service_status_and_vda_dtos_camel_case_and_defaults() {
+        let svc_empty: HostServiceStatus =
+            serde_json::from_str("{}").expect("empty HostServiceStatus should default");
+        assert!(!svc_empty.installed);
+        assert!(!svc_empty.running);
+        assert_eq!(svc_empty.state, "");
+
+        let svc = HostServiceStatus {
+            installed: true,
+            running: true,
+            state: "running".to_string(),
+            binary_path: r#""C:\ProgramData\SilkWarpV5\bin\sw-host.exe" --service-run --service-config "C:\ProgramData\SilkWarpV5\service-config.json""#.to_string(),
+            config_path: r"C:\ProgramData\SilkWarpV5\service-config.json".to_string(),
+        };
+        let svc_val = serde_json::to_value(&svc).expect("serialize HostServiceStatus");
+        assert_eq!(svc_val["installed"], true);
+        assert_eq!(svc_val["running"], true);
+        assert_eq!(svc_val["state"], "running");
+        assert!(svc_val["binaryPath"].as_str().unwrap().contains("sw-host.exe"));
+        assert!(svc_val["configPath"].as_str().unwrap().contains("service-config.json"));
+        assert!(svc_val.get("binary_path").is_none());
+
+        let vda_empty: VirtualDisplayDriverInfo =
+            serde_json::from_str("{}").expect("empty VirtualDisplayDriverInfo should default");
+        assert!(!vda_empty.installed);
+        assert!(!vda_empty.local_package_found);
+
+        let vda = VirtualDisplayDriverInfo {
+            installed: true,
+            version: "0.2.3".to_string(),
+            local_package_found: true,
+            local_package_path: r"C:\ProgramData\SilkWarpV5\drivers\sudovda\SudoVDA.inf".to_string(),
+            guide_url: VIRTUAL_DISPLAY_GUIDE_URL.to_string(),
+        };
+        let vda_val = serde_json::to_value(&vda).expect("serialize VirtualDisplayDriverInfo");
+        assert_eq!(vda_val["installed"], true);
+        assert_eq!(vda_val["version"], "0.2.3");
+        assert_eq!(vda_val["localPackageFound"], true);
+        assert_eq!(vda_val["guideUrl"], VIRTUAL_DISPLAY_GUIDE_URL);
+        assert!(vda_val.get("local_package_found").is_none());
+
+        let act: VirtualDisplayActionResult =
+            serde_json::from_str(r#"{"action":"opened_guide","guideUrl":"https://example.invalid"}"#)
+                .expect("partial VirtualDisplayActionResult should default");
+        assert_eq!(act.action, "opened_guide");
+        assert!(!act.installed);
+        assert_eq!(act.guide_url, "https://example.invalid");
+    }
+
+    #[test]
+    fn service_host_config_validation_redacted_debug_and_compat() {
+        let params = StartHostParams {
+            bind: " 0.0.0.0:19850 ".to_string(),
+            codec: "HEVC".to_string(),
+            fps: 240,
+            bitrate_kbps: 200_000,
+            audio_enabled: true,
+            mute_host_on_connect: true,
+            ars_enabled: false,
+        };
+        let sess = PersistedSession {
+            device_id: "sw5-node-001".to_string(),
+            relay_endpoints: vec![
+                "relay.example.invalid:19851".to_string(),
+                "public.easytier.top:19851".to_string(),
+            ],
+            network_secret: "super-secret-token-xyz".to_string(),
+            ..PersistedSession::default()
+        };
+
+        let cfg = build_service_host_config(&params, &sess).expect("valid service host config");
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.bind, "0.0.0.0:19850");
+        assert_eq!(cfg.codec, "hevc");
+        assert_eq!(cfg.fps, 144);
+        assert_eq!(cfg.bitrate_kbps, 80_000);
+        assert_eq!(cfg.monitor, 0);
+        assert!(cfg.audio_enabled);
+        assert!(cfg.mute_host_on_connect);
+        assert!(!cfg.ars_enabled);
+        assert_eq!(cfg.relay_endpoints, vec!["relay.example.invalid:19851"]);
+        assert_eq!(cfg.host_id, "sw5-node-001");
+        assert_eq!(cfg.network_secret, "super-secret-token-xyz");
+
+        // Debug MUST redact network_secret
+        let dbg_str = format!("{cfg:?}");
+        assert!(!dbg_str.contains("super-secret-token-xyz"));
+        assert!(dbg_str.contains("[REDACTED]"));
+
+        // JSON schema keys match architect contract
+        let val = serde_json::to_value(&cfg).expect("serialize ServiceHostConfig");
+        assert_eq!(val["schemaVersion"], 1);
+        assert_eq!(val["bitrateKbps"], 80_000);
+        assert_eq!(val["audioEnabled"], true);
+        assert_eq!(val["muteHostOnConnect"], true);
+        assert_eq!(val["arsEnabled"], false);
+        assert_eq!(val["hostId"], "sw5-node-001");
+        assert_eq!(val["networkSecret"], "super-secret-token-xyz");
+
+        // Partial/legacy JSON deserialization fills safe defaults
+        let partial: ServiceHostConfig =
+            serde_json::from_str(r#"{"bind":"127.0.0.1:19850"}"#).expect("partial ServiceHostConfig");
+        assert_eq!(partial.schema_version, 1);
+        assert_eq!(partial.codec, "hevc");
+        assert_eq!(partial.fps, 60);
+        assert_eq!(partial.bitrate_kbps, 20_000);
+        assert!(partial.audio_enabled);
+        assert!(partial.ars_enabled);
+
+        // Invalid bind address must be rejected before UAC
+        let bad_params = StartHostParams {
+            bind: "not-a-socket-addr".to_string(),
+            ..params
+        };
+        assert!(build_service_host_config(&bad_params, &sess).is_err());
+
+        // Install CLI args never carry networkSecret
+        let install_args = build_host_service_install_args(r"C:\Users\demo\AppData\Roaming\SilkWarpV5\service-config.staging.json");
+        assert_eq!(
+            install_args,
+            vec![
+                "--install-service",
+                "--import-config",
+                r"C:\Users\demo\AppData\Roaming\SilkWarpV5\service-config.staging.json",
+            ]
+        );
+        assert!(!install_args.iter().any(|a| a.contains("secret") || a.contains("super-secret-token-xyz")));
+    }
+
+    #[test]
+    fn win_arg_quoting_verbatim_strip_and_bin_path_parsing() {
+        assert_eq!(quote_win_arg("--install-service"), "--install-service");
+        assert_eq!(
+            quote_win_arg(r"C:\Program Files\SilkWarp v5\service-config.json"),
+            r#""C:\Program Files\SilkWarp v5\service-config.json""#
+        );
+        assert_eq!(quote_win_arg(""), "\"\"");
+        assert_eq!(quote_win_arg(r#"a "b" c\"#), r#""a \"b\" c\\""#);
+        assert_eq!(
+            join_win_args(&[
+                "--install-service".to_string(),
+                "--import-config".to_string(),
+                r"C:\Users\Test User\staging.json".to_string(),
+            ]),
+            r#"--install-service --import-config "C:\Users\Test User\staging.json""#
+        );
+
+        assert_eq!(
+            strip_win_verbatim_prefix(Path::new(r"\\?\C:\ProgramData\SilkWarpV5\service-config.json")),
+            r"C:\ProgramData\SilkWarpV5\service-config.json"
+        );
+        assert_eq!(
+            strip_win_verbatim_prefix(Path::new(r"\\?\UNC\server\share\file.inf")),
+            r"\\server\share\file.inf"
+        );
+
+        assert_eq!(
+            extract_service_config_from_bin_path(
+                r#""C:\Program Files\SilkWarp v5\sw-host.exe" --service-run --service-config "C:\ProgramData\SilkWarpV5\service-config.json""#
+            ),
+            Some(r"C:\ProgramData\SilkWarpV5\service-config.json".to_string())
+        );
+        assert_eq!(
+            extract_service_config_from_bin_path(
+                r#"sw-host.exe --service-run --service-config C:\cfg\svc.json"#
+            ),
+            Some(r"C:\cfg\svc.json".to_string())
+        );
+        assert_eq!(extract_service_config_from_bin_path("sw-host.exe --service-run"), None);
+
+        assert_eq!(service_state_name(1), "stopped");
+        assert_eq!(service_state_name(2), "start_pending");
+        assert_eq!(service_state_name(3), "stop_pending");
+        assert_eq!(service_state_name(4), "running");
+        assert_eq!(service_state_name(99), "unknown");
+        assert!(default_service_config_path()
+            .to_string_lossy()
+            .ends_with("service-config.json"));
+        assert!(service_staging_config_path()
+            .to_string_lossy()
+            .ends_with("service-config.staging.json"));
+        assert_eq!(HOST_SERVICE_NAME, "SilkWarpV5HostSvc");
+    }
+
+    #[test]
+    fn staging_file_guard_writes_and_cleans_up_on_drop() {
+        let tmp_path = std::env::temp_dir().join(format!(
+            "sw5_test_staging_{}_{}.json",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let cfg = ServiceHostConfig {
+            schema_version: 1,
+            bind: "0.0.0.0:19850".to_string(),
+            codec: "hevc".to_string(),
+            fps: 60,
+            bitrate_kbps: 20_000,
+            monitor: 0,
+            audio_enabled: true,
+            mute_host_on_connect: false,
+            ars_enabled: true,
+            relay_endpoints: vec![],
+            host_id: "sw5-test".to_string(),
+            network_secret: "ephemeral-secret".to_string(),
+        };
+        {
+            let _guard = StagingFileGuard::write_json(tmp_path.clone(), &cfg)
+                .expect("write staging file");
+            assert!(tmp_path.exists());
+            let raw = fs::read_to_string(&tmp_path).expect("read staging file");
+            let parsed: ServiceHostConfig =
+                serde_json::from_str(&raw).expect("parse staging JSON");
+            assert_eq!(parsed.host_id, "sw5-test");
+            assert_eq!(parsed.network_secret, "ephemeral-secret");
+        }
+        assert!(!tmp_path.exists(), "StagingFileGuard must delete staging file on drop");
+    }
+
+    #[test]
+    fn async_service_and_vda_probes_do_not_panic() {
+        let svc = tauri::async_runtime::block_on(v5_get_host_service_status());
+        assert!(!svc.state.is_empty());
+
+        let vda = tauri::async_runtime::block_on(v5_check_virtual_display_driver());
+        assert_eq!(vda.guide_url, VIRTUAL_DISPLAY_GUIDE_URL);
+        if vda.installed {
+            assert!(!vda.version.is_empty());
+        }
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn win_shellexecuteinfow_abi_size_matches_win64() {
+        assert_eq!(std::mem::size_of::<win_native::ShellExecuteInfoW>(), 112);
+    }
+
+    #[test]
+    fn pnputil_exit_code_classification_and_messages() {
+        assert_eq!(classify_pnputil_exit_code(0), PnpUtilOutcome::Success);
+        assert_eq!(classify_pnputil_exit_code(3010), PnpUtilOutcome::RebootRequired);
+        assert_eq!(classify_pnputil_exit_code(259), PnpUtilOutcome::NoUpdateNeeded);
+        assert_eq!(classify_pnputil_exit_code(1), PnpUtilOutcome::Failed(1));
+        assert_eq!(classify_pnputil_exit_code(5), PnpUtilOutcome::Failed(5));
+        assert_eq!(
+            classify_pnputil_exit_code(0xE000_0247),
+            PnpUtilOutcome::Failed(0xE000_0247)
+        );
+
+        // Exit 0 + device detected -> installed_local
+        let ok_ready = build_pnputil_action_result(PnpUtilOutcome::Success, true, "0.2.3", false)
+            .expect("exit 0 installed should succeed");
+        assert_eq!(ok_ready.action, "installed_local");
+        assert!(ok_ready.installed);
+        assert_eq!(ok_ready.version, "0.2.3");
+
+        // Exit 0 + device not yet detected -> opened_guide, explicitly mentions exit 0
+        let ok_guide = build_pnputil_action_result(PnpUtilOutcome::Success, false, "", true)
+            .expect("exit 0 undetected should return guide action");
+        assert_eq!(ok_guide.action, "opened_guide");
+        assert!(!ok_guide.installed);
+        assert!(ok_guide.message.contains("退出码 0"));
+        assert!(ok_guide.message.contains("已成功注册"));
+
+        // Exit 3010 -> reboot_required (never misreported as failure)
+        let reboot = build_pnputil_action_result(PnpUtilOutcome::RebootRequired, false, "", false)
+            .expect("exit 3010 should return reboot_required");
+        assert_eq!(reboot.action, "reboot_required");
+        assert!(!reboot.installed);
+        assert!(reboot.message.contains("3010"));
+        assert!(reboot.message.contains("重启"));
+
+        let reboot_detected =
+            build_pnputil_action_result(PnpUtilOutcome::RebootRequired, true, "0.2.3", false)
+                .expect("exit 3010 with detected device should succeed");
+        assert_eq!(reboot_detected.action, "reboot_required");
+        assert!(reboot_detected.installed);
+        assert_eq!(reboot_detected.version, "0.2.3");
+
+        // Exit 259 -> already exists / no update needed
+        let no_upd_ready =
+            build_pnputil_action_result(PnpUtilOutcome::NoUpdateNeeded, true, "0.2.3", false)
+                .expect("exit 259 installed should succeed");
+        assert_eq!(no_upd_ready.action, "installed_local");
+        assert!(no_upd_ready.installed);
+        assert!(no_upd_ready.message.contains("259"));
+
+        let no_upd_guide =
+            build_pnputil_action_result(PnpUtilOutcome::NoUpdateNeeded, false, "", true)
+                .expect("exit 259 undetected should guide user");
+        assert_eq!(no_upd_guide.action, "opened_guide");
+        assert!(!no_upd_guide.installed);
+        assert!(no_upd_guide.message.contains("259"));
+        assert!(no_upd_guide.message.contains("无需更新"));
+
+        // Non-zero failure code -> Err with exit code + download URL, NEVER misreporting "已注册"
+        let err_opened =
+            build_pnputil_action_result(PnpUtilOutcome::Failed(5), false, "", true)
+                .expect_err("non-zero pnputil failure must return Err");
+        assert!(err_opened.contains("退出码 5"));
+        assert!(err_opened.contains("0x00000005"));
+        assert!(err_opened.contains(VIRTUAL_DISPLAY_GUIDE_URL));
+        assert!(!err_opened.contains("已注册"));
+
+        let err_hex =
+            build_pnputil_action_result(PnpUtilOutcome::Failed(0xE000_0247), false, "", false)
+                .expect_err("unsigned driver error code must return Err");
+        assert!(err_hex.contains("0xE0000247"));
+        assert!(err_hex.contains(VIRTUAL_DISPLAY_GUIDE_URL));
+        assert!(!err_hex.contains("已注册"));
+    }
+
+    #[test]
+    fn silent_update_script_isolates_programdata_service_binary() {
+        assert!(SILENT_UPDATE_PS_SCRIPT.contains(r"SilkWarpV5\bin"));
+        assert!(SILENT_UPDATE_PS_SCRIPT.contains("StartsWith($svcBinDir"));
+        assert!(SILENT_UPDATE_PS_SCRIPT.contains("Get-Process -Name 'sw-client'"));
+        assert!(SILENT_UPDATE_PS_SCRIPT.contains("Get-Process -Name 'sw-host'"));
+        assert!(SILENT_UPDATE_PS_SCRIPT.contains("-ArgumentList '/S'"));
+        assert!(
+            !SILENT_UPDATE_PS_SCRIPT.contains("Stop-Service"),
+            "isolated ProgramData service binary must not be stopped by user-mode silent updater"
+        );
     }
 }

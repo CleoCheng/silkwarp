@@ -27,6 +27,8 @@ import {
   ClipboardPaste,
   CheckSquare,
   FolderUp,
+  ShieldCheck,
+  ExternalLink,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
@@ -34,11 +36,15 @@ import { ActiveSessionTarget, SessionOverlay } from './components/SessionOverlay
 import {
   AudioOutputDevice,
   checkAppUpdate,
+  checkVirtualDisplayDriver,
   ControlPlaneDevice,
   deleteControlPlaneDevice,
   downloadAndInstallUpdate,
   fetchControlPlaneDevices,
+  getHostServiceStatus,
   getRuntimeInfo,
+  installHostService,
+  installOrGuideVirtualDisplayDriver,
   isTauriRuntime,
   launchNativeViewer,
   listAudioOutputDevices,
@@ -52,8 +58,10 @@ import {
   startNativeHost,
   stopLegacyApollo,
   stopNativeHost,
+  uninstallHostService,
   updateControlPlaneDevice,
   UpdateCheckResult,
+  VirtualDisplayDriverInfo,
 } from './lib/bridge';
 
 function normalizeControlPlaneUrl(raw: string): string {
@@ -148,6 +156,21 @@ export default function App() {
   const [hostAudio, setHostAudio] = useState(true);
   const [hostAutoMute, setHostAutoMute] = useState(false);
   const [hostArsEnabled, setHostArsEnabled] = useState(true);
+
+  // Windows system service mode & SudoVDA virtual display driver status
+  const [serviceBusy, setServiceBusy] = useState(false);
+  const [serviceRefreshing, setServiceRefreshing] = useState(false);
+  const [serviceFeedback, setServiceFeedback] = useState<{
+    kind: 'info' | 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const [vdaInfo, setVdaInfo] = useState<VirtualDisplayDriverInfo | null>(null);
+  const [vdaBusy, setVdaBusy] = useState(false);
+  const [vdaRefreshing, setVdaRefreshing] = useState(false);
+  const [vdaFeedback, setVdaFeedback] = useState<{
+    kind: 'info' | 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const [bannerMsg, setBannerMsg] = useState('');
   const [bannerKind, setBannerKind] = useState<'info' | 'ok' | 'err'>('info');
@@ -305,6 +328,223 @@ export default function App() {
     }
   };
 
+  const refreshHostServiceStatus = useCallback(async (showFeedback = false) => {
+    setServiceRefreshing(true);
+    try {
+      const status = await getHostServiceStatus();
+      const refreshed = await getRuntimeInfo().catch(() => null);
+      if (refreshed) {
+        setRuntime({
+          ...refreshed,
+          hostServiceInstalled: status.installed,
+          hostServiceRunning: status.running,
+          hostServiceState: status.state,
+          hostRunning: status.running || refreshed.hostRunning,
+        });
+      } else {
+        setRuntime((prev) =>
+          prev
+            ? {
+                ...prev,
+                hostServiceInstalled: status.installed,
+                hostServiceRunning: status.running,
+                hostServiceState: status.state,
+                hostRunning: status.running
+                  ? true
+                  : prev.hostServiceRunning
+                    ? false
+                    : prev.hostRunning,
+              }
+            : prev
+        );
+      }
+      if (showFeedback) {
+        const text = status.running
+          ? '系统服务 SilkWarpV5HostSvc 正在以 SYSTEM 权限运行（支持锁屏 / UAC 穿透与真 Ctrl+Alt+Del）'
+          : status.installed
+            ? `系统服务已安装，当前状态：${status.state}`
+            : '当前未安装 Windows 系统服务（运行于普通用户态）';
+        setServiceFeedback({ kind: status.running ? 'ok' : 'info', text });
+      }
+    } catch (err) {
+      if (showFeedback) {
+        setServiceFeedback({
+          kind: 'err',
+          text: `查询系统服务状态失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    } finally {
+      setServiceRefreshing(false);
+    }
+  }, []);
+
+  const handleInstallOrSyncHostService = useCallback(
+    async (isSync = false) => {
+      if (!runtime) return;
+      setServiceBusy(true);
+      setServiceFeedback({
+        kind: 'info',
+        text: isSync
+          ? '正在将当前配置安全写入服务配置并同步重启系统服务（如需授权请在 UAC 弹窗点「是」）...'
+          : '正在安装并启用 Windows 系统服务（请在弹出的 Windows UAC 窗口点击「是」）...',
+      });
+      try {
+        const status = await installHostService({
+          bind: hostBind,
+          codec: hostCodec,
+          fps: hostFps,
+          bitrateKbps: hostBitrate,
+          audioEnabled: hostAudio,
+          muteHostOnConnect: hostAutoMute,
+          arsEnabled: hostArsEnabled,
+        });
+        const refreshed = await getRuntimeInfo().catch(() => null);
+        if (refreshed) {
+          setRuntime(refreshed);
+        } else {
+          setRuntime((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  hostRunning: status.running || prev.hostRunning,
+                  hostBind,
+                  hostServiceInstalled: status.installed,
+                  hostServiceRunning: status.running,
+                  hostServiceState: status.state,
+                  session: { ...prev.session, arsEnabled: hostArsEnabled },
+                }
+              : prev
+          );
+        }
+        const okText = status.running
+          ? isSync
+            ? '已将最新凭据、编码/ARS 配置与核心二进制同步至系统服务，SYSTEM 受控内核运行中。'
+            : 'Windows 系统服务已安装并启动（SYSTEM 运行中），现已支持锁屏 / UAC 穿透与真 Ctrl+Alt+Del。'
+          : `系统服务已安装（当前状态：${status.state}），请稍候点击刷新确认运行状态。`;
+        setServiceFeedback({ kind: status.running ? 'ok' : 'info', text: okText });
+        setBannerMsg('');
+        if (status.running) {
+          sendControlPlaneHeartbeat(true).catch(() => {});
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setServiceFeedback({ kind: 'err', text: msg });
+        setBannerMsg('');
+      } finally {
+        setServiceBusy(false);
+      }
+    },
+    [hostArsEnabled, hostAudio, hostAutoMute, hostBind, hostBitrate, hostCodec, hostFps, runtime]
+  );
+
+  const handleUninstallHostService = useCallback(async () => {
+    setServiceBusy(true);
+    setServiceFeedback({
+      kind: 'info',
+      text: '正在卸载 Windows 系统服务并切回用户态受控（请在 UAC 弹窗点击「是」）...',
+    });
+    try {
+      const status = await uninstallHostService();
+      const refreshed = await getRuntimeInfo().catch(() => null);
+      if (refreshed) {
+        setRuntime(refreshed);
+      } else {
+        setRuntime((prev) =>
+          prev
+            ? {
+                ...prev,
+                hostServiceInstalled: status.installed,
+                hostServiceRunning: status.running,
+                hostServiceState: status.state,
+              }
+            : prev
+        );
+      }
+      const okText =
+        '已卸载 Windows 系统服务并清理服务配置，已自动切换回普通用户态受控模式。';
+      setServiceFeedback({ kind: 'ok', text: okText });
+      setBannerMsg('');
+      sendControlPlaneHeartbeat(Boolean(refreshed?.hostRunning ?? true)).catch(() => {});
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setServiceFeedback({ kind: 'err', text: msg });
+      setBannerMsg('');
+    } finally {
+      setServiceBusy(false);
+    }
+  }, []);
+
+  const refreshVirtualDisplayStatus = useCallback(async (showFeedback = false) => {
+    setVdaRefreshing(true);
+    try {
+      const info = await checkVirtualDisplayDriver();
+      setVdaInfo(info);
+      setRuntime((prev) =>
+        prev
+          ? {
+              ...prev,
+              virtualDisplayDriverInstalled: info.installed,
+              virtualDisplayDriverVersion: info.version,
+            }
+          : prev
+      );
+      if (showFeedback) {
+        setVdaFeedback({
+          kind: info.installed ? 'ok' : 'info',
+          text: info.installed
+            ? `复检通过：SudoVDA IddCx 虚拟屏驱动已就绪${info.version ? `（协议 v${info.version}）` : ''}。`
+            : info.localPackageFound
+              ? '仍未检测到已启用的 SudoVDA 驱动，已发现本机驱动包，可点击「一键部署驱动」进行安装。'
+              : '未检测到 SudoVDA 虚拟屏驱动（无头/合盖主机建议点击「一键引导部署」安装签名驱动）。',
+        });
+      }
+    } catch (err) {
+      if (showFeedback) {
+        setVdaFeedback({
+          kind: 'err',
+          text: `检测虚拟屏驱动状态失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    } finally {
+      setVdaRefreshing(false);
+    }
+  }, []);
+
+  const handleInstallOrGuideVda = useCallback(async () => {
+    setVdaBusy(true);
+    setVdaFeedback({ kind: 'info', text: '正在检查 SudoVDA 虚拟屏驱动与部署方式...' });
+    try {
+      const res = await installOrGuideVirtualDisplayDriver();
+      setRuntime((prev) =>
+        prev
+          ? {
+              ...prev,
+              virtualDisplayDriverInstalled: res.installed,
+              virtualDisplayDriverVersion: res.version,
+            }
+          : prev
+      );
+      setVdaInfo((prev) => ({
+        installed: res.installed,
+        version: res.version,
+        localPackageFound: prev?.localPackageFound ?? false,
+        localPackagePath: prev?.localPackagePath ?? '',
+        guideUrl: res.guideUrl || prev?.guideUrl || '',
+      }));
+      setVdaFeedback({
+        kind: res.installed ? 'ok' : 'info',
+        text: res.message,
+      });
+      setBannerMsg('');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setVdaFeedback({ kind: 'err', text: msg });
+      setBannerMsg('');
+    } finally {
+      setVdaBusy(false);
+    }
+  }, []);
+
   const refreshAudioDevices = useCallback(async (showFeedback = false) => {
     setAudioDevicesLoading(true);
     try {
@@ -420,6 +660,14 @@ export default function App() {
     refreshAudioDevices(false);
   }, [refreshAudioDevices, runUpdateCheck]);
 
+  // Refresh detailed virtual display driver & Windows service status on entering host tab
+  useEffect(() => {
+    if (tab === 'host' && runtime?.os === 'windows') {
+      refreshVirtualDisplayStatus(false);
+      refreshHostServiceStatus(false);
+    }
+  }, [tab, runtime?.os, refreshVirtualDisplayStatus, refreshHostServiceStatus]);
+
   // Periodically check custom domestic update mirror every 5 minutes for fast zero-intervention auto-update
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -463,7 +711,11 @@ export default function App() {
       setLoginPass('');
       setGuestMode(false);
       setBannerKind('ok');
-      setBannerMsg(`已登录 ${sess.displayName} · 本机受控已自动就绪 · 接入 ${sess.relayEndpoints.length} 个公网中继节点`);
+      setBannerMsg(
+        updatedInfo.hostServiceRunning
+          ? `已登录 ${sess.displayName} · 接入 ${sess.relayEndpoints.length} 个公网中继节点（系统服务运行中：修改登录账号或更新版本后，点「本机受控」页“同步当前配置到服务”即可同步最新凭据与核心二进制）`
+          : `已登录 ${sess.displayName} · 本机受控已自动就绪 · 接入 ${sess.relayEndpoints.length} 个公网中继节点`
+      );
       refreshAudioDevices(false);
       runUpdateCheck(sess.apiUrl, true);
     } catch (err) {
@@ -676,16 +928,25 @@ export default function App() {
 
   const handleToggleHost = useCallback(async () => {
     if (!runtime) return;
+    if (runtime.hostServiceRunning) {
+      await handleInstallOrSyncHostService(true);
+      return;
+    }
     if (runtime.hostRunning) {
-      const msg = await stopNativeHost();
-      setRuntime((prev) => (prev ? { ...prev, hostRunning: false } : prev));
-      setBannerKind('info');
-      setBannerMsg(msg);
-      sendControlPlaneHeartbeat(false).catch(() => {});
+      try {
+        const msg = await stopNativeHost();
+        setRuntime((prev) => (prev ? { ...prev, hostRunning: false } : prev));
+        setBannerKind('info');
+        setBannerMsg(msg);
+        sendControlPlaneHeartbeat(false).catch(() => {});
+      } catch (err) {
+        setBannerKind('err');
+        setBannerMsg(err instanceof Error ? err.message : String(err));
+      }
     } else {
       await startHostWithCurrentConfig();
     }
-  }, [runtime, startHostWithCurrentConfig]);
+  }, [handleInstallOrSyncHostService, runtime, startHostWithCurrentConfig]);
 
   const openDeviceContextMenu = useCallback(
     (x: number, y: number, dev: ControlPlaneDevice) => {
@@ -901,8 +1162,18 @@ export default function App() {
           },
           {
             id: 'ws-toggle-host',
-            label: runtime?.hostRunning ? '停止本机受控内核' : '启动本机受控内核',
-            icon: runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />,
+            label: runtime?.hostServiceRunning
+              ? '同步当前配置到系统服务'
+              : runtime?.hostRunning
+                ? '停止本机受控内核'
+                : '启动本机受控内核',
+            icon: runtime?.hostServiceRunning ? (
+              <RefreshCw size={14} />
+            ) : runtime?.hostRunning ? (
+              <Square size={14} />
+            ) : (
+              <Play size={14} />
+            ),
             onSelect: () => handleToggleHost(),
           },
           { id: 'ws-sep', divider: true }
@@ -939,6 +1210,7 @@ export default function App() {
     refreshDevices,
     runUpdateCheck,
     runtime?.hostRunning,
+    runtime?.hostServiceRunning,
     runtime?.session?.apiUrl,
     runtime?.suggestedApiUrl,
     tab,
@@ -1031,7 +1303,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.17'}
+                v{runtime?.appVersion || '5.0.0-beta.18'}
               </span>
               <button
                 type="button"
@@ -1062,6 +1334,11 @@ export default function App() {
           </div>
           {updateStatus && (
             <div style={{ marginTop: 8, fontSize: 11.5, color: '#7dd3fc' }}>{updateStatus}</div>
+          )}
+          {runtime?.hostServiceRunning && (
+            <div style={{ marginTop: 8, fontSize: 11.5, color: '#7dd3fc', lineHeight: 1.45 }}>
+              系统服务（SilkWarpV5HostSvc）正在后台运行；登录或切换账号后，请在「本机受控」页点击「同步当前配置到服务」更新服务凭据。
+            </div>
           )}
         </div>
         {ctxMenu && (
@@ -1139,7 +1416,11 @@ export default function App() {
               <span className="sw-status-label">本机受控</span>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <span className={`sw-dot ${runtime?.hostRunning ? 'ok' : 'off'}`} />
-                {runtime?.hostRunning ? '运行中' : '未启动'}
+                {runtime?.hostServiceRunning
+                  ? '运行中 · 系统服务'
+                  : runtime?.hostRunning
+                    ? '运行中'
+                    : '未启动'}
               </span>
             </div>
           </div>
@@ -1148,7 +1429,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.17'}
+                v{runtime?.appVersion || '5.0.0-beta.18'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1403,7 +1684,12 @@ export default function App() {
             <div className="sw-session-tips" aria-label="远控会话操作提示">
               <span className="sw-tip-item">
                 <FolderUp size={13} color="#38bdf8" />
-                支持拖入文件直传至远端桌面
+                拖入文件或文件夹自动打包直传桌面
+              </span>
+              <span className="sw-tip-item">
+                <Download size={13} color="#38bdf8" />
+                <kbd className="sw-kbd">Ctrl+Alt+Shift+V</kbd>
+                或悬浮条拉取远端剪贴板文件至下载目录
               </span>
               <span className="sw-tip-item">
                 <Monitor size={13} color="#38bdf8" />
@@ -1663,21 +1949,30 @@ export default function App() {
                 </p>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                {runtime?.hostRunning && (
-                  <button
-                    type="button"
-                    className={`sw-btn-ghost ${hostArsEnabled !== (sess?.arsEnabled !== false) ? 'active-chip' : ''}`}
-                    title="将当前编码、音频与 ARS 配置应用并平滑重启受控内核"
-                    onClick={startHostWithCurrentConfig}
-                  >
-                    <RefreshCw size={14} />
-                    应用并重启受控
-                  </button>
+                {runtime?.hostServiceRunning ? (
+                  <span className="sw-badge online" style={{ padding: '6px 12px', fontSize: 12 }}>
+                    <span className="sw-dot ok" />
+                    SYSTEM 服务托管中
+                  </span>
+                ) : (
+                  <>
+                    {runtime?.hostRunning && (
+                      <button
+                        type="button"
+                        className={`sw-btn-ghost ${hostArsEnabled !== (sess?.arsEnabled !== false) ? 'active-chip' : ''}`}
+                        title="将当前编码、音频与 ARS 配置应用并平滑重启受控内核"
+                        onClick={startHostWithCurrentConfig}
+                      >
+                        <RefreshCw size={14} />
+                        应用并重启受控
+                      </button>
+                    )}
+                    <button type="button" className="sw-btn-primary" onClick={handleToggleHost}>
+                      {runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />}
+                      {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
+                    </button>
+                  </>
                 )}
-                <button type="button" className="sw-btn-primary" onClick={handleToggleHost}>
-                  {runtime?.hostRunning ? <Square size={14} /> : <Play size={14} />}
-                  {runtime?.hostRunning ? '停止本机受控' : '启动本机受控'}
-                </button>
               </div>
             </header>
 
@@ -1708,6 +2003,138 @@ export default function App() {
             )}
 
             {runtime?.os === 'windows' && (
+              <section
+                className={`sw-service-card ${runtime.hostServiceRunning ? 'active' : ''}`}
+                aria-label="Windows 系统服务模式"
+              >
+                <div className="sw-service-row">
+                  <div className="sw-service-meta">
+                    <div className="sw-service-title">
+                      <ShieldCheck
+                        size={16}
+                        color={runtime.hostServiceRunning ? '#10b981' : '#38bdf8'}
+                      />
+                      <span>Windows 系统服务模式</span>
+                      <span
+                        className={`sw-badge ${
+                          runtime.hostServiceRunning
+                            ? 'online'
+                            : runtime.hostServiceInstalled
+                              ? 'warn'
+                              : ''
+                        }`}
+                      >
+                        <span
+                          className={`sw-dot ${
+                            runtime.hostServiceRunning
+                              ? 'ok'
+                              : runtime.hostServiceInstalled
+                                ? 'warn'
+                                : 'off'
+                          }`}
+                        />
+                        {runtime.hostServiceRunning
+                          ? 'SYSTEM 运行中'
+                          : runtime.hostServiceState === 'start_pending'
+                            ? '正在启动'
+                            : runtime.hostServiceState === 'stop_pending'
+                              ? '正在停止'
+                              : runtime.hostServiceInstalled
+                                ? '已停止'
+                                : '未安装'}
+                      </span>
+                    </div>
+                    <div className="sw-service-desc">
+                      {runtime.hostServiceRunning
+                        ? 'LocalSystem 服务（SilkWarpV5HostSvc）后台托管 — 支持锁屏、UAC 穿透与真 Ctrl+Alt+Del；内核与密钥隔离于 ProgramData 受保护目录，静默更新无阻。'
+                        : runtime.hostServiceInstalled
+                          ? '系统服务已注册但当前未运行：可点击启用恢复锁屏与 UAC 穿透，或卸载并切换回普通用户态受控。'
+                          : '无人值守推荐：以 SYSTEM 系统服务托管受控内核，支持锁屏与 UAC 弹窗穿透、真 Ctrl+Alt+Del 及开机未登录即可远控（需一次 UAC 授权）。'}
+                    </div>
+                    {runtime.hostServiceRunning && (
+                      <div className="sw-service-sync-tip">
+                        修改登录账号或更新版本后，点击「同步当前配置到服务」即可同步最新凭据与核心二进制。
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="sw-service-actions">
+                    {runtime.hostServiceRunning ? (
+                      <>
+                        <button
+                          type="button"
+                          className={`sw-btn-ghost ${hostArsEnabled !== (sess?.arsEnabled !== false) ? 'active-chip' : ''}`}
+                          disabled={serviceBusy}
+                          onClick={() => handleInstallOrSyncHostService(true)}
+                        >
+                          <RefreshCw size={13} className={serviceBusy ? 'sw-spin' : ''} />
+                          同步当前配置到服务
+                        </button>
+                        <button
+                          type="button"
+                          className="sw-btn-ghost"
+                          disabled={serviceBusy}
+                          style={{ color: '#fca5a5', borderColor: 'rgba(239, 68, 68, 0.34)' }}
+                          onClick={handleUninstallHostService}
+                        >
+                          <Trash2 size={13} />
+                          {serviceBusy ? '处理中...' : '卸载并切回用户态'}
+                        </button>
+                      </>
+                    ) : runtime.hostServiceInstalled ? (
+                      <>
+                        <button
+                          type="button"
+                          className="sw-btn-primary"
+                          disabled={serviceBusy}
+                          onClick={() => handleInstallOrSyncHostService(false)}
+                        >
+                          <ShieldCheck size={14} />
+                          {serviceBusy ? '正在启动服务...' : '启用系统服务'}
+                        </button>
+                        <button
+                          type="button"
+                          className="sw-btn-ghost"
+                          disabled={serviceBusy}
+                          onClick={handleUninstallHostService}
+                        >
+                          <Trash2 size={13} />
+                          卸载并切回用户态
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="sw-btn-primary"
+                        disabled={serviceBusy}
+                        onClick={() => handleInstallOrSyncHostService(false)}
+                      >
+                        <ShieldCheck size={14} />
+                        {serviceBusy ? '正在安装启用...' : '启用系统服务模式（推荐无人值守）'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="sw-icon-btn sw-icon-btn-sm"
+                      title="刷新 Windows 系统服务状态"
+                      aria-label="刷新系统服务状态"
+                      disabled={serviceBusy || serviceRefreshing}
+                      onClick={() => refreshHostServiceStatus(true)}
+                    >
+                      <RefreshCw size={13} className={serviceRefreshing ? 'sw-spin' : ''} />
+                    </button>
+                  </div>
+                </div>
+
+                {serviceFeedback && (
+                  <div className={`sw-inline-note ${serviceFeedback.kind}`}>
+                    {serviceFeedback.text}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {runtime?.os === 'windows' && !runtime.hostServiceRunning && (
               <div
                 className="sw-quick-bar"
                 style={{
@@ -1742,6 +2169,70 @@ export default function App() {
                 )}
               </div>
             )}
+
+            {runtime?.os === 'windows' && (() => {
+              const vdaReady = Boolean(vdaInfo?.installed ?? runtime.virtualDisplayDriverInstalled);
+              const vdaVer = vdaInfo?.version || runtime.virtualDisplayDriverVersion || '';
+              return (
+                <section
+                  className={`sw-vda-bar ${vdaReady ? 'ready' : ''}`}
+                  aria-label="无头虚拟屏驱动状态"
+                >
+                  <div className="sw-service-row">
+                    <div className="sw-service-meta">
+                      <div className="sw-service-title" style={{ fontSize: 13 }}>
+                        <Monitor size={15} color={vdaReady ? '#10b981' : '#f59e0b'} />
+                        <span>无头虚拟屏驱动（SudoVDA IddCx）</span>
+                        <span className={`sw-badge ${vdaReady ? 'online' : 'warn'}`}>
+                          <span className={`sw-dot ${vdaReady ? 'ok' : 'warn'}`} />
+                          {vdaReady ? `已就绪${vdaVer ? ` v${vdaVer}` : ''}` : '未安装'}
+                        </span>
+                      </div>
+                      <div className="sw-service-desc">
+                        {vdaReady
+                          ? '无显示器、拔掉 HDMI 或合盖息屏时，远控会话将自动按需拉起硬件加速虚拟屏，断开即卸载不留幽灵屏。'
+                          : vdaInfo?.localPackageFound
+                            ? '未安装（无头电脑建议安装）— 已检测到本机 SudoVDA 驱动包，可一键注册部署。'
+                            : '未安装（无头电脑建议安装）— 无显示器或合盖主机建议安装签名版 SudoVDA 驱动，避免无屏黑屏。'}
+                      </div>
+                    </div>
+
+                    <div className="sw-service-actions">
+                      {!vdaReady && (
+                        <button
+                          type="button"
+                          className="sw-btn-primary"
+                          disabled={vdaBusy}
+                          style={{ padding: '7px 12px', fontSize: 12.5 }}
+                          onClick={handleInstallOrGuideVda}
+                        >
+                          <ExternalLink size={13} />
+                          {vdaBusy
+                            ? '正在处理...'
+                            : vdaInfo?.localPackageFound
+                              ? '一键部署驱动'
+                              : '一键引导部署'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="sw-btn-ghost"
+                        disabled={vdaBusy || vdaRefreshing}
+                        style={{ padding: '7px 11px', fontSize: 12.5 }}
+                        onClick={() => refreshVirtualDisplayStatus(true)}
+                      >
+                        <RefreshCw size={13} className={vdaRefreshing ? 'sw-spin' : ''} />
+                        复检状态
+                      </button>
+                    </div>
+                  </div>
+
+                  {vdaFeedback && (
+                    <div className={`sw-inline-note ${vdaFeedback.kind}`}>{vdaFeedback.text}</div>
+                  )}
+                </section>
+              );
+            })()}
 
             {runtime?.legacyApolloRunning && (
               <div
@@ -1842,7 +2333,9 @@ export default function App() {
                         持续弱网（&lt;1.6 Mbps）自动硬件降档 75% / 50% 分辨率保帧率，网络恢复后无感升回原生，鼠标像素精准不变。
                         {runtime?.hostRunning && hostArsEnabled !== (sess?.arsEnabled !== false) && (
                           <span style={{ color: '#fbbf24', marginLeft: 6 }}>
-                            （已变更，点击上方「应用并重启受控」立即生效）
+                            （已变更，点击上方「
+                            {runtime.hostServiceRunning ? '同步当前配置到服务' : '应用并重启受控'}
+                            」立即生效）
                           </span>
                         )}
                       </span>

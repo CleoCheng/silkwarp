@@ -51,7 +51,7 @@ mod win_impl {
                 },
                 Input::KeyboardAndMouse::{
                     GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F1, VK_F2, VK_F3,
-                    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_MENU, VK_RETURN,
+                    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_MENU, VK_RETURN, VK_SHIFT,
                 },
                 Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
                 WindowsAndMessaging::{
@@ -242,6 +242,7 @@ mod win_impl {
                 let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
                     || msg == WM_SYSKEYDOWN
                     || msg == WM_SYSKEYUP;
+                let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
 
                 // Alt+Enter -> Borderless Fullscreen toggle (suppress beep on both down & up!)
                 if alt_down && vk == VK_RETURN.0 {
@@ -254,6 +255,15 @@ mod win_impl {
                 // In-screen Ctrl+Alt+* local anti-intercept shortcuts (work reliably even in fullscreen!)
                 if ctrl_down && alt_down {
                     let handled = match vk {
+                        0x56 if shift_down => {
+                            // Ctrl+Alt+Shift+V: Pull remote clipboard files/folders to local Downloads\SilkWarp
+                            if down {
+                                emit_event(ViewerEvent::RemoteAction(
+                                    RemoteSystemAction::PullClipboardFiles,
+                                ));
+                            }
+                            true
+                        }
                         0x46 => {
                             // Ctrl+Alt+F: Toggle Fullscreen
                             if down {

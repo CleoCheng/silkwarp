@@ -14,11 +14,58 @@ use crate::ProtoError;
 pub const FILE_CHUNK_SIZE: u16 = 1024;
 /// Hard safety ceiling (512 MiB) per drag-and-drop file transfer to guard disk & memory.
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 512 * 1024 * 1024;
+/// High-bit namespace separator for full-duplex bidirectional file transfer IDs:
+/// - `Client -> Host`: bit 31 = `0` (`0x0000_0001..=0x7FFF_FFFF`)
+/// - `Host -> Client`: bit 31 = `1` (`0x8000_0001..=0xFFFF_FFFF`)
+/// - `0x8000_0000` (`TRANSFER_ID_HOST_BIT`) is reserved for host-side non-transfer status acks
+///   (such as `NoClipboardFiles` or `RejectTooLarge`).
+pub const TRANSFER_ID_HOST_BIT: u32 = 0x8000_0000;
 
 const TAG_OFFER: u8 = 1;
 const TAG_CHUNK: u8 = 2;
 const TAG_ACK: u8 = 3;
 const TAG_CANCEL: u8 = 4;
+
+/// Direction of a `PacketKind::FileTransfer` stream, encoded in bit 31 of `transfer_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferDirection {
+    ClientToHost,
+    HostToClient,
+}
+
+impl TransferDirection {
+    #[inline]
+    pub const fn is_host_originated(transfer_id: u32) -> bool {
+        (transfer_id & TRANSFER_ID_HOST_BIT) != 0
+    }
+
+    #[inline]
+    pub const fn from_transfer_id(transfer_id: u32) -> Self {
+        if Self::is_host_originated(transfer_id) {
+            Self::HostToClient
+        } else {
+            Self::ClientToHost
+        }
+    }
+
+    /// Tags a local sequence number into this direction's non-zero transfer ID namespace
+    /// (guaranteeing `0` and `TRANSFER_ID_HOST_BIT` are never emitted as active transfer IDs).
+    #[inline]
+    pub const fn tag_transfer_id(self, seq: u32) -> u32 {
+        let masked = seq & !TRANSFER_ID_HOST_BIT;
+        let non_zero = if masked == 0 { 1 } else { masked };
+        match self {
+            Self::ClientToHost => non_zero,
+            Self::HostToClient => non_zero | TRANSFER_ID_HOST_BIT,
+        }
+    }
+}
+
+/// Returns `true` if `transfer_id` belongs to the `Host -> Client` namespace (bit 31 set).
+#[inline]
+pub const fn is_host_originated(transfer_id: u32) -> bool {
+    TransferDirection::is_host_originated(transfer_id)
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +77,8 @@ pub enum FileTransferStatus {
     RejectHashMismatch = 5,
     RejectIoError = 6,
     Cancelled = 7,
+    /// Host replied to `PullClipboardFiles` indicating no files/folders are on the remote clipboard.
+    NoClipboardFiles = 8,
 }
 
 impl FileTransferStatus {
@@ -42,6 +91,7 @@ impl FileTransferStatus {
             5 => Ok(Self::RejectHashMismatch),
             6 => Ok(Self::RejectIoError),
             7 => Ok(Self::Cancelled),
+            8 => Ok(Self::NoClipboardFiles),
             _ => Err(ProtoError::Corrupted("invalid file transfer status")),
         }
     }
@@ -371,5 +421,61 @@ mod tests {
         let cancel = FileTransferPacket::Cancel { transfer_id: 42 };
         cancel.encode(&mut buf);
         assert_eq!(FileTransferPacket::decode(&buf).unwrap(), cancel);
+    }
+
+    #[test]
+    fn transfer_direction_isolates_duplex_namespaces_and_round_trips_no_clipboard_files() {
+        assert_eq!(TRANSFER_ID_HOST_BIT, 0x8000_0000);
+        assert_eq!(
+            TransferDirection::ClientToHost.tag_transfer_id(0),
+            0x0000_0001
+        );
+        assert_eq!(
+            TransferDirection::ClientToHost.tag_transfer_id(42),
+            0x0000_002A
+        );
+        assert_eq!(
+            TransferDirection::ClientToHost.tag_transfer_id(0x8000_0005),
+            0x0000_0005
+        );
+        assert_eq!(
+            TransferDirection::HostToClient.tag_transfer_id(0),
+            0x8000_0001
+        );
+        assert_eq!(
+            TransferDirection::HostToClient.tag_transfer_id(42),
+            0x8000_002A
+        );
+        assert_eq!(
+            TransferDirection::HostToClient.tag_transfer_id(u32::MAX),
+            u32::MAX
+        );
+
+        assert!(!is_host_originated(1));
+        assert!(!is_host_originated(0x7FFF_FFFF));
+        assert!(is_host_originated(TRANSFER_ID_HOST_BIT));
+        assert!(is_host_originated(0x8000_0001));
+        assert_eq!(
+            TransferDirection::from_transfer_id(7),
+            TransferDirection::ClientToHost
+        );
+        assert_eq!(
+            TransferDirection::from_transfer_id(0x8000_0007),
+            TransferDirection::HostToClient
+        );
+
+        let mut buf = Vec::new();
+        let empty_clip_ack = FileTransferPacket::Ack {
+            transfer_id: TRANSFER_ID_HOST_BIT,
+            next_expected_chunk: 0,
+            status: FileTransferStatus::NoClipboardFiles,
+        };
+        empty_clip_ack.encode(&mut buf);
+        assert_eq!(FileTransferPacket::decode(&buf).unwrap(), empty_clip_ack);
+        assert_eq!(
+            FileTransferStatus::from_u8(8),
+            Ok(FileTransferStatus::NoClipboardFiles)
+        );
+        assert!(FileTransferStatus::from_u8(9).is_err());
     }
 }

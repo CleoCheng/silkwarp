@@ -9,10 +9,13 @@
 //!   - Multi-Platform Control: Multi-monitor live switch, Android/HarmonyOS multi-touch translation, bidirectional clipboard, remote system actions
 
 mod file_receiver;
+mod service;
 
 use anyhow::Result;
 use clap::Parser;
+use file_receiver::HostFileTransferCmd;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -78,7 +81,30 @@ struct Args {
     /// Exit after serving one client session
     #[arg(long, default_value_t = false)]
     oneshot: bool,
+    /// Run as Windows SCM Session 0 supervisor (invoked only by Windows SCM)
+    #[arg(long, default_value_t = false)]
+    service_run: bool,
+    /// Run as active-console-session SYSTEM worker (spawned by the Session 0 supervisor)
+    #[arg(long, default_value_t = false)]
+    service_worker: bool,
+    /// Path to ACL-protected service-config.json (default %ProgramData%\SilkWarpV5\service-config.json)
+    #[arg(long)]
+    service_config: Option<PathBuf>,
+    /// User-private staging config path to import & delete during --install-service
+    #[arg(long)]
+    import_config: Option<PathBuf>,
+    /// Install or update SilkWarpV5HostSvc Windows service (Administrator required)
+    #[arg(long, default_value_t = false)]
+    install_service: bool,
+    /// Stop and uninstall SilkWarpV5HostSvc Windows service (Administrator required)
+    #[arg(long, default_value_t = false)]
+    uninstall_service: bool,
+    /// Query SilkWarpV5HostSvc status as single-line JSON (unprivileged read-only, always exits 0)
+    #[arg(long, default_value_t = false)]
+    service_status: bool,
 }
+
+static SERVICE_WORKER_MODE: AtomicBool = AtomicBool::new(false);
 
 enum HostControlMsg {
     Feedback(FeedbackReport),
@@ -184,6 +210,15 @@ fn is_foreground_window_elevated() -> bool {
 
 #[cfg(windows)]
 fn current_input_status_tag() -> Option<String> {
+    if SERVICE_WORKER_MODE.load(Ordering::Relaxed) {
+        if sw_capture_win::desktop::current_input_desktop_name()
+            .as_deref()
+            .is_some_and(sw_capture_win::desktop::is_secure_desktop_name)
+        {
+            return Some(" [svc-uac]".to_string());
+        }
+        return Some(" [svc]".to_string());
+    }
     let host_elev = HOST_ELEVATED_CACHE.load(Ordering::Relaxed);
     if !host_elev && is_foreground_window_elevated() {
         return Some(" [UIPI]".to_string());
@@ -220,6 +255,28 @@ fn decorate_displays_with_input_status(displays: &mut [DisplayInfo]) {
 }
 
 #[cfg(windows)]
+thread_local! {
+    static LAST_INPUT_DESKTOP_SYNC: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(windows)]
+fn sync_input_desktop_for_service_thread(force: bool) {
+    if !SERVICE_WORKER_MODE.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = Instant::now();
+    let due = force
+        || LAST_INPUT_DESKTOP_SYNC.with(|cell| {
+            cell.get()
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(100))
+        });
+    if due {
+        LAST_INPUT_DESKTOP_SYNC.with(|cell| cell.set(Some(now)));
+        let _ = sw_capture_win::desktop::sync_thread_to_input_desktop();
+    }
+}
+
+#[cfg(windows)]
 fn inject_win_input(ev: InputEvent) {
     use windows::Win32::{
         Foundation::{GetLastError, POINT},
@@ -238,6 +295,7 @@ fn inject_win_input(ev: InputEvent) {
             },
         },
     };
+    sync_input_desktop_for_service_thread(false);
     INPUT_ACTIVITY_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut target_pixel: Option<(i32, i32)> = None;
     let input = match ev {
@@ -384,7 +442,12 @@ fn inject_win_input(ev: InputEvent) {
         }
     };
     unsafe {
-        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        let mut sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent == 0 && SERVICE_WORKER_MODE.load(Ordering::Relaxed) {
+            // Immediate unthrottled input-desktop re-sync & single retry on UAC/LockScreen switch.
+            sync_input_desktop_for_service_thread(true);
+            sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
         if sent == 0 {
             let err = GetLastError().0;
             INPUT_LAST_ERR.store(err, Ordering::Relaxed);
@@ -461,7 +524,20 @@ fn execute_system_action(action: RemoteSystemAction, host_muted: &mut bool) {
             *host_muted = !*host_muted;
             let _ = set_host_master_mute(*host_muted);
         }
-        RemoteSystemAction::CtrlAltDel | RemoteSystemAction::SwitchNextMonitor => {}
+        RemoteSystemAction::CtrlAltDel => {
+            if SERVICE_WORKER_MODE.load(Ordering::Relaxed) {
+                let ok = service::send_sas_as_service();
+                tracing::info!(
+                    ok,
+                    "Dispatched dynamic sas.dll SendSAS(FALSE) for Ctrl+Alt+Del"
+                );
+            } else {
+                tracing::info!(
+                    "Ctrl+Alt+Del (SendSAS) requires SilkWarpV5HostSvc Windows service mode; skipping safely in user mode"
+                );
+            }
+        }
+        RemoteSystemAction::SwitchNextMonitor | RemoteSystemAction::PullClipboardFiles => {}
     }
 }
 
@@ -671,22 +747,123 @@ fn should_trigger_ars_switch(
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn init_tracing(service_worker: bool) {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    if service_worker {
+        let log_path = service::default_service_logs_dir().join("sw-host-service.log");
+        if let Ok(file) = service::open_protected_log_file_truncate(&log_path) {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+            return;
+        }
+    }
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .try_init();
+}
+
+fn build_fallback_service_config(args: &Args) -> service::ServiceHostConfig {
+    let secret = if args.secret.trim().is_empty() {
+        std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
+    } else {
+        args.secret.clone()
+    };
+    service::ServiceHostConfig {
+        schema_version: 1,
+        bind: args.bind.to_string(),
+        codec: args.codec.clone(),
+        fps: args.fps,
+        bitrate_kbps: args.bitrate_kbps,
+        monitor: args.monitor,
+        audio_enabled: !args.no_audio,
+        mute_host_on_connect: args.mute_host,
+        ars_enabled: !args.no_ars,
+        relay_endpoints: args.relay.clone(),
+        host_id: args.host_id.clone(),
+        network_secret: secret,
+    }
+}
+
+fn apply_service_config_to_args(args: &mut Args, cfg: &service::ServiceHostConfig) -> Result<()> {
+    args.bind = cfg.bind.parse()?;
+    args.codec = cfg.codec.clone();
+    args.fps = cfg.fps;
+    args.bitrate_kbps = cfg.bitrate_kbps;
+    args.monitor = cfg.monitor;
+    args.no_audio = !cfg.audio_enabled;
+    args.mute_host = cfg.mute_host_on_connect;
+    args.no_ars = !cfg.ars_enabled;
+    args.relay = cfg.relay_endpoints.clone();
+    args.host_id = cfg.host_id.clone();
+    args.secret = cfg.network_secret.clone();
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let mut args = Args::parse();
+    let svc_cfg_path = args
+        .service_config
+        .clone()
+        .unwrap_or_else(service::default_service_config_path);
+
+    if args.service_status {
+        let report = service::query_service_status(&svc_cfg_path);
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    if args.install_service {
+        let fallback_cfg = build_fallback_service_config(&args);
+        return service::install_or_update_service(
+            &svc_cfg_path,
+            args.import_config.as_deref(),
+            &fallback_cfg,
+        );
+    }
+    if args.uninstall_service {
+        return service::uninstall_service(&svc_cfg_path);
+    }
+    if args.service_run {
+        return service::run_service_dispatcher(svc_cfg_path);
+    }
+
     #[cfg(windows)]
     let _timer_guard = {
         HOST_ELEVATED_CACHE.store(is_current_process_elevated(), Ordering::Relaxed);
         HighResTimerGuard::acquire()
     };
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    init_tracing(args.service_worker);
 
-    let args = Args::parse();
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    let _svc_mutex_guard: Option<service::ServiceMutexGuard> = if args.service_worker {
+        SERVICE_WORKER_MODE.store(true, Ordering::Relaxed);
+        let cfg = service::load_service_config(&svc_cfg_path)?;
+        tracing::info!(config = ?cfg, path = %svc_cfg_path.display(), "Loaded ACL-protected Windows service host config");
+        apply_service_config_to_args(&mut args, &cfg)?;
+        let guard = service::acquire_service_worker_mutex()?;
+        service::spawn_worker_stop_listener(worker_stop.clone());
+        Some(guard)
+    } else {
+        if !args.oneshot && service::is_service_worker_mutex_active() {
+            tracing::info!(
+                "SilkWarpV5HostSvc system service worker is already active; exiting user-mode sw-host cleanly to avoid conflict"
+            );
+            return Ok(());
+        }
+        None
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(run_host_runtime(args, worker_stop))
+}
+
+async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()> {
     let codec = match args.codec.to_ascii_lowercase().as_str() {
         "h264" | "avc" => VideoCodec::H264,
         _ => VideoCodec::Hevc,
@@ -716,13 +893,32 @@ async fn main() -> Result<()> {
         codec
     };
 
-    let socket = match bind_udp_socket(args.bind).await {
-        Ok(s) => s,
-        Err(err) if !args.relay.is_empty() => {
+    // In `--service-worker` mode, retry preferred UDP port up to 5 x 300ms in case user-mode sw-host is exiting.
+    let bind_attempts = if args.service_worker { 5 } else { 1 };
+    let mut socket_opt = None;
+    let mut last_bind_err = None;
+    for attempt in 0..bind_attempts {
+        match bind_udp_socket(args.bind).await {
+            Ok(s) => {
+                socket_opt = Some(s);
+                break;
+            }
+            Err(err) => {
+                last_bind_err = Some(err);
+                if attempt + 1 < bind_attempts {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+    }
+    let socket = match socket_opt {
+        Some(s) => s,
+        None if !args.relay.is_empty() => {
+            let err = last_bind_err.unwrap();
             tracing::warn!(bind = %args.bind, %err, "Preferred UDP bind port busy; falling back to ephemeral port for public sw-relay");
             bind_udp_socket("0.0.0.0:0".parse()?).await?
         }
-        Err(err) => return Err(err),
+        None => return Err(last_bind_err.unwrap()),
     };
     let mut resolved_relays: Vec<SocketAddr> = Vec::new();
     for attempt in 0..5 {
@@ -766,13 +962,17 @@ async fn main() -> Result<()> {
     );
 
     loop {
+        if worker_stop.load(Ordering::Relaxed) {
+            tracing::info!("Service stop requested while idle; exiting worker cleanly");
+            break;
+        }
         // Refresh capture dimensions while idle if display topology / UU 超级屏 changed before client dial
         capture.refresh_for_new_session(args.monitor);
         let (cur_w, cur_h) = capture.dimensions();
         width = cur_w;
         height = cur_h;
 
-        let session = match accept_client_with_relay(
+        let accept_fut = accept_client_with_relay(
             socket.clone(),
             relay_cfg.as_ref(),
             codec,
@@ -780,14 +980,27 @@ async fn main() -> Result<()> {
             height as u16,
             args.fps,
             args.bitrate_kbps,
-        )
-        .await
-        {
-            Ok(s) => Arc::new(s),
-            Err(err) => {
-                tracing::warn!(%err, "Transient accept error; retrying accept loop");
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                continue;
+        );
+        let stop_watch = async {
+            loop {
+                if worker_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let session = tokio::select! {
+            _ = stop_watch => {
+                tracing::info!("Service stop requested during accept wait; exiting worker cleanly");
+                break;
+            }
+            res = accept_fut => match res {
+                Ok(s) => Arc::new(s),
+                Err(err) => {
+                    tracing::warn!(%err, "Transient accept error; retrying accept loop");
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    continue;
+                }
             }
         };
 
@@ -936,12 +1149,21 @@ async fn main() -> Result<()> {
         let mut active_ars_scale = ResolutionScale::Full;
         let mut last_ars_switch_at: Option<Instant> = None;
 
-        let (ft_tx, ft_rx) = mpsc::channel::<FileTransferPacket>(256);
-        let ft_task = tokio::spawn(file_receiver::run_file_receiver_task(ft_rx, session.clone()));
+        let shared_rtt_ms = Arc::new(AtomicU32::new(20));
+        let shared_video_congested = Arc::new(AtomicBool::new(false));
+        let (ft_tx, ft_rx) = mpsc::channel::<HostFileTransferCmd>(256);
+        let ft_task = tokio::spawn(file_receiver::run_host_file_transfer_task(
+            ft_rx,
+            session.clone(),
+            args.service_worker,
+            shared_rtt_ms.clone(),
+            shared_video_congested.clone(),
+        ));
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
         let rx_session = session.clone();
         let rx_no_input_inject = args.no_input_inject;
+        let rx_ft_tx = ft_tx.clone();
         let rx_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
@@ -997,7 +1219,7 @@ async fn main() -> Result<()> {
                         PacketKind::FileTransfer => {
                             // Non-blocking try_send isolates disk I/O completely from the <0.1ms input/NACK hot path!
                             if let Ok(fp) = FileTransferPacket::decode(&body) {
-                                let _ = ft_tx.try_send(fp);
+                                let _ = rx_ft_tx.try_send(HostFileTransferCmd::IncomingPacket(fp));
                             }
                         }
                         PacketKind::Ping => {
@@ -1041,6 +1263,9 @@ async fn main() -> Result<()> {
         let local_port = socket.local_addr().map(|a| a.port()).unwrap_or(19850);
 
         while !disconnect {
+            if worker_stop.load(Ordering::Relaxed) {
+                break;
+            }
             #[cfg(windows)]
             if last_display_keepawake.elapsed() >= Duration::from_secs(20) {
                 last_display_keepawake = Instant::now();
@@ -1101,6 +1326,12 @@ async fn main() -> Result<()> {
                 match msg {
                     HostControlMsg::Feedback(fb) => {
                         let decision = abr.on_feedback(&fb);
+                        shared_rtt_ms.store((fb.rtt_us / 1000).max(4), Ordering::Relaxed);
+                        shared_video_congested.store(
+                            decision.state == CongestionState::Overusing
+                                || (fb.rx_bitrate_kbps > 0 && fb.rx_bitrate_kbps < 2_500),
+                            Ordering::Relaxed,
+                        );
                         let mut rebuilt_for_ars = false;
                         if let Some(desired_scale) = should_trigger_ars_switch(
                             ars_enabled,
@@ -1298,7 +1529,9 @@ async fn main() -> Result<()> {
                         );
                     }
                     HostControlMsg::SystemAction(act) => {
-                        if !args.no_input_inject {
+                        if act == RemoteSystemAction::PullClipboardFiles {
+                            let _ = ft_tx.try_send(HostFileTransferCmd::PullClipboardFiles);
+                        } else if !args.no_input_inject {
                             if act == RemoteSystemAction::SwitchNextMonitor {
                                 displays = capture.list_displays();
                                 if displays.len() > 1 {
@@ -1388,6 +1621,9 @@ async fn main() -> Result<()> {
                     backend = capture.backend_name,
                     "Display topology / resolution changed live; rebuilding hardware encoder seamlessly"
                 );
+                // Discard any frame captured before the device/topology transition so an old
+                // ID3D11Device texture can never be passed into the newly rebuilt encoder.
+                captured = None;
                 let _ = rebuild_encoder_native_and_sync_displays(
                     &capture,
                     &session,
@@ -1591,7 +1827,9 @@ async fn main() -> Result<()> {
         }
         rx_task.abort();
         let _ = rx_task.await;
-        // Wait briefly for ft_task to exit cleanly after ft_tx drops so RAII deletes any incomplete `.swpart`.
+        // Drop our `ft_tx` handle AFTER `rx_task` exits so `ft_task`'s channel closes immediately
+        // and RAII deletes any incomplete `.swpart` / `.swzip.tmp` without waiting for timeout!
+        drop(ft_tx);
         let _ = tokio::time::timeout(Duration::from_millis(500), ft_task).await;
         if let Some(orig) = orig_host_muted {
             if cur_host_muted != orig {
@@ -1602,7 +1840,7 @@ async fn main() -> Result<()> {
         set_display_awake_guard(false);
         capture.release_virtual_display();
         tracing::info!(frames_sent = frame_id.saturating_sub(1), "Client session ended");
-        if args.oneshot {
+        if args.oneshot || worker_stop.load(Ordering::Relaxed) {
             break;
         }
     }
@@ -1672,8 +1910,54 @@ mod tests {
     fn host_cli_parses_no_ars_default_false_and_explicit_true() {
         let def = Args::try_parse_from(["sw-host"]).expect("default args");
         assert!(!def.no_ars);
+        assert!(!def.service_run);
+        assert!(!def.service_worker);
+        assert!(!def.install_service);
+        assert!(!def.uninstall_service);
+        assert!(!def.service_status);
         let disabled = Args::try_parse_from(["sw-host", "--no-ars"]).expect("--no-ars flag");
         assert!(disabled.no_ars);
+    }
+
+    #[test]
+    fn host_cli_parses_all_service_mode_flags_cleanly() {
+        let status = Args::try_parse_from(["sw-host", "--service-status"]).expect("--service-status");
+        assert!(status.service_status);
+
+        let install = Args::try_parse_from([
+            "sw-host",
+            "--install-service",
+            "--import-config",
+            r"C:\Users\demo\AppData\Roaming\SilkWarpV5\service-config.staging.json",
+            "--service-config",
+            r"C:\ProgramData\SilkWarpV5\service-config.json",
+        ])
+        .expect("--install-service args");
+        assert!(install.install_service);
+        assert!(install.import_config.is_some());
+        assert!(install.service_config.is_some());
+
+        let uninstall =
+            Args::try_parse_from(["sw-host", "--uninstall-service"]).expect("--uninstall-service");
+        assert!(uninstall.uninstall_service);
+
+        let run = Args::try_parse_from([
+            "sw-host",
+            "--service-run",
+            "--service-config",
+            r"C:\ProgramData\SilkWarpV5\service-config.json",
+        ])
+        .expect("--service-run");
+        assert!(run.service_run);
+
+        let worker = Args::try_parse_from([
+            "sw-host",
+            "--service-worker",
+            "--service-config",
+            r"C:\ProgramData\SilkWarpV5\service-config.json",
+        ])
+        .expect("--service-worker");
+        assert!(worker.service_worker);
     }
 
     #[test]

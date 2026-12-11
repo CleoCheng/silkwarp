@@ -26,12 +26,15 @@ extern "C" {
 #define SW_TOUCH_CANCEL 4
 
 /* System actions matching sw_proto::RemoteSystemAction */
-#define SW_ACTION_LOCK_SCREEN     1
-#define SW_ACTION_SHOW_DESKTOP    2
-#define SW_ACTION_TASK_MANAGER    3
-#define SW_ACTION_CTRL_ALT_DEL    4
-#define SW_ACTION_TOGGLE_MUTE     5
-#define SW_ACTION_NEXT_MONITOR    6
+#define SW_ACTION_LOCK_SCREEN          1
+#define SW_ACTION_SHOW_DESKTOP         2
+#define SW_ACTION_TASK_MANAGER         3
+#define SW_ACTION_CTRL_ALT_DEL         4
+#define SW_ACTION_TOGGLE_MUTE          5
+#define SW_ACTION_NEXT_MONITOR         6
+#define SW_ACTION_ALT_TAB              7
+#define SW_ACTION_OPEN_EXPLORER        8
+#define SW_ACTION_PULL_CLIPBOARD_FILES 9
 
 /* Route modes returned by SwClientStats.route_mode */
 #define SW_ROUTE_DIRECT_LAN   0

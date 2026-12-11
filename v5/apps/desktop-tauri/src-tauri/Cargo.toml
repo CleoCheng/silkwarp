@@ -2,7 +2,7 @@
 
 [package]
 name = "silkwarp-v5-tauri"
-version = "5.0.0-beta.17"
+version = "5.0.0-beta.18"
 edition = "2021"
 license = "MIT"
 description = "Lightweight Tauri v2 desktop app driving SilkWarp v5 native Rust kernels with single tray, Control Plane & custom-mirror auto-updater"
@@ -26,3 +26,4 @@ sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 sw-audio-win = { path = "../../../crates/sw-audio-win" }
+sw-capture-win = { path = "../../../crates/sw-capture-win" }

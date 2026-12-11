@@ -4,6 +4,8 @@
 
 pub mod clipboard;
 pub mod crypto;
+pub mod file_transfer;
+pub mod zip_packer;
 
 /// 4-byte LAN zero-config discovery magic `"SW5L"`.
 const LAN_DISC_MAGIC: [u8; 4] = *b"SW5L";

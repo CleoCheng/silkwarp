@@ -26,6 +26,44 @@ export interface PersistedSession {
   arsEnabled: boolean;
 }
 
+export interface HostServiceStatus {
+  installed: boolean;
+  running: boolean;
+  state:
+    | 'not_installed'
+    | 'stopped'
+    | 'running'
+    | 'start_pending'
+    | 'stop_pending'
+    | 'unknown'
+    | 'unsupported'
+    | string;
+  binaryPath: string;
+  configPath: string;
+}
+
+export interface VirtualDisplayDriverInfo {
+  installed: boolean;
+  version: string;
+  localPackageFound: boolean;
+  localPackagePath: string;
+  guideUrl: string;
+}
+
+export interface VirtualDisplayActionResult {
+  action:
+    | 'already_installed'
+    | 'installed_local'
+    | 'reboot_required'
+    | 'opened_guide'
+    | 'unsupported'
+    | string;
+  installed: boolean;
+  version: string;
+  message: string;
+  guideUrl: string;
+}
+
 export interface NativeRuntimeInfo {
   isTauri: boolean;
   appVersion: string;
@@ -37,6 +75,11 @@ export interface NativeRuntimeInfo {
   nativeBinariesReady: boolean;
   suggestedApiUrl: string;
   legacyApolloRunning: boolean;
+  hostServiceInstalled: boolean;
+  hostServiceRunning: boolean;
+  hostServiceState: string;
+  virtualDisplayDriverInstalled: boolean;
+  virtualDisplayDriverVersion: string;
   session: PersistedSession;
 }
 
@@ -180,14 +223,53 @@ function readWebSession(): PersistedSession {
   }
 }
 
+const VIRTUAL_DISPLAY_GUIDE_URL = 'https://github.com/ClassicOldSong/Apollo/releases';
+
+function readWebHostServiceMock(): HostServiceStatus {
+  try {
+    const raw = localStorage.getItem('sw5_web_host_service');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<HostServiceStatus>;
+      return {
+        installed: Boolean(parsed.installed),
+        running: Boolean(parsed.running),
+        state: typeof parsed.state === 'string' && parsed.state ? parsed.state : 'not_installed',
+        binaryPath: typeof parsed.binaryPath === 'string' ? parsed.binaryPath : '',
+        configPath:
+          typeof parsed.configPath === 'string'
+            ? parsed.configPath
+            : 'C:\\ProgramData\\SilkWarpV5\\service-config.json',
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    installed: false,
+    running: false,
+    state: 'not_installed',
+    binaryPath: '',
+    configPath: 'C:\\ProgramData\\SilkWarpV5\\service-config.json',
+  };
+}
+
+function writeWebHostServiceMock(next: HostServiceStatus): void {
+  try {
+    localStorage.setItem('sw5_web_host_service', JSON.stringify(next));
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<NativeRuntimeInfo>('v5_get_runtime_info');
   }
   const session = readWebSession();
+  const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.17',
+    appVersion: '5.0.0-beta.18',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -196,7 +278,86 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
     nativeBinariesReady: true,
     suggestedApiUrl: session.apiUrl,
     legacyApolloRunning: false,
+    hostServiceInstalled: svc.installed,
+    hostServiceRunning: svc.running,
+    hostServiceState: svc.state,
+    virtualDisplayDriverInstalled: false,
+    virtualDisplayDriverVersion: '',
     session,
+  };
+}
+
+export async function getHostServiceStatus(): Promise<HostServiceStatus> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<HostServiceStatus>('v5_get_host_service_status');
+  }
+  return readWebHostServiceMock();
+}
+
+export async function installHostService(params: StartHostParams): Promise<HostServiceStatus> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<HostServiceStatus>('v5_install_host_service', {
+      params,
+    });
+  }
+  const session = readWebSession();
+  session.arsEnabled = params.arsEnabled;
+  localStorage.setItem('sw5_web_session', JSON.stringify(session));
+  const next: HostServiceStatus = {
+    installed: true,
+    running: true,
+    state: 'running',
+    binaryPath:
+      '"C:\\ProgramData\\SilkWarpV5\\bin\\sw-host.exe" --service-run --service-config "C:\\ProgramData\\SilkWarpV5\\service-config.json"',
+    configPath: 'C:\\ProgramData\\SilkWarpV5\\service-config.json',
+  };
+  writeWebHostServiceMock(next);
+  return next;
+}
+
+export async function uninstallHostService(): Promise<HostServiceStatus> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<HostServiceStatus>('v5_uninstall_host_service');
+  }
+  const next: HostServiceStatus = {
+    installed: false,
+    running: false,
+    state: 'not_installed',
+    binaryPath: '',
+    configPath: 'C:\\ProgramData\\SilkWarpV5\\service-config.json',
+  };
+  writeWebHostServiceMock(next);
+  return next;
+}
+
+export async function checkVirtualDisplayDriver(): Promise<VirtualDisplayDriverInfo> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<VirtualDisplayDriverInfo>(
+      'v5_check_virtual_display_driver'
+    );
+  }
+  return {
+    installed: false,
+    version: '',
+    localPackageFound: false,
+    localPackagePath: '',
+    guideUrl: VIRTUAL_DISPLAY_GUIDE_URL,
+  };
+}
+
+export async function installOrGuideVirtualDisplayDriver(): Promise<VirtualDisplayActionResult> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<VirtualDisplayActionResult>(
+      'v5_install_or_guide_virtual_display_driver'
+    );
+  }
+  return {
+    action: 'opened_guide',
+    installed: false,
+    version: '',
+    message:
+      '预览模式：正式客户端将优先检测本机签名驱动包或自动打开官方 SudoVDA（Apollo）发布页，安装后点击「复检状态」即可就绪。',
+    guideUrl: VIRTUAL_DISPLAY_GUIDE_URL,
   };
 }
 
@@ -483,8 +644,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.17',
-    latestVersion: '5.0.0-beta.17',
+    currentVersion: '5.0.0-beta.18',
+    latestVersion: '5.0.0-beta.18',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

@@ -11,8 +11,13 @@
 //! extraction uploaded to a GPU `ID3D11Texture2D` on the same hardware D3D11 device,
 //! so the Media Foundation hardware encoder pipeline keeps working uninterrupted.
 
+pub mod desktop;
 pub mod virtual_display;
 pub mod wgc;
+
+pub use virtual_display::{
+    detect_virtual_display_driver, is_sudovda_installed, VirtualDisplayDriverStatus,
+};
 
 #[cfg(windows)]
 mod win_impl {
@@ -182,8 +187,13 @@ mod win_impl {
         gdi_probe_buf: Option<GdiProbeBuffer>,
         consecutive_black_frames: u32,
         last_reprobe_at: Instant,
+        last_known_desktop_name: Option<String>,
         virtual_display: Option<VirtualDisplayGuard>,
         pub backend_name: &'static str,
+    }
+
+    thread_local! {
+        static CAPTURE_LAST_DESKTOP_SYNC: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
     }
 
     struct DiscoveredOutput {
@@ -316,6 +326,9 @@ mod win_impl {
             unsafe {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
+            let initial_desktop = crate::desktop::sync_thread_to_input_desktop_with_name()
+                .map(|(_, name)| name)
+                .unwrap_or(None);
 
             // Try multi-adapter DXGI Desktop Duplication first (with Primary display sorted to index 0).
             match Self::try_open_dxgi(output_index, false) {
@@ -371,6 +384,7 @@ mod win_impl {
                         gdi_probe_buf: None,
                         consecutive_black_frames: 0,
                         last_reprobe_at: Instant::now(),
+                        last_known_desktop_name: initial_desktop,
                         virtual_display: None,
                         backend_name: "dxgi_duplication",
                     });
@@ -430,6 +444,7 @@ mod win_impl {
                 gdi_probe_buf: None,
                 consecutive_black_frames: 0,
                 last_reprobe_at: Instant::now(),
+                last_known_desktop_name: initial_desktop,
                 virtual_display: None,
                 backend_name: "gdi_gpu_fallback",
             };
@@ -787,9 +802,17 @@ mod win_impl {
 
         /// Tries Tier-2 zero-copy GPU `Windows.Graphics.Capture` (`WGC`) before falling back to
         /// Tier-3 fast GPU-backed GDI capture. WGC avoids all 4K CPU readback/upload overhead!
+        /// Skips WGC on Windows secure desktops (`Winlogon` / UAC / Lock screen) where WGC cannot capture.
         fn switch_to_wgc_or_gdi_fallback(&mut self, output_index: u32, frozen_dxgi: bool) -> Result<bool> {
             if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
                 duplication.take();
+            }
+            if crate::desktop::current_input_desktop_name()
+                .as_deref()
+                .is_some_and(crate::desktop::is_secure_desktop_name)
+            {
+                tracing::info!("Active input desktop is a secure desktop; bypassing WGC straight to GDI capture");
+                return self.switch_to_gdi_fallback(output_index, frozen_dxgi);
             }
             match WgcMonitorCapture::new(&self.device, self.monitor_left, self.monitor_top) {
                 Ok(wgc) => {
@@ -919,16 +942,72 @@ mod win_impl {
             Ok(false)
         }
 
+        /// Synchronizes the calling OS thread to Windows' active input desktop (`Default` <-> `Winlogon` / UAC).
+        /// Per-thread 150ms throttle makes this resilient across Tokio worker thread migrations with near-zero cost.
+        fn sync_input_desktop_if_needed(&mut self, force: bool, allow_reinit: bool) -> bool {
+            let now = Instant::now();
+            let due = force
+                || CAPTURE_LAST_DESKTOP_SYNC.with(|cell| {
+                    cell.get()
+                        .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(150))
+                });
+            if !due {
+                return false;
+            }
+            CAPTURE_LAST_DESKTOP_SYNC.with(|cell| cell.set(Some(now)));
+
+            let (thread_switched, cur_name) =
+                crate::desktop::sync_thread_to_input_desktop_with_name().unwrap_or((false, None));
+            let global_changed = match (&self.last_known_desktop_name, &cur_name) {
+                (Some(prev), Some(curr)) => !prev.eq_ignore_ascii_case(curr),
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if cur_name.is_some() {
+                self.last_known_desktop_name = cur_name.clone();
+            }
+
+            if global_changed {
+                let on_secure = cur_name
+                    .as_deref()
+                    .is_some_and(crate::desktop::is_secure_desktop_name);
+                // Reset 3-strike circuit breaker on genuine desktop transitions (`Default` <-> `Winlogon`).
+                self.dxgi_reinit_no_frame = 0;
+                self.dxgi_cooldown_until = None;
+                self.frozen_dxgi_fallback = false;
+                tracing::info!(
+                    desktop = ?cur_name,
+                    on_secure,
+                    backend = self.backend_name,
+                    "Detected Windows input desktop switch; resetting DXGI breaker and rebinding capture"
+                );
+                if allow_reinit {
+                    // Rebind cleanly on desktop transition (also drops WGC when entering Winlogon/UAC,
+                    // since switch_to_wgc_or_gdi_fallback bypasses WGC on secure desktops).
+                    let _ = self.reinitialize(self.target_output_index);
+                }
+                return true;
+            }
+            thread_switched
+        }
+
         /// Handles a DXGI `AcquireNextFrame` failure with a 3-strike zero-frame thrash circuit breaker:
         /// - Strike 1: drop old duplication, wait 80ms, retry `DuplicateOutput1`.
         /// - Strike 2: drop old duplication, wait 120ms, retry plain `IDXGIOutput1::DuplicateOutput`.
         /// - Strike 3+: switch cleanly to GPU-backed GDI capture (15s cooldown) so we NEVER loop rebuilds at 0 FPS!
         pub fn handle_dxgi_failure(&mut self, output_index: u32, err_code: u32) {
             self.last_dxgi_hresult = err_code;
-            self.dxgi_reinit_no_frame = self.dxgi_reinit_no_frame.saturating_add(1);
             if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
                 duplication.take();
             }
+            if self.sync_input_desktop_if_needed(true, false) {
+                // Genuine desktop switch (e.g. UAC / LockScreen): reset strikes and rebind immediately!
+                self.dxgi_reinit_no_frame = 0;
+                self.dxgi_cooldown_until = None;
+                let _ = self.reinitialize(output_index);
+                return;
+            }
+            self.dxgi_reinit_no_frame = self.dxgi_reinit_no_frame.saturating_add(1);
             if self.dxgi_reinit_no_frame >= 3 {
                 tracing::warn!(
                     strikes = self.dxgi_reinit_no_frame,
@@ -951,6 +1030,7 @@ mod win_impl {
         /// Re-probes live Windows display topology across ALL adapters (handling UU 超级屏 attach/detach,
         /// monitor sleep wake-up, resolution switches, and seamless DXGI <-> GDI hot-switching).
         pub fn reinitialize(&mut self, output_index: u32) -> Result<bool> {
+            let _ = crate::desktop::sync_thread_to_input_desktop();
             self.target_output_index = output_index;
             self.last_reprobe_at = Instant::now();
             self.dxgi_empty_timeouts = 0;
@@ -1332,6 +1412,7 @@ mod win_impl {
         }
 
         pub fn capture_next(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
+            let _ = self.sync_input_desktop_if_needed(false, true);
             match &mut self.backend {
                 CaptureBackend::Dxgi { .. } => self.capture_next_dxgi(timeout_ms),
                 CaptureBackend::Wgc { .. } => self.capture_next_wgc(timeout_ms),
@@ -2073,6 +2154,14 @@ mod win_impl {
                         y: rel_y.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                         visible,
                     });
+                }
+            }
+
+            if !bitblt_ok {
+                // BitBlt failure on SYSTEM service mode frequently indicates an active desktop switch (UAC/LockScreen).
+                // If capture reinitialized onto a new desktop/ID3D11Device, discard the old-device `dst_tex` immediately.
+                if self.sync_input_desktop_if_needed(true, true) {
+                    return Ok(None);
                 }
             }
 

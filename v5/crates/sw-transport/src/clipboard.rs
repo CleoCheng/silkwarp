@@ -4,6 +4,7 @@
 //! to detect local `Ctrl+C` updates, converts `CF_UNICODETEXT` <-> UTF-8, and tracks the last
 //! applied content hash so incoming remote clipboard updates NEVER echo back in a ping-pong loop.
 
+use std::path::PathBuf;
 use sw_proto::ClipboardTextPacket;
 
 /// Fast non-cryptographic 64-bit FNV-1a hash for clipboard deduplication.
@@ -106,6 +107,13 @@ impl ClipboardSync {
     }
 }
 
+/// Reads file/folder paths currently stored on the OS clipboard (`CF_HDROP` on Windows).
+///
+/// Returns an empty `Vec` if the clipboard holds no files or on unsupported platforms.
+pub fn read_clipboard_files() -> Vec<PathBuf> {
+    platform::read_clipboard_files()
+}
+
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -120,9 +128,16 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
 #[cfg(windows)]
 mod platform {
     use core::ffi::c_void;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
     const GMEM_MOVEABLE: u32 = 0x0002;
+    const MAX_CLIPBOARD_FILES: u32 = 64;
+    const MAX_CLIPBOARD_PATH_CHARS: u32 = 4096;
 
     #[link(name = "user32")]
     extern "system" {
@@ -143,37 +158,66 @@ mod platform {
         fn GlobalSize(mem: *mut c_void) -> usize;
     }
 
+    #[link(name = "shell32")]
+    extern "system" {
+        fn DragQueryFileW(
+            hdrop: *mut c_void,
+            i_file: u32,
+            lpsz_file: *mut u16,
+            cch: u32,
+        ) -> u32;
+    }
+
+    /// RAII guard guaranteeing `CloseClipboard()` is ALWAYS invoked even on early return or panic.
+    struct ClipboardGuard;
+
+    impl ClipboardGuard {
+        fn open_with_retry(attempts: usize, delay: Duration) -> Option<Self> {
+            for attempt in 0..attempts.max(1) {
+                if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                    return Some(Self);
+                }
+                if attempt + 1 < attempts {
+                    std::thread::sleep(delay);
+                }
+            }
+            None
+        }
+    }
+
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
     pub fn clipboard_seq_number() -> u32 {
         unsafe { GetClipboardSequenceNumber() }
     }
 
     pub fn read_clipboard_utf8() -> Option<String> {
+        let _guard = ClipboardGuard::open_with_retry(1, Duration::ZERO)?;
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
                 return None;
             }
-            let result = (|| {
-                let handle = GetClipboardData(CF_UNICODETEXT);
-                if handle.is_null() {
-                    return None;
-                }
-                let bytes = GlobalSize(handle);
-                if bytes < 2 {
-                    return None;
-                }
-                let ptr = GlobalLock(handle) as *const u16;
-                if ptr.is_null() {
-                    return None;
-                }
-                let max_u16 = (bytes / 2).min(64 * 1024);
-                let slice = std::slice::from_raw_parts(ptr, max_u16);
-                let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
-                let text = String::from_utf16_lossy(&slice[..nul]);
-                let _ = GlobalUnlock(handle);
-                Some(text)
-            })();
-            let _ = CloseClipboard();
-            result
+            let bytes = GlobalSize(handle);
+            if bytes < 2 {
+                return None;
+            }
+            let ptr = GlobalLock(handle) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let max_u16 = (bytes / 2).min(64 * 1024);
+            let slice = std::slice::from_raw_parts(ptr, max_u16);
+            let nul = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let text = String::from_utf16_lossy(&slice[..nul]);
+            let _ = GlobalUnlock(handle);
+            Some(text)
         }
     }
 
@@ -182,39 +226,70 @@ mod platform {
         wide.push(0);
         let byte_len = wide.len() * std::mem::size_of::<u16>();
 
+        let Some(_guard) = ClipboardGuard::open_with_retry(2, Duration::from_millis(10)) else {
+            return false;
+        };
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if EmptyClipboard() == 0 {
                 return false;
             }
-            let ok = (|| {
-                if EmptyClipboard() == 0 {
-                    return false;
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+            if hmem.is_null() {
+                return false;
+            }
+            let dst = GlobalLock(hmem) as *mut u16;
+            if dst.is_null() {
+                let _ = GlobalFree(hmem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                return false;
+            }
+            true
+        }
+    }
+
+    /// Reads file/folder paths from the Windows `CF_HDROP` clipboard format.
+    ///
+    /// SAFETY: The handle returned by `GetClipboardData(CF_HDROP)` is owned by the Windows
+    /// clipboard manager — we MUST NOT call `DragFinish()` on it (doing so corrupts clipboard memory).
+    pub fn read_clipboard_files() -> Vec<PathBuf> {
+        let Some(_guard) = ClipboardGuard::open_with_retry(3, Duration::from_millis(15)) else {
+            return Vec::new();
+        };
+        unsafe {
+            let hdrop = GetClipboardData(CF_HDROP);
+            if hdrop.is_null() {
+                return Vec::new();
+            }
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0)
+                .min(MAX_CLIPBOARD_FILES);
+            let mut paths = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                let needed = DragQueryFileW(hdrop, idx, std::ptr::null_mut(), 0);
+                if needed == 0 || needed > MAX_CLIPBOARD_PATH_CHARS {
+                    continue;
                 }
-                let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-                if hmem.is_null() {
-                    return false;
+                let mut buf = vec![0u16; (needed as usize) + 1];
+                let copied = DragQueryFileW(hdrop, idx, buf.as_mut_ptr(), buf.len() as u32);
+                if copied > 0 {
+                    let len = (copied as usize).min(buf.len());
+                    let os = OsString::from_wide(&buf[..len]);
+                    paths.push(PathBuf::from(os));
                 }
-                let dst = GlobalLock(hmem) as *mut u16;
-                if dst.is_null() {
-                    let _ = GlobalFree(hmem);
-                    return false;
-                }
-                std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
-                let _ = GlobalUnlock(hmem);
-                if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
-                    let _ = GlobalFree(hmem);
-                    return false;
-                }
-                true
-            })();
-            let _ = CloseClipboard();
-            ok
+            }
+            paths
         }
     }
 }
 
 #[cfg(not(windows))]
 mod platform {
+    use std::path::PathBuf;
+
     pub fn clipboard_seq_number() -> u32 {
         0
     }
@@ -223,6 +298,9 @@ mod platform {
     }
     pub fn write_clipboard_utf8(_text: &str) -> bool {
         false
+    }
+    pub fn read_clipboard_files() -> Vec<PathBuf> {
+        Vec::new()
     }
 }
 

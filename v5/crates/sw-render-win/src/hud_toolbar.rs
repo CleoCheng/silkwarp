@@ -323,7 +323,7 @@ mod win_hud {
         if st.shortcuts_open {
             let row_top = dp(sc, 50);
             let row_bottom = dp(sc, 82);
-            let items: [(&str, HudAction, ButtonAccent); 7] = [
+            let items: [(&str, HudAction, ButtonAccent); 8] = [
                 (
                     "显示桌面",
                     HudAction::RemoteAction(RemoteSystemAction::ShowDesktop),
@@ -346,24 +346,25 @@ mod win_hud {
                 ),
                 ("发送剪贴板", HudAction::SendClipboard, ButtonAccent::Primary),
                 (
+                    "⬇ 拉取文件",
+                    HudAction::RemoteAction(RemoteSystemAction::PullClipboardFiles),
+                    ButtonAccent::Primary,
+                ),
+                (
                     "锁定远程",
                     HudAction::RemoteAction(RemoteSystemAction::LockScreen),
                     ButtonAccent::Warning,
                 ),
                 (
-                    if st.telemetry.is_fullscreen {
-                        "退出全屏"
-                    } else {
-                        "无边框全屏"
-                    },
-                    HudAction::ToggleFullscreen,
-                    ButtonAccent::Primary,
+                    "Ctrl+Alt+Del",
+                    HudAction::RemoteAction(RemoteSystemAction::CtrlAltDel),
+                    ButtonAccent::Warning,
                 ),
             ];
             let pad_x = dp(sc, 12);
             let total_w = dp(sc, BAR_W) - pad_x * 2;
             let item_gap = dp(sc, 6);
-            let item_w = (total_w - item_gap * 6) / 7;
+            let item_w = (total_w - item_gap * 7) / 8;
             for (idx, (lbl, act, acc)) in items.into_iter().enumerate() {
                 let left = pad_x + (idx as i32) * (item_w + item_gap);
                 st.buttons.push(HudButton {
@@ -710,7 +711,7 @@ mod win_hud {
             if st.shortcuts_open {
                 SelectObject(mem_dc, st.font_small);
                 SetTextColor(mem_dc, rgb(148, 163, 184));
-                let hint = "拖动左侧移动 · 屏1-4: Ctrl+Alt+F1~F4 · 拖拽文件直传桌面 · 全屏: Alt+Enter";
+                let hint = "拖入文件/文件夹直传桌面 · 拉取远端剪贴板文件: Ctrl+Alt+Shift+V · 屏1-4: Ctrl+Alt+F1~F4";
                 let mut hw: Vec<u16> = HSTRING::from(hint).as_wide().to_vec();
                 let mut hrc = RECT {
                     left: dp(sc, 12),
@@ -1296,6 +1297,24 @@ mod win_hud {
             ];
             assert_eq!(switch_monitor_button_label(&multi, 0), "屏1/2");
             assert_eq!(switch_monitor_button_label(&multi, 1), "屏2/2");
+        }
+
+        #[test]
+        fn drawer_row1_8_button_geometry_fits_bar_width_without_overflow() {
+            let pad_x = 12;
+            let item_gap = 6;
+            let total_w = BAR_W - pad_x * 2;
+            let item_w = (total_w - item_gap * 7) / 8;
+            assert_eq!(item_w, 93);
+            let mut prev_right = pad_x - item_gap;
+            for idx in 0..8 {
+                let left = pad_x + idx * (item_w + item_gap);
+                let right = left + item_w;
+                assert_eq!(left, prev_right + item_gap, "button {idx} spacing mismatch");
+                assert!(right <= BAR_W - pad_x, "button {idx} overflows BAR_W");
+                prev_right = right;
+            }
+            assert_eq!(prev_right, pad_x + 8 * 93 + 7 * 6);
         }
 
         #[test]

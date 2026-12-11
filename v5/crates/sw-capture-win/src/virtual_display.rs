@@ -491,3 +491,57 @@ mod win_vda {
 
 #[cfg(windows)]
 pub use win_vda::{probe_sudovda, SudoVdaProbeInfo, VirtualDisplayGuard};
+
+/// Cross-platform, side-effect-free SudoVDA virtual display driver status summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDisplayDriverStatus {
+    pub installed: bool,
+    pub version: Option<String>,
+    pub watchdog_timeout_secs: Option<u32>,
+}
+
+/// Non-intrusive, zero-side-effect check for whether the SudoVDA IddCx virtual display driver
+/// is installed and responsive on this host.
+pub fn detect_virtual_display_driver() -> VirtualDisplayDriverStatus {
+    #[cfg(windows)]
+    {
+        if let Some(info) = win_vda::probe_sudovda() {
+            return VirtualDisplayDriverStatus {
+                installed: true,
+                version: Some(format!(
+                    "{}.{}.{}",
+                    info.version.major, info.version.minor, info.version.incremental
+                )),
+                watchdog_timeout_secs: Some(info.watchdog.timeout_secs),
+            };
+        }
+    }
+    VirtualDisplayDriverStatus {
+        installed: false,
+        version: None,
+        watchdog_timeout_secs: None,
+    }
+}
+
+/// Convenience helper returning `true` when SudoVDA is installed and responsive.
+pub fn is_sudovda_installed() -> bool {
+    detect_virtual_display_driver().installed
+}
+
+#[cfg(test)]
+mod status_api_tests {
+    use super::*;
+
+    #[test]
+    fn detect_virtual_display_driver_is_consistent_with_is_installed() {
+        let status = detect_virtual_display_driver();
+        assert_eq!(status.installed, is_sudovda_installed());
+        if status.installed {
+            assert!(status.version.as_deref().is_some_and(|v| !v.is_empty()));
+            assert!(status.watchdog_timeout_secs.is_some());
+        } else {
+            assert!(status.version.is_none());
+            assert!(status.watchdog_timeout_secs.is_none());
+        }
+    }
+}
