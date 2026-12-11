@@ -190,10 +190,13 @@ type CachedFrameShards = Arc<Vec<(u16, Vec<u8>)>>;
 
 /// Bounded ring buffer of recently transmitted video shards so the host can answer
 /// client `PacketKind::Nack` requests in <0.1ms (1-RTT recovery without huge IDR keyframes!).
+/// Also pins the latest keyframe until a newer keyframe arrives so high-RTT (250–600ms)
+/// clients never suffer a NACK cache miss even after 30+ subsequent P-frames.
 struct FrameShardCache {
     max_frames: usize,
     order: VecDeque<u32>,
     frames: HashMap<u32, CachedFrameShards>,
+    pinned_keyframe: Option<(u32, CachedFrameShards)>,
 }
 
 impl FrameShardCache {
@@ -202,10 +205,14 @@ impl FrameShardCache {
             max_frames: max_frames.max(4),
             order: VecDeque::with_capacity(max_frames + 1),
             frames: HashMap::with_capacity(max_frames + 1),
+            pinned_keyframe: None,
         }
     }
 
-    fn insert_frame(&mut self, frame_id: u32, shards: CachedFrameShards) {
+    fn insert_frame(&mut self, frame_id: u32, is_keyframe: bool, shards: CachedFrameShards) {
+        if is_keyframe {
+            self.pinned_keyframe = Some((frame_id, Arc::clone(&shards)));
+        }
         if self.frames.insert(frame_id, shards).is_none() {
             self.order.push_back(frame_id);
         }
@@ -217,8 +224,12 @@ impl FrameShardCache {
     }
 
     fn lookup(&self, frame_id: u32, shard_indices: &[u16]) -> Vec<(u16, Vec<u8>)> {
-        let Some(shards) = self.frames.get(&frame_id) else {
-            return Vec::new();
+        let shards = match self.frames.get(&frame_id) {
+            Some(s) => s,
+            None => match &self.pinned_keyframe {
+                Some((kf_id, s)) if *kf_id == frame_id => s,
+                _ => return Vec::new(),
+            },
         };
         let mut out = Vec::with_capacity(shard_indices.len());
         for &idx in shard_indices {
@@ -230,12 +241,41 @@ impl FrameShardCache {
     }
 }
 
+/// An incoming `HandshakeHello` intercepted on the host's active UDP socket so a reconnecting
+/// client (background auto-reconnect or quick restart) preempts a stale session in <1 RTT
+/// instead of deadlocking for 10 seconds!
+#[derive(Debug, Clone)]
+pub struct PendingHostHandshake {
+    route: PeerRoute,
+    route_mode: RouteMode,
+    hello: HandshakePayload,
+}
+
+impl PendingHostHandshake {
+    pub fn route_mode(&self) -> RouteMode {
+        self.route_mode
+    }
+}
+
+/// Event yielded by `EncryptedUdpSession::recv_packet_host`.
+pub enum HostRecvEvent {
+    Packet(WireHeader, Vec<u8>),
+    NewHandshake(PendingHostHandshake),
+}
+
 pub struct EncryptedUdpSession {
     socket: Arc<UdpSocket>,
     route: PeerRoute,
     route_mode: RouteMode,
     cipher: Arc<SessionCipher>,
     tx_seq: AtomicU32,
+    estimated_rtt_ms: AtomicU32,
+    initial_rtt_us: u32,
+    /// Host-side active client handshake credential `(ephemeral_pubkey, session_nonce)` so
+    /// retransmitted `HandshakeHello` packets on >=220ms RTT links are answered idempotently
+    /// with `cached_ack_wire` instead of self-preempting and desynchronizing session keys!
+    peer_hello_id: Option<([u8; 32], [u8; 16])>,
+    cached_ack_wire: Option<Vec<u8>>,
     shard_cache: Mutex<FrameShardCache>,
     pub negotiated: HandshakePayload,
 }
@@ -246,6 +286,22 @@ impl EncryptedUdpSession {
             PeerRoute::Direct(addr) => addr,
             PeerRoute::Relayed { relay_addr, .. } => relay_addr,
         }
+    }
+
+    /// Measured 1-RTT handshake duration in microseconds (excluding local GUI/D3D11/LAN-broadcast overhead).
+    pub fn initial_rtt_us(&self) -> u32 {
+        self.initial_rtt_us
+    }
+
+    /// Updates live smoothed RTT (ms) used to adapt pacing when a private Mesh/VPN route
+    /// (classified as `DirectLan`) actually traverses a high-latency WAN link.
+    pub fn set_estimated_rtt_ms(&self, rtt_ms: u32) {
+        self.estimated_rtt_ms
+            .store(rtt_ms.clamp(1, 2_000), Ordering::Relaxed);
+    }
+
+    pub fn estimated_rtt_ms(&self) -> u32 {
+        self.estimated_rtt_ms.load(Ordering::Relaxed)
     }
 
     pub fn route_mode(&self) -> RouteMode {
@@ -366,38 +422,41 @@ impl EncryptedUdpSession {
             cached_shards.push((shard.header.frame_flags, payload));
         }
 
+        let is_kf = (frame_flags & sw_proto::frame_flags::KEYFRAME) != 0;
         let cached_shards = Arc::new(cached_shards);
 
-        // Store in the 24-frame ring cache via Arc (zero deep clone!) BEFORE pacing finishes so early NACKs hit immediately!
+        // Store in the 48-frame ring cache + pinned keyframe slot via Arc (zero deep clone!)
+        // BEFORE pacing finishes so early AND high-RTT (270ms+) NACKs hit immediately!
         if let Ok(mut cache) = self.shard_cache.lock() {
-            cache.insert_frame(frame_id, Arc::clone(&cached_shards));
+            cache.insert_frame(frame_id, is_kf, Arc::clone(&cached_shards));
         }
 
-        // Route-aware dynamic token-bucket pacing:
-        // - DirectLan: gigabit links fly unthrottled for normal frames; only pace giant >28-shard bursts (>=60 Mbps).
-        // - PublicP2P / PublicRelay: smooth at ~2.2x live ABR bitrate (6–60 Mbps) so router/Wi-Fi queues never burst-drop
-        //   without artificially choking 2K/4K frame cadence!
-        let is_kf = (frame_flags & sw_proto::frame_flags::KEYFRAME) != 0;
-        let (pace_enabled, batch_shards, pace_kbps, max_budget_us) = match self.route_mode {
-            RouteMode::DirectLan => (
+        // Route- and RTT-aware dynamic token-bucket pacing:
+        // - True low-latency LAN (`DirectLan` AND RTT < 35ms): gigabit links fly unthrottled for
+        //   normal frames; only pace giant >28-shard bursts (>=60 Mbps).
+        // - High-RTT private Mesh/VPN (`DirectLan` with RTT >= 35ms) OR PublicP2P / PublicRelay:
+        //   smooth at ~2.2x live ABR bitrate so 2K/4K IDR bursts never overflow tunnel/Wi-Fi queues!
+        let live_rtt_ms = self.estimated_rtt_ms.load(Ordering::Relaxed);
+        let use_fast_lan_pacing = self.route_mode == RouteMode::DirectLan && live_rtt_ms < 35;
+        let (pace_enabled, batch_shards, pace_kbps, max_budget_us) = if use_fast_lan_pacing {
+            (
                 count > 28,
                 6usize,
                 (u64::from(pacing_bitrate_kbps.max(20_000)) * 3).clamp(60_000, 120_000),
                 if is_kf { 22_000u64 } else { 14_000u64 },
-            ),
-            RouteMode::PublicP2P | RouteMode::PublicRelay => {
-                let target_pace = if pacing_bitrate_kbps < 4_500 {
-                    (u64::from(pacing_bitrate_kbps.max(800)) * 22 / 10).clamp(4_000, 10_000)
-                } else {
-                    (u64::from(pacing_bitrate_kbps) * 22 / 10).clamp(10_000, 60_000)
-                };
-                (
-                    count > 8,
-                    4usize,
-                    target_pace,
-                    if is_kf { 45_000u64 } else { 22_000u64 },
-                )
-            }
+            )
+        } else {
+            let target_pace = if pacing_bitrate_kbps < 4_500 {
+                (u64::from(pacing_bitrate_kbps.max(800)) * 22 / 10).clamp(4_000, 10_000)
+            } else {
+                (u64::from(pacing_bitrate_kbps) * 22 / 10).clamp(10_000, 60_000)
+            };
+            (
+                count > 8,
+                4usize,
+                target_pace,
+                if is_kf { 45_000u64 } else { 22_000u64 },
+            )
         };
         let frame_start = Instant::now();
         let mut bytes_sent: u64 = 0;
@@ -517,6 +576,162 @@ impl EncryptedUdpSession {
             }
         }
     }
+
+    /// Host-side receive loop that decrypts active-session packets while simultaneously
+    /// handling LAN discovery probes, relay hole-punch notifications, and incoming
+    /// `HandshakeHello` packets so a reconnecting client preempts a stale session in <1 RTT
+    /// instead of waiting 10 seconds for idle timeout!
+    pub async fn recv_packet_host(
+        &self,
+        buf: &mut [u8],
+        relay_cfg: Option<&HostRelayConfig>,
+    ) -> Result<HostRecvEvent> {
+        let local_port = self.socket.local_addr().map(|a| a.port()).unwrap_or(19850);
+        let active_direct_peer_ip = match self.route {
+            PeerRoute::Direct(p) => Some(p.ip()),
+            PeerRoute::Relayed { .. } => None,
+        };
+        loop {
+            let (n, from) = match self.socket.recv_from(buf).await {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                Err(err) => return Err(err).context("UDP recv_from failed"),
+            };
+            let raw = &buf[..n];
+
+            // 1. Answer authenticated same-LAN `SW5L` discovery probes even during an active session
+            //    so a reconnecting LAN client immediately discovers this host.
+            if let Some((q_host_hash, q_auth_hash)) = parse_lan_query(raw) {
+                if let Some(cfg) = relay_cfg {
+                    if q_host_hash == hash_host_id(&cfg.host_id)
+                        && q_auth_hash == hash_auth_secret(&cfg.secret)
+                    {
+                        let reply = encode_lan_reply(q_host_hash, local_port);
+                        let _ = self.socket.send_to(&reply, from).await;
+                    }
+                }
+                continue;
+            }
+
+            // 2. Handle SWR5 relay control / NAT punch / relayed reconnect HandshakeHello
+            if is_relay_packet(raw) {
+                let is_trusted_relay = relay_cfg.is_some_and(|cfg| cfg.relay_addrs.contains(&from))
+                    || matches!(self.route, PeerRoute::Relayed { relay_addr, .. } if relay_addr == from);
+                if let Some((tok, inner)) = parse_relay_forward(raw) {
+                    if !is_trusted_relay {
+                        continue;
+                    }
+                    // Check for a fresh relayed HandshakeHello (authorized via sw-relay secret)
+                    if let Ok((hdr, body)) = WireHeader::decode(inner) {
+                        if hdr.kind == PacketKind::HandshakeHello {
+                            if let Ok(hello) = HandshakePayload::decode(body) {
+                                // CRITICAL (high-RTT >=220ms idempotency): if the current active
+                                // client retransmitted the EXACT SAME HandshakeHello while Ack #1
+                                // was still in flight, NEVER self-preempt / re-key — resend the
+                                // cached HandshakeAck verbatim and stay on the active cipher!
+                                if self.peer_hello_id
+                                    == Some((hello.ephemeral_pubkey, hello.session_nonce))
+                                {
+                                    if let Some(ack_wire) = &self.cached_ack_wire {
+                                        let mut wrapped = Vec::with_capacity(ack_wire.len() + 16);
+                                        wrap_relay_forward(tok, ack_wire, &mut wrapped);
+                                        let _ = self.socket.send_to(&wrapped, from).await;
+                                    }
+                                    continue;
+                                }
+                                return Ok(HostRecvEvent::NewHandshake(PendingHostHandshake {
+                                    route: PeerRoute::Relayed {
+                                        relay_addr: from,
+                                        route_token: tok,
+                                    },
+                                    route_mode: RouteMode::PublicRelay,
+                                    hello,
+                                }));
+                            }
+                        }
+                    }
+                    if let PeerRoute::Relayed {
+                        relay_addr,
+                        route_token,
+                    } = self.route
+                    {
+                        if from == relay_addr && tok == route_token {
+                            if let Ok(pkt) = self.cipher.open(inner) {
+                                return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Ok(msg) = RelayMessage::decode(raw) {
+                    match msg {
+                        RelayMessage::HostPunchNotify {
+                            route_token,
+                            peer_ip,
+                            peer_port,
+                        } => {
+                            if is_trusted_relay && peer_port != 0 {
+                                let target = SocketAddr::new(
+                                    IpAddr::V4(Ipv4Addr::from(peer_ip)),
+                                    peer_port,
+                                );
+                                let mut probe = Vec::with_capacity(16);
+                                RelayMessage::PunchProbe { route_token }.encode(&mut probe);
+                                for _ in 0..3 {
+                                    let _ = self.socket.send_to(&probe, target).await;
+                                }
+                            }
+                        }
+                        RelayMessage::PunchProbe { route_token } => {
+                            let mut ack = Vec::with_capacity(16);
+                            RelayMessage::PunchAck { route_token }.encode(&mut ack);
+                            let _ = self.socket.send_to(&ack, from).await;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            // 3. Fast path for active direct-peer encrypted packets
+            if let PeerRoute::Direct(peer) = self.route {
+                if from == peer {
+                    if let Ok(pkt) = self.cipher.open(raw) {
+                        return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                    }
+                }
+            }
+
+            // 4. Direct reconnect HandshakeHello (allowed from same direct client IP or private LAN/Mesh;
+            //    rejects random unauthenticated public WAN IPs unless matching current direct peer IP).
+            if let Ok((hdr, body)) = WireHeader::decode(raw) {
+                if hdr.kind == PacketKind::HandshakeHello {
+                    let direct_mode = classify_direct_addr(from);
+                    if active_direct_peer_ip == Some(from.ip())
+                        || direct_mode == RouteMode::DirectLan
+                    {
+                        if let Ok(hello) = HandshakePayload::decode(body) {
+                            // CRITICAL (high-RTT >=220ms idempotency): ignore duplicate retransmits
+                            // of the current session's HandshakeHello and resend the cached Ack!
+                            if self.peer_hello_id
+                                == Some((hello.ephemeral_pubkey, hello.session_nonce))
+                            {
+                                if let Some(ack_wire) = &self.cached_ack_wire {
+                                    let _ = self.socket.send_to(ack_wire, from).await;
+                                }
+                                continue;
+                            }
+                            return Ok(HostRecvEvent::NewHandshake(PendingHostHandshake {
+                                route: PeerRoute::Direct(from),
+                                route_mode: direct_mode,
+                                hello,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -558,7 +773,8 @@ async fn perform_client_handshake_on_route(
     hello.encode(&mut hello_pkt);
 
     let mut wrapped = Vec::with_capacity(hello_pkt.len() + 16);
-    let deadline = Instant::now() + timeout;
+    let handshake_started = Instant::now();
+    let deadline = handshake_started + timeout;
     let mut rx_buf = vec![0u8; 2048];
 
     loop {
@@ -597,6 +813,8 @@ async fn perform_client_handshake_on_route(
                 if let Ok((hdr, body)) = WireHeader::decode(inner) {
                     if hdr.kind == PacketKind::HandshakeAck {
                         if let Ok(ack) = HandshakePayload::decode(body) {
+                            let rtt_us = (handshake_started.elapsed().as_micros() as u32)
+                                .clamp(1_000, 1_500_000);
                             let cipher = Arc::new(kp.derive_cipher(
                                 Role::Client,
                                 ack.ephemeral_pubkey,
@@ -609,7 +827,11 @@ async fn perform_client_handshake_on_route(
                                 route_mode,
                                 cipher,
                                 tx_seq: AtomicU32::new(1),
-                                shard_cache: Mutex::new(FrameShardCache::new(24)),
+                                estimated_rtt_ms: AtomicU32::new((rtt_us / 1000).max(4)),
+                                initial_rtt_us: rtt_us,
+                                peer_hello_id: None,
+                                cached_ack_wire: None,
+                                shard_cache: Mutex::new(FrameShardCache::new(48)),
                                 negotiated: ack,
                             });
                         }
@@ -767,10 +989,12 @@ pub async fn connect_client_smart(
             }
         }
         if !candidates.is_empty() {
+            // Allow up to 650ms for direct/Mesh VPN handshakes (e.g. 200-350ms high-RTT EasyTier
+            // or cross-ISP tunnels) before falling back to public sw-relay!
             let direct_budget = if relay_addrs.is_empty() {
                 timeout
             } else {
-                timeout.min(Duration::from_millis(240))
+                timeout.min(Duration::from_millis(650))
             };
             for addr in candidates {
                 if let Ok(sess) = connect_client(
@@ -1098,6 +1322,31 @@ pub async fn accept_client_with_relay(
     }
 }
 
+/// Completes a `PendingHostHandshake` captured during an active session preemption.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_pending_host_handshake(
+    socket: Arc<UdpSocket>,
+    pending: PendingHostHandshake,
+    host_codec: VideoCodec,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
+    finish_host_handshake(
+        socket,
+        pending.route,
+        pending.route_mode,
+        pending.hello,
+        host_codec,
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn finish_host_handshake(
     socket: Arc<UdpSocket>,
@@ -1169,7 +1418,11 @@ async fn finish_host_handshake(
         route_mode,
         cipher,
         tx_seq: AtomicU32::new(1),
-        shard_cache: Mutex::new(FrameShardCache::new(24)),
+        estimated_rtt_ms: AtomicU32::new(10),
+        initial_rtt_us: 10_000,
+        peer_hello_id: Some((hello.ephemeral_pubkey, hello.session_nonce)),
+        cached_ack_wire: Some(ack_pkt),
+        shard_cache: Mutex::new(FrameShardCache::new(48)),
         negotiated: ack,
     })
 }
@@ -1616,5 +1869,267 @@ mod tests {
         assert_eq!(asm.dropped_frames, 0, "zero frames may drop during burst fluctuation");
         assert!(asm.nack_recovered_frames >= 5, "all 5 heavy burst-drop frames must heal via 1-RTT NACK (got {})", asm.nack_recovered_frames);
         assert!(max_gap < Duration::from_millis(200), "max recovery gap must stay sub-200ms (got {:?})", max_gap);
+    }
+
+    #[tokio::test]
+    async fn host_active_session_immediately_preempts_on_client_reconnect_handshake() {
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let host_task = tokio::spawn(async move {
+            let sess1 = accept_client(
+                host_sock.clone(),
+                VideoCodec::Hevc,
+                2560,
+                1440,
+                60,
+                20_000,
+            )
+            .await
+            .unwrap();
+
+            // Active Session #1 waits on recv_packet_host: when client #2 reconnects from a new
+            // UDP port, host MUST immediately intercept NewHandshake (no 10s deadlock!).
+            let mut rx = vec![0u8; 4096];
+            let pending = match tokio::time::timeout(
+                Duration::from_secs(2),
+                sess1.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .expect("host must not time out waiting for reconnect preemption")
+            .unwrap()
+            {
+                HostRecvEvent::NewHandshake(p) => p,
+                HostRecvEvent::Packet(..) => panic!("expected NewHandshake preemption event"),
+            };
+
+            let sess2 = complete_pending_host_handshake(
+                host_sock,
+                pending,
+                VideoCodec::Hevc,
+                2560,
+                1440,
+                60,
+                20_000,
+            )
+            .await
+            .unwrap();
+            sess2.send_packet(PacketKind::Pong, 0, b"reconnected").await.unwrap();
+        });
+
+        let _client1 = connect_client(
+            host_addr,
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            60,
+            20_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        // Simulate abrupt background reconnect from a brand-new ephemeral UDP port WITHOUT sending Disconnect!
+        let t0 = Instant::now();
+        let client2 = connect_client(
+            host_addr,
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            60,
+            20_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("reconnecting client must preempt active stale host session immediately");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "reconnect preemption must finish in <500ms, took {:?}",
+            t0.elapsed()
+        );
+
+        let mut rx = vec![0u8; 1024];
+        let (hdr, body) = tokio::time::timeout(Duration::from_secs(1), client2.recv_packet(&mut rx))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hdr.kind, PacketKind::Pong);
+        assert_eq!(body, b"reconnected");
+
+        host_task.await.unwrap();
+    }
+
+    #[test]
+    fn frame_shard_cache_pins_latest_keyframe_beyond_ring_capacity() {
+        let mut cache = FrameShardCache::new(8);
+        let kf_shards = Arc::new(vec![(0u16, b"kf-shard-0".to_vec()), (0u16, b"kf-shard-1".to_vec())]);
+        cache.insert_frame(1, true, kf_shards);
+        for fid in 2..=30u32 {
+            cache.insert_frame(fid, false, Arc::new(vec![(0u16, vec![fid as u8])]));
+        }
+        // Even after 29 subsequent P-frames overflowed the 8-frame ring, Frame #1 (pinned IDR) MUST still hit!
+        let hit = cache.lookup(1, &[0, 1]);
+        assert_eq!(hit.len(), 2);
+        assert_eq!(hit[0].1, b"kf-shard-0");
+        assert_eq!(hit[1].1, b"kf-shard-1");
+    }
+
+    #[tokio::test]
+    async fn host_active_session_ignores_retransmitted_same_hello_and_resends_ack() {
+        // Reproduces >=220ms RTT: client transmits Hello #1, then retransmits the EXACT SAME
+        // HandshakeHello (same ephemeral_pubkey + session_nonce) while Ack #1 is still in flight.
+        // Host MUST NOT self-preempt / re-key; instead it resends the original Ack verbatim and
+        // continues decrypting packets on the original session cipher!
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let client_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let kp = EphemeralKeypair::generate();
+        let mut client_nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut client_nonce);
+        let hello = HandshakePayload {
+            ephemeral_pubkey: kp.public,
+            session_nonce: client_nonce,
+            preferred_codec: VideoCodec::Hevc,
+            max_width: 2560,
+            max_height: 1440,
+            target_fps: 60,
+            target_bitrate_kbps: 20_000,
+            supports_independent_cursor: true,
+        };
+        let mut hello_pkt = Vec::with_capacity(128);
+        WireHeader {
+            version: PROTOCOL_VERSION,
+            kind: PacketKind::HandshakeHello,
+            flags: 0,
+            seq: 0,
+            timestamp_us: now_us(),
+        }
+        .encode(&mut hello_pkt);
+        hello.encode(&mut hello_pkt);
+
+        let host_sock_clone = host_sock.clone();
+        let host_task = tokio::spawn(async move {
+            let sess1 = accept_client(
+                host_sock_clone.clone(),
+                VideoCodec::Hevc,
+                2560,
+                1440,
+                60,
+                20_000,
+            )
+            .await
+            .unwrap();
+
+            // Next event MUST be the encrypted Ping from client #1 (duplicate Hello #2 was absorbed
+            // idempotently without self-preempting!).
+            let mut rx = vec![0u8; 4096];
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                sess1.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .expect("host must receive encrypted Ping without self-preempting")
+            .unwrap()
+            {
+                HostRecvEvent::Packet(hdr, body) => {
+                    assert_eq!(hdr.kind, PacketKind::Ping);
+                    assert_eq!(body, b"same-key-alive");
+                }
+                HostRecvEvent::NewHandshake(_) => {
+                    panic!("duplicate HandshakeHello from same client must NEVER self-preempt!")
+                }
+            }
+
+            // A genuinely new client (different pubkey + nonce) MUST still preempt immediately!
+            let pending = match tokio::time::timeout(
+                Duration::from_secs(2),
+                sess1.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .expect("host must preempt on genuinely new client handshake")
+            .unwrap()
+            {
+                HostRecvEvent::NewHandshake(p) => p,
+                HostRecvEvent::Packet(..) => panic!("expected NewHandshake for new client"),
+            };
+            let _sess2 = complete_pending_host_handshake(
+                host_sock_clone,
+                pending,
+                VideoCodec::Hevc,
+                2560,
+                1440,
+                60,
+                20_000,
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. Send Hello #1 and receive Ack #1
+        client_sock.send_to(&hello_pkt, host_addr).await.unwrap();
+        let mut ack1_buf = vec![0u8; 2048];
+        let (n1, _) = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut ack1_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr1, body1) = WireHeader::decode(&ack1_buf[..n1]).unwrap();
+        assert_eq!(hdr1.kind, PacketKind::HandshakeAck);
+        let ack1 = HandshakePayload::decode(body1).unwrap();
+
+        // 2. Retransmit the EXACT SAME Hello #2 (simulating 220ms retransmit arriving at 355ms)
+        client_sock.send_to(&hello_pkt, host_addr).await.unwrap();
+        let mut ack2_buf = vec![0u8; 2048];
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(1), client_sock.recv_from(&mut ack2_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr2, body2) = WireHeader::decode(&ack2_buf[..n2]).unwrap();
+        assert_eq!(hdr2.kind, PacketKind::HandshakeAck);
+        let ack2 = HandshakePayload::decode(body2).unwrap();
+        assert_eq!(ack1.ephemeral_pubkey, ack2.ephemeral_pubkey, "idempotent Ack must reuse host pubkey");
+        assert_eq!(ack1.session_nonce, ack2.session_nonce, "idempotent Ack must reuse host nonce");
+
+        // 3. Encrypt and send a Ping using Cipher #1 -> host MUST decrypt cleanly!
+        let cipher1 = kp.derive_cipher(
+            Role::Client,
+            ack1.ephemeral_pubkey,
+            client_nonce,
+            ack1.session_nonce,
+        );
+        let sealed = cipher1
+            .seal(
+                &WireHeader {
+                    version: PROTOCOL_VERSION,
+                    kind: PacketKind::Ping,
+                    flags: 0,
+                    seq: 1,
+                    timestamp_us: now_us(),
+                },
+                b"same-key-alive",
+            )
+            .unwrap();
+        client_sock.send_to(&sealed, host_addr).await.unwrap();
+
+        // 4. Now connect a genuinely new client with fresh keys -> must preempt immediately!
+        let _client2 = connect_client(
+            host_addr,
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            60,
+            20_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("fresh client handshake must preempt active session");
+
+        host_task.await.unwrap();
     }
 }

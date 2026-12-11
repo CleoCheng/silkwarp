@@ -11,8 +11,8 @@ android {
         applicationId = "com.silkwarp.v5"
         minSdk = 29
         targetSdk = 35
-        versionCode = 50019
-        versionName = "5.0.0-beta.18"
+        versionCode = 50020
+        versionName = "5.0.0-beta.19"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

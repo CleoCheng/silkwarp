@@ -3114,7 +3114,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "silkwarp-v5-tauri"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "hostname",
  "reqwest 0.12.28",
@@ -3261,7 +3261,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sw-audio-win"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "sw-proto",
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "sw-capture-win"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "sw-proto",
@@ -3281,7 +3281,7 @@ dependencies = [
 
 [[package]]
 name = "sw-proto"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",

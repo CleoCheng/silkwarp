@@ -226,9 +226,13 @@ mod win_impl {
 
                 // Cache InputView only for persistent single-slice textures (`ArraySize == 1`);
                 // D3D11VA Texture2DArray decoder surfaces use transient views so we never pin decoder pools!
+                // CRITICAL: bind `cached_in` in a statement BEFORE `if let` so the `Ref` borrow drops
+                // before `borrow_mut()` in the `else` branch (otherwise Rust keeps the temporary alive
+                // across `else` and panics with `RefCell already borrowed`!).
                 let in_view: ID3D11VideoProcessorInputView = if array_slice == 0 && src_desc.ArraySize == 1 {
                     let key = src.as_raw() as usize;
-                    if let Some(cached) = self.in_views.borrow().get(&key).cloned() {
+                    let cached_in = self.in_views.borrow().get(&key).cloned();
+                    if let Some(cached) = cached_in {
                         cached
                     } else {
                         let in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
@@ -272,10 +276,10 @@ mod win_impl {
                 };
 
                 let dst_key = dst.as_raw() as usize;
-                let out_view: ID3D11VideoProcessorOutputView =
-                    if let Some(cached) = self.out_views.borrow().get(&dst_key).cloned() {
-                        cached
-                    } else {
+                let cached_out = self.out_views.borrow().get(&dst_key).cloned();
+                let out_view: ID3D11VideoProcessorOutputView = if let Some(cached) = cached_out {
+                    cached
+                } else {
                         let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
                             ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
                             Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
@@ -1216,3 +1220,42 @@ pub use win_impl::{
     upload_nv12_to_texture, upload_nv12_to_texture_cached, DecodedNv12Frame, EncodedPacket,
     GpuColorConverter, MfHardwareDecoder, MfHardwareEncoder,
 };
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+
+    #[test]
+    fn gpu_color_converter_and_mf_encoder_run_cold_and_warm_without_refcell_panic() {
+        let Ok(dev) = create_hardware_d3d11_device() else {
+            // Headless CI runners without a D3D11 video adapter may skip gracefully.
+            return;
+        };
+        let ctx = unsafe { dev.GetImmediateContext().expect("immediate context") };
+        let Ok(conv) = GpuColorConverter::new_scaled(&dev, &ctx, 640, 360, 480, 270) else {
+            return;
+        };
+        let bgra = create_gpu_texture(&dev, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM)
+            .expect("bgra texture");
+        let nv12 = create_gpu_texture(&dev, 480, 270, DXGI_FORMAT_NV12)
+            .expect("nv12 texture");
+
+        // Cold cache miss (populates both in_views & out_views) + warm cache hit!
+        conv.blit(&bgra, &nv12)
+            .expect("first GPU BGRA->NV12 blit must not panic on RefCell borrow");
+        conv.blit(&bgra, &nv12)
+            .expect("second cached GPU BGRA->NV12 blit must succeed");
+
+        // Reverse direction (NV12 -> BGRA, matching client renderer path)
+        let Ok(rev) = GpuColorConverter::new(&dev, &ctx, 480, 270) else {
+            return;
+        };
+        let dst_bgra = create_gpu_texture(&dev, 480, 270, DXGI_FORMAT_B8G8R8A8_UNORM)
+            .expect("dst bgra texture");
+        rev.blit(&nv12, &dst_bgra)
+            .expect("first GPU NV12->BGRA blit must not panic on RefCell borrow");
+        rev.blit(&nv12, &dst_bgra)
+            .expect("second cached GPU NV12->BGRA blit must succeed");
+    }
+}

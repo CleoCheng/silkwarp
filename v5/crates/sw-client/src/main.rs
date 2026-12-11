@@ -95,6 +95,24 @@ fn step_local_volume(current: u8, delta: i8) -> u8 {
     (i16::from(current) + i16::from(delta)).clamp(0, 150) as u8
 }
 
+/// Minimum interval between PLI (force-keyframe) requests scaled to live RTT so a high-RTT link
+/// (e.g. 270ms Mesh/WAN) never fires duplicate overlapping IDR bursts before 1 full RTT elapses.
+fn rtt_scaled_pli_cooldown(rtt_ms: u32) -> Duration {
+    Duration::from_millis((u64::from(rtt_ms) * 2 + 100).clamp(180, 900))
+}
+
+/// Maximum time to stay in `awaiting_keyframe` before flushing the decoder, scaled to >2 RTTs
+/// so a 270ms RTT IDR keyframe + 1-RTT NACK reply is never aborted mid-flight.
+fn rtt_scaled_keyframe_wait(rtt_ms: u32) -> Duration {
+    Duration::from_millis((u64::from(rtt_ms) * 3 + 350).clamp(750, 1800))
+}
+
+/// Video-stall watchdog threshold scaled to live RTT so LAN recovers in 650ms while a 270ms link
+/// gives 1-RTT NACK keyframe recovery ~1.15s before forcing a new IDR.
+fn rtt_scaled_video_stall_watchdog(rtt_ms: u32) -> Duration {
+    Duration::from_millis((u64::from(rtt_ms) * 3 + 350).clamp(650, 1800))
+}
+
 async fn handle_select_monitor(
     session: &EncryptedUdpSession,
     viewer: &mut NativeViewerWindow,
@@ -382,8 +400,13 @@ async fn main() -> Result<()> {
         u32::from(neg.max_height),
     )?;
 
-    let mut assembler = FecFrameAssembler::new(12);
+    let mut assembler = FecFrameAssembler::new(32);
     let mut telemetry = ReceiverTelemetry::new();
+    // Use exact 1-RTT measured inside `perform_client_handshake_on_route` (excludes local GUI/D3D11/MF
+    // init and LAN broadcast wait so low-latency LAN never gets misclassified as high-RTT!).
+    let init_rtt_us = session.initial_rtt_us().clamp(4_000, 1_500_000);
+    telemetry.last_rtt_us = init_rtt_us;
+    assembler.set_rtt_ms((init_rtt_us / 1000).max(4));
     let mut rx_buf = vec![0u8; 65536];
 
     // Flush stale VideoShard/AudioFrame packets that queued during GUI window / D3D11 / decoder init (~300-800ms),
@@ -458,9 +481,21 @@ async fn main() -> Result<()> {
         let _ = session
             .send_packet(PacketKind::ControlReconfig, 0, &init_buf)
             .await;
+        // Seed host pacing immediately with the measured 1-RTT handshake duration + fire immediate Ping
+        // so high-RTT Mesh/VPN routes engage smooth token-bucket pacing from frame #1!
+        let init_fb = telemetry.build_report(0, false);
+        let mut init_fb_buf = Vec::with_capacity(32);
+        init_fb.encode(&mut init_fb_buf);
+        let _ = session
+            .send_packet(PacketKind::FeedbackReport, 0, &init_fb_buf)
+            .await;
+        let _ = session
+            .send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes())
+            .await;
     }
 
     let started = Instant::now();
+    let mut session_started_at = Instant::now();
     let mut last_feedback = Instant::now();
     let mut last_ping = Instant::now();
     let mut last_title_update = Instant::now();
@@ -472,8 +507,11 @@ async fn main() -> Result<()> {
     let mut awaiting_keyframe = false;
     let mut awaiting_keyframe_since: Option<Instant> = None;
     let mut consecutive_decode_errors: u32 = 0;
-    let mut reconnect_rx: Option<std::sync::mpsc::Receiver<Result<sw_transport::EncryptedUdpSession>>> = None;
+    let mut reconnect_rx: Option<
+        std::sync::mpsc::Receiver<Result<sw_transport::EncryptedUdpSession>>,
+    > = None;
     let mut last_reconnect_attempt: Option<Instant> = None;
+    let mut consecutive_reconnect_attempts: u32 = 0;
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
     let mut stream_w: u16 = neg.max_width;
     let mut stream_h: u16 = neg.max_height;
@@ -723,15 +761,19 @@ async fn main() -> Result<()> {
                         latest_mouse_move = Some(inp);
                     }
                     ViewerEvent::Input(inp) => {
-                        // Flush latest cursor position right before any click/wheel/key so clicks hit exact pixel!
-                        if let Some(mv) = latest_mouse_move.take() {
+                        if reconnect_rx.is_none() {
+                            // Flush latest cursor position right before any click/wheel/key so clicks hit exact pixel!
+                            if let Some(mv) = latest_mouse_move.take() {
+                                input_buf.clear();
+                                mv.encode(&mut input_buf);
+                                let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
+                            }
                             input_buf.clear();
-                            mv.encode(&mut input_buf);
+                            inp.encode(&mut input_buf);
                             let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
+                        } else {
+                            latest_mouse_move = None;
                         }
-                        input_buf.clear();
-                        inp.encode(&mut input_buf);
-                        let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                     }
                     ViewerEvent::LiveBitrateKbps(kbps) => {
                         active_bitrate_kbps = kbps;
@@ -809,10 +851,12 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            if let Some(mv) = latest_mouse_move.take() {
-                input_buf.clear();
-                mv.encode(&mut input_buf);
-                let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
+            if reconnect_rx.is_none() {
+                if let Some(mv) = latest_mouse_move.take() {
+                    input_buf.clear();
+                    mv.encode(&mut input_buf);
+                    let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
+                }
             }
             if hud_needs_refresh {
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
@@ -863,7 +907,10 @@ async fn main() -> Result<()> {
         }
 
         // Automatic bidirectional local -> remote UTF-8 clipboard sync (loop-free)
-        if args.bench_seconds == 0 && last_clipboard_poll.elapsed() >= Duration::from_millis(450) {
+        if args.bench_seconds == 0
+            && reconnect_rx.is_none()
+            && last_clipboard_poll.elapsed() >= Duration::from_millis(450)
+        {
             last_clipboard_poll = Instant::now();
             if let Some(cp) = clipboard_sync.poll_local_change() {
                 let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
@@ -884,12 +931,33 @@ async fn main() -> Result<()> {
                             sw_transport::RouteMode::PublicP2P => "公网P2P",
                             sw_transport::RouteMode::PublicRelay => "公网中继",
                         };
-                        decoder.flush();
-                        assembler = FecFrameAssembler::new(12);
+                        let new_neg = session.negotiated.clone();
+                        if new_neg.max_width >= 64
+                            && new_neg.max_height >= 64
+                            && (new_neg.max_width != stream_w || new_neg.max_height != stream_h)
+                        {
+                            if let Ok(rebuilt) = MfHardwareDecoder::new(
+                                viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                new_neg.preferred_codec,
+                                u32::from(new_neg.max_width),
+                                u32::from(new_neg.max_height),
+                            ) {
+                                decoder = rebuilt;
+                                stream_w = new_neg.max_width;
+                                stream_h = new_neg.max_height;
+                            }
+                        } else {
+                            decoder.flush();
+                        }
+                        assembler = FecFrameAssembler::new(32);
                         telemetry = ReceiverTelemetry::new();
+                        let clamped_rtt_us = session.initial_rtt_us().clamp(4_000, 1_500_000);
+                        telemetry.last_rtt_us = clamped_rtt_us;
+                        assembler.set_rtt_ms((clamped_rtt_us / 1000).max(4));
                         awaiting_keyframe = false;
                         awaiting_keyframe_since = None;
                         consecutive_decode_errors = 0;
+                        session_started_at = Instant::now();
                         last_rx_packet_at = Instant::now();
                         last_video_frame_at = Instant::now();
                         let rc = ControlReconfig {
@@ -903,10 +971,23 @@ async fn main() -> Result<()> {
                         let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                         rc.encode(&mut buf);
                         let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        let init_fb = telemetry.build_report(0, false);
+                        fb_buf.clear();
+                        init_fb.encode(&mut fb_buf);
+                        let _ = session
+                            .send_packet(PacketKind::FeedbackReport, 0, &fb_buf)
+                            .await;
+                        let _ = session
+                            .send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes())
+                            .await;
                         if let Some(v) = viewer.as_mut() {
                             v.show_hud_toast(&format!("✓ 已自动恢复重连（{route_cn}）"));
                         }
-                        tracing::info!(route = session.route_mode().label(), "Auto-reconnected SilkWarp v5 session cleanly");
+                        tracing::info!(
+                            route = session.route_mode().label(),
+                            rtt_ms = clamped_rtt_us / 1000,
+                            "Auto-reconnected SilkWarp v5 session cleanly"
+                        );
                     }
                     Ok(Err(err)) => {
                         tracing::warn!(%err, "Background auto-reconnect attempt failed; will retry");
@@ -925,8 +1006,8 @@ async fn main() -> Result<()> {
             // UU 超级屏 switching), show reassuring HUD status & re-request IDR every 1s until first frame arrives!
             if decoded_frames == 0
                 && reconnect_rx.is_none()
-                && started.elapsed() >= Duration::from_millis(1600)
-                && last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(1000))
+                && session_started_at.elapsed() >= Duration::from_millis(1600)
+                && last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
             {
                 last_pli_sent = Some(Instant::now());
                 if !wake_toast_shown {
@@ -951,12 +1032,15 @@ async fn main() -> Result<()> {
             let net_stalled = last_rx_packet_at.elapsed() >= Duration::from_millis(3500);
             let video_stalled =
                 decoded_frames > 0 && last_video_frame_at.elapsed() >= Duration::from_millis(4500);
-            if (net_stalled || video_stalled)
+            let first_frame_stalled =
+                decoded_frames == 0 && session_started_at.elapsed() >= Duration::from_millis(7500);
+            if (net_stalled || video_stalled || first_frame_stalled)
                 && reconnect_rx.is_none()
                 && last_reconnect_attempt
                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
             {
                 last_reconnect_attempt = Some(Instant::now());
+                consecutive_reconnect_attempts = consecutive_reconnect_attempts.saturating_add(1);
                 if let Some(cancel) = file_sender.cancel_all() {
                     ft_buf.clear();
                     cancel.encode(&mut ft_buf);
@@ -967,6 +1051,10 @@ async fn main() -> Result<()> {
                     cancel.encode(&mut ft_buf);
                     let _ = session.send_packet(PacketKind::FileTransfer, 0, &ft_buf).await;
                 }
+                // CRITICAL: notify the old host session to tear down immediately so BOTH upgraded
+                // hosts (active preemption) and legacy v5 hosts release the old session in 1 RTT
+                // instead of remaining deadlocked for 10 seconds!
+                let _ = session.send_packet(PacketKind::Disconnect, 0, &[]).await;
                 if let Some(v) = viewer.as_mut() {
                     v.show_hud_toast("网络波动，后台自动重连中...");
                     v.set_title("SilkWarp v5 | 网络波动，后台自动重连中...");
@@ -978,7 +1066,12 @@ async fn main() -> Result<()> {
                 let r_addrs_fallback = relay_addrs.clone();
                 let hid = args.host_id.trim().to_string();
                 let sec = effective_secret.trim().to_string();
-                let f_relay = args.force_relay;
+                // If direct/Mesh route stalls repeatedly while relays exist, alternate trying relay
+                // on even attempts so a blackholed/high-loss VPN tunnel heals automatically!
+                let f_relay = args.force_relay
+                    || (!r_addrs_fallback.is_empty()
+                        && consecutive_reconnect_attempts >= 2
+                        && (consecutive_reconnect_attempts & 1) == 0);
                 let fps_arg = args.fps;
                 let br_arg = active_bitrate_kbps;
                 std::thread::spawn(move || {
@@ -1012,7 +1105,7 @@ async fn main() -> Result<()> {
                                     1440,
                                     fps_arg,
                                     br_arg,
-                                    Duration::from_millis(2800),
+                                    Duration::from_millis(4000),
                                 )
                                 .await
                             })
@@ -1023,15 +1116,18 @@ async fn main() -> Result<()> {
             }
         }
 
+        let live_rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
+        let pli_cooldown = rtt_scaled_pli_cooldown(live_rtt_ms);
+        let kf_wait_limit = rtt_scaled_keyframe_wait(live_rtt_ms);
+        let stall_watchdog = rtt_scaled_video_stall_watchdog(live_rtt_ms);
+
         // Continuous PLI keep-pumping while awaiting a recovery IDR (active in both GUI & bench modes!)
         if awaiting_keyframe && reconnect_rx.is_none() {
-            if awaiting_keyframe_since
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(750))
-            {
+            if awaiting_keyframe_since.is_some_and(|t| t.elapsed() >= kf_wait_limit) {
                 decoder.flush();
                 awaiting_keyframe = false;
                 awaiting_keyframe_since = None;
-            } else if last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
+            } else if last_pli_sent.is_none_or(|t| t.elapsed() >= pli_cooldown) {
                 last_pli_sent = Some(Instant::now());
                 let rc = ControlReconfig {
                     target_bitrate_kbps: 0,
@@ -1048,14 +1144,14 @@ async fn main() -> Result<()> {
             }
         }
 
-        // Video-stall watchdog: recover frozen frames in <0.7s instead of waiting 2.5s!
+        // Video-stall watchdog: recover frozen frames in ~0.65s on LAN and ~1.15s on 270ms WAN/Mesh!
         if decoded_frames > 0
             && reconnect_rx.is_none()
-            && last_video_frame_at.elapsed() >= Duration::from_millis(650)
-            && last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(320))
+            && last_video_frame_at.elapsed() >= stall_watchdog
+            && last_pli_sent.is_none_or(|t| t.elapsed() >= pli_cooldown)
         {
             last_pli_sent = Some(Instant::now());
-            if last_video_frame_at.elapsed() >= Duration::from_millis(1400) {
+            if last_video_frame_at.elapsed() >= stall_watchdog + Duration::from_millis(750) {
                 decoder.flush();
             }
             awaiting_keyframe = false;
@@ -1074,12 +1170,14 @@ async fn main() -> Result<()> {
             let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
         }
 
-        if last_ping.elapsed() >= Duration::from_millis(400) {
+        // CRITICAL: pause old-session Ping & FeedbackReport while background auto-reconnect is in flight
+        // so we NEVER keep resetting the old session's host idle timeout during reconnect!
+        if reconnect_rx.is_none() && last_ping.elapsed() >= Duration::from_millis(400) {
             last_ping = Instant::now();
             let _ = session.send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes()).await;
         }
 
-        if last_feedback.elapsed() >= Duration::from_millis(100) {
+        if reconnect_rx.is_none() && last_feedback.elapsed() >= Duration::from_millis(100) {
             last_feedback = Instant::now();
             let report = telemetry.build_report(acked_frame_id, pending_pli);
             current_rx_kbps = report.rx_bitrate_kbps;
@@ -1102,13 +1200,17 @@ async fn main() -> Result<()> {
         }
 
         if let Some(v) = viewer.as_mut() {
-            if last_title_update.elapsed() >= Duration::from_millis(500) {
+            if reconnect_rx.is_none() && last_title_update.elapsed() >= Duration::from_millis(500) {
                 let dt = last_title_update.elapsed().as_secs_f64().max(0.1);
                 let fps_recent = window_frames_in_period as f64 / dt;
                 window_frames_in_period = 0;
                 last_title_update = Instant::now();
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
-                let ars_pct = derive_ars_scale_pct(stream_w, native_w);
+                let ars_pct = if decoded_frames > 0 {
+                    derive_ars_scale_pct(stream_w, native_w)
+                } else {
+                    100
+                };
                 let ars_tag = if ars_pct < 100 {
                     format!(" [ARS {ars_pct}%]")
                 } else {
@@ -1319,10 +1421,12 @@ async fn main() -> Result<()> {
         // 1. Emit selective 1-RTT NACK requests for any gapped/stalled partial frames before evicting!
         let now_tick = Instant::now();
         let nacks = assembler.poll_nacks(now_tick);
-        for nack in nacks {
-            nack_buf.clear();
-            nack.encode(&mut nack_buf);
-            let _ = session.send_packet(PacketKind::Nack, 0, &nack_buf).await;
+        if reconnect_rx.is_none() {
+            for nack in nacks {
+                nack_buf.clear();
+                nack.encode(&mut nack_buf);
+                let _ = session.send_packet(PacketKind::Nack, 0, &nack_buf).await;
+            }
         }
 
         // 2. Evict only genuinely expired partial frames and drain newly unblocked ordered frames!
@@ -1340,7 +1444,7 @@ async fn main() -> Result<()> {
                 awaiting_keyframe = true;
                 awaiting_keyframe_since.get_or_insert_with(Instant::now);
             }
-            if last_pli_sent.is_none_or(|t| t.elapsed() >= Duration::from_millis(180)) {
+            if reconnect_rx.is_none() && last_pli_sent.is_none_or(|t| t.elapsed() >= pli_cooldown) {
                 last_pli_sent = Some(Instant::now());
                 let rc = ControlReconfig {
                     target_bitrate_kbps: 0,
@@ -1365,8 +1469,7 @@ async fn main() -> Result<()> {
                 cursor_separated_frames += 1;
             }
             if awaiting_keyframe {
-                let timed_out = awaiting_keyframe_since
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(750));
+                let timed_out = awaiting_keyframe_since.is_some_and(|t| t.elapsed() >= kf_wait_limit);
                 if is_kf || timed_out {
                     decoder.flush();
                     awaiting_keyframe = false;
@@ -1462,6 +1565,7 @@ async fn main() -> Result<()> {
                     let is_latest_in_burst = batch_idx + 1 == batch_len;
                     for nv12 in nv12_frames {
                         decoded_frames += 1;
+                        consecutive_reconnect_attempts = 0;
                         window_frames_in_period += 1;
                         last_video_frame_at = Instant::now();
                         total_decode_us += dec_us;
@@ -1602,5 +1706,18 @@ mod tests {
         .expect("audio args");
         assert_eq!(custom.audio_device, "{0.0.0.00000000}.{abc-123}");
         assert_eq!(custom.audio_volume, 135);
+    }
+
+    #[test]
+    fn high_rtt_pli_and_watchdog_timings_scale_above_270ms_rtt() {
+        // LAN (10ms RTT) remains ultra-snappy
+        assert_eq!(rtt_scaled_pli_cooldown(10), Duration::from_millis(180));
+        assert_eq!(rtt_scaled_keyframe_wait(10), Duration::from_millis(750));
+        assert_eq!(rtt_scaled_video_stall_watchdog(10), Duration::from_millis(650));
+
+        // 270ms Mesh/WAN never double-fires PLI inside 1 RTT or flushes mid-IDR!
+        assert!(rtt_scaled_pli_cooldown(270) > Duration::from_millis(540));
+        assert!(rtt_scaled_keyframe_wait(270) > Duration::from_millis(1000));
+        assert!(rtt_scaled_video_stall_watchdog(270) > Duration::from_millis(1000));
     }
 }

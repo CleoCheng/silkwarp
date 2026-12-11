@@ -29,11 +29,17 @@ pub enum CryptoError {
     ReplayedPacket,
 }
 
-/// 128-packet sliding-window anti-replay filter (checked strictly AFTER AEAD authentication).
+/// 1024-packet sliding-window anti-replay filter (checked strictly AFTER AEAD authentication).
+/// Wide enough to absorb multi-hundred-shard 4K IDR bursts traversing high-RTT/reordered tunnels
+/// without ever falsely dropping legitimate delayed shards, while blocking all exact replays.
+const REPLAY_WINDOW_WORDS: usize = 16;
+const REPLAY_WINDOW_BITS: u32 = (REPLAY_WINDOW_WORDS * 64) as u32;
+
 struct ReplayWindow {
     initialized: bool,
     max_seq: u32,
-    bitmap: u128,
+    /// Bit `back` (`0..1024`) represents `max_seq.wrapping_sub(back)`.
+    words: [u64; REPLAY_WINDOW_WORDS],
 }
 
 impl ReplayWindow {
@@ -41,7 +47,31 @@ impl ReplayWindow {
         Self {
             initialized: false,
             max_seq: 0,
-            bitmap: 0,
+            words: [0u64; REPLAY_WINDOW_WORDS],
+        }
+    }
+
+    fn shift_left(&mut self, shift: u32) {
+        if shift >= REPLAY_WINDOW_BITS {
+            self.words = [0u64; REPLAY_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = shift % 64;
+        if word_shift > 0 {
+            for i in (word_shift..REPLAY_WINDOW_WORDS).rev() {
+                self.words[i] = self.words[i - word_shift];
+            }
+            for w in self.words.iter_mut().take(word_shift) {
+                *w = 0;
+            }
+        }
+        if bit_shift > 0 {
+            for i in (1..REPLAY_WINDOW_WORDS).rev() {
+                self.words[i] =
+                    (self.words[i] << bit_shift) | (self.words[i - 1] >> (64 - bit_shift));
+            }
+            self.words[0] <<= bit_shift;
         }
     }
 
@@ -49,29 +79,27 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.bitmap = 1;
+            self.words = [0u64; REPLAY_WINDOW_WORDS];
+            self.words[0] = 1;
             return true;
         }
         let diff = seq.wrapping_sub(self.max_seq) as i32;
         if diff > 0 {
-            let shift = diff as u32;
-            if shift >= 128 {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            self.shift_left(diff as u32);
+            self.words[0] |= 1;
             self.max_seq = seq;
             true
         } else {
-            let back = (-diff) as u32;
-            if back >= 128 {
+            let back = diff.unsigned_abs();
+            if back >= REPLAY_WINDOW_BITS {
                 return false;
             }
-            let mask = 1u128 << back;
-            if (self.bitmap & mask) != 0 {
+            let word_idx = (back / 64) as usize;
+            let bit_mask = 1u64 << (back % 64);
+            if (self.words[word_idx] & bit_mask) != 0 {
                 return false;
             }
-            self.bitmap |= mask;
+            self.words[word_idx] |= bit_mask;
             true
         }
     }
@@ -253,6 +281,73 @@ mod tests {
 
         // Flip 1 bit in header (AAD) -> must fail auth
         sealed[10] ^= 0x01;
-        assert!(matches!(client_cipher.open(&sealed), Err(CryptoError::AuthFailed)));
+        assert!(matches!(
+            client_cipher.open(&sealed),
+            Err(CryptoError::AuthFailed)
+        ));
+    }
+
+    #[test]
+    fn replay_window_accepts_large_4k_burst_reordering_up_to_1024_and_rejects_dups() {
+        let host_kp = EphemeralKeypair::generate();
+        let client_kp = EphemeralKeypair::generate();
+        let c_nonce = [3u8; 16];
+        let h_nonce = [4u8; 16];
+        let host_cipher = host_kp.derive_cipher(Role::Host, client_kp.public, c_nonce, h_nonce);
+        let client_cipher = client_kp.derive_cipher(Role::Client, host_kp.public, c_nonce, h_nonce);
+
+        let seal_seq = |seq: u32| {
+            let hdr = WireHeader {
+                version: PROTOCOL_VERSION,
+                kind: PacketKind::VideoShard,
+                flags: 0,
+                seq,
+                timestamp_us: u64::from(seq) * 100,
+            };
+            host_cipher.seal(&hdr, b"shard").unwrap()
+        };
+
+        // 4K IDR burst reaches seq=260 while an earlier shard seq=50 arrives 210 packets late.
+        let p260 = seal_seq(260);
+        let p50 = seal_seq(50);
+        assert!(client_cipher.open(&p260).is_ok());
+        assert!(
+            client_cipher.open(&p50).is_ok(),
+            "delayed shard 210 packets behind head in 4K burst must be accepted"
+        );
+        // Exact duplicate of seq=50 must still be rejected as replay!
+        assert!(matches!(
+            client_cipher.open(&p50),
+            Err(CryptoError::ReplayedPacket)
+        ));
+        // Packet >1024 behind head must be rejected as stale/replayed!
+        let p1500 = seal_seq(1500);
+        let p400 = seal_seq(400);
+        assert!(client_cipher.open(&p1500).is_ok());
+        assert!(matches!(
+            client_cipher.open(&p400),
+            Err(CryptoError::ReplayedPacket)
+        ));
+    }
+
+    #[test]
+    fn replay_window_handles_shift_boundaries_and_u32_wraparound() {
+        let mut w = ReplayWindow::new();
+        assert!(w.check_and_accept(0));
+        assert!(!w.check_and_accept(0)); // shift == 0 dup
+        assert!(w.check_and_accept(63)); // bit_shift == 63
+        assert!(w.check_and_accept(127)); // word_shift == 1, bit_shift == 0
+        assert!(w.check_and_accept(127 + 1023)); // exact 1023 edge: seq 127 still in window
+        assert!(!w.check_and_accept(127)); // already seen
+        assert!(w.check_and_accept(128)); // unseen at back == 1022
+        assert!(!w.check_and_accept(126)); // back == 1024 -> rejected
+
+        // Wraparound across u32::MAX -> 0 and extreme i32::MIN distance without overflow
+        let mut wrap = ReplayWindow::new();
+        assert!(wrap.check_and_accept(u32::MAX - 5));
+        assert!(wrap.check_and_accept(10));
+        assert!(wrap.check_and_accept(u32::MAX - 2));
+        assert!(!wrap.check_and_accept(u32::MAX - 2));
+        assert!(!wrap.check_and_accept(10u32.wrapping_add(0x8000_0000))); // diff == i32::MIN
     }
 }

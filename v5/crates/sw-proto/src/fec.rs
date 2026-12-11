@@ -369,21 +369,28 @@ impl FecFrameAssembler {
 
     /// Updates smoothed RTT (in milliseconds) to scale reorder grace window & NACK cadence dynamically.
     pub fn set_rtt_ms(&mut self, rtt_ms: u32) {
-        self.rtt_ms = rtt_ms.clamp(4, 250);
+        self.rtt_ms = rtt_ms.clamp(4, 1000);
     }
 
     fn reorder_grace(&self, is_keyframe: bool) -> Duration {
-        let base_ms = u64::from(self.rtt_ms) * 2 + 30;
         let clamped = if is_keyframe {
-            base_ms.clamp(80, 220)
+            (u64::from(self.rtt_ms) * 2 + 80).clamp(100, 900)
         } else {
-            base_ms.clamp(45, 140)
+            (u64::from(self.rtt_ms) + 50).clamp(50, 450)
         };
         Duration::from_millis(clamped)
     }
 
     fn nack_interval(&self) -> Duration {
-        Duration::from_millis(u64::from(self.rtt_ms.saturating_add(12)).clamp(18, 85))
+        // Never fire duplicate NACK rounds before 1 full RTT has elapsed for the previous reply!
+        Duration::from_millis(u64::from(self.rtt_ms.saturating_add(25)).clamp(25, 350))
+    }
+
+    fn effective_max_in_flight(&self) -> usize {
+        // Scale in-flight frame budget with RTT (~65 fps * 1.5 RTT) so high-RTT links (e.g. 270ms)
+        // never overflow and prematurely evict an IDR keyframe waiting for its 1-RTT NACK reply!
+        let rtt_budget = ((self.rtt_ms as usize) * 100 / 1000).clamp(12, 56);
+        self.max_in_flight.max(rtt_budget)
     }
 
     fn evict_older_than(&mut self, cutoff_fid: u32, include_keyframes: bool, count_as_drop: bool) {
@@ -473,11 +480,38 @@ impl FecFrameAssembler {
             // Reorder/NACK protection: hold this completed P-frame briefly so an earlier reference frame
             // arriving 5–60ms late (or recovering via 1-RTT NACK) isn't prematurely slaughtered!
             self.ready_frames.insert(hdr.frame_id, completed);
+            self.enforce_max_in_flight();
             return Ok(self.pop_next_in_order());
         }
 
-        // Enforce bounded memory: if in-flight window overflows, drop the oldest stalled partial frame.
-        while self.frames.len() + self.ready_frames.len() > self.max_in_flight {
+        self.enforce_max_in_flight();
+        Ok(self.pop_next_in_order())
+    }
+
+    fn enforce_max_in_flight(&mut self) {
+        // Enforce bounded memory without letting subsequent P-frames evict a keyframe
+        // that is still actively waiting for its 1-RTT NACK recovery!
+        let max_in_flight = self.effective_max_in_flight();
+        while self.frames.len() + self.ready_frames.len() > max_in_flight {
+            let oldest_is_kf = self
+                .frames
+                .iter()
+                .next()
+                .is_some_and(|(_, pf)| pf.is_keyframe());
+            if oldest_is_kf {
+                // Evict the oldest non-keyframe partial first (or oldest queued ready P-frame)
+                // so a 270ms-RTT IDR keyframe is never murdered by 15 subsequent P-frames!
+                if let Some((&non_kf_id, _)) = self.frames.iter().find(|(_, pf)| !pf.is_keyframe()) {
+                    self.frames.remove(&non_kf_id);
+                    self.dropped_frames += 1;
+                    continue;
+                }
+                if let Some((&oldest_ready_id, _)) = self.ready_frames.iter().next() {
+                    self.ready_frames.remove(&oldest_ready_id);
+                    self.dropped_frames += 1;
+                    continue;
+                }
+            }
             if let Some((&oldest_id, _)) = self.frames.iter().next() {
                 if let Some(pf) = self.frames.remove(&oldest_id) {
                     self.dropped_frames += 1;
@@ -485,11 +519,13 @@ impl FecFrameAssembler {
                         self.dropped_keyframes += 1;
                     }
                 }
+            } else if let Some((&oldest_ready_id, _)) = self.ready_frames.iter().next() {
+                self.ready_frames.remove(&oldest_ready_id);
+                self.dropped_frames += 1;
             } else {
                 break;
             }
         }
-        Ok(self.pop_next_in_order())
     }
 
     fn pop_next_in_order(&mut self) -> Option<ReassembledFrame> {
@@ -514,9 +550,9 @@ impl FecFrameAssembler {
                 let age = now.saturating_duration_since(pf.first_seen);
                 let idle = now.saturating_duration_since(pf.last_shard_at);
                 let hard_cap = if pf.is_keyframe() {
-                    Duration::from_millis(280)
+                    Duration::from_millis((u64::from(self.rtt_ms) * 3 + 120).clamp(300, 1200))
                 } else {
-                    Duration::from_millis(180)
+                    Duration::from_millis((u64::from(self.rtt_ms) * 2 + 80).clamp(180, 650))
                 };
                 age >= hard_cap
                     || (age >= self.reorder_grace(pf.is_keyframe()) && idle >= Duration::from_millis(20))
@@ -712,5 +748,139 @@ mod tests {
         assert_eq!(asm.total_nacks_sent, 0);
         assert_eq!(asm.nack_recovered_frames, 0);
         assert_eq!(asm.dropped_frames, 0);
+    }
+
+    #[test]
+    fn high_rtt_270ms_keyframe_nack_recovers_without_premature_drop() {
+        // Reproduces real 270ms RTT Mesh/WAN link: a 2560x1440 IDR keyframe loses a burst of
+        // shards exceeding FEC. A 1-RTT NACK emitted at t+15ms cannot return until t+310ms.
+        // FecFrameAssembler MUST NOT evict the keyframe before the 1-RTT NACK reply arrives!
+        let kf_data: Vec<u8> = (0..45_000u32).map(|i| ((i * 53 + 19) & 0xff) as u8).collect();
+        let shards = encode_frame_shards(
+            1,
+            VideoCodec::Hevc,
+            frame_flags::KEYFRAME | frame_flags::CURSOR_SEPARATED,
+            2560,
+            1440,
+            10_000,
+            &kf_data,
+            1140,
+            180,
+        );
+        let mut asm = FecFrameAssembler::new(12);
+        asm.set_rtt_ms(270);
+        let t0 = Instant::now();
+
+        let mut lost = Vec::new();
+        for s in &shards {
+            // Drop 10 consecutive data shards (indices 5..=14) so FEC alone cannot recover.
+            if matches!(s.header.shard_idx, 5..=14) {
+                lost.push(s.clone());
+                continue;
+            }
+            let _ = asm
+                .push_shard_at(&s.header, &s.payload, t0 + Duration::from_millis(2))
+                .unwrap();
+        }
+        // First NACK fires once the gap is confirmed (~15ms)
+        let nacks1 = asm.poll_nacks(t0 + Duration::from_millis(15));
+        assert_eq!(nacks1.len(), 1, "must emit initial 1-RTT NACK for missing keyframe shards");
+
+        // Must NOT spam a 2nd NACK before 1 full 270ms RTT has elapsed!
+        assert!(
+            asm.poll_nacks(t0 + Duration::from_millis(120)).is_empty(),
+            "must not spam duplicate NACKs inside a single 270ms RTT"
+        );
+
+        // At t+230ms and t+290ms (while 270ms NACK reply is still in flight), keyframe MUST survive!
+        let _ = asm.drain_ready(t0 + Duration::from_millis(230));
+        let _ = asm.drain_ready(t0 + Duration::from_millis(290));
+        assert_eq!(
+            asm.dropped_keyframes, 0,
+            "keyframe must not be evicted before 270ms NACK reply returns"
+        );
+
+        // NACK retransmission arrives at t+310ms (~1 RTT after NACK) -> frame completes cleanly!
+        let mut recovered = None;
+        for s in &lost {
+            if let Some(f) = asm
+                .push_shard_at(&s.header, &s.payload, t0 + Duration::from_millis(310))
+                .unwrap()
+            {
+                recovered = Some(f);
+            }
+        }
+        let frame = recovered.expect("270ms RTT keyframe must complete upon NACK arrival");
+        assert_eq!(frame.bytes, kf_data);
+        assert_eq!(asm.dropped_keyframes, 0);
+        assert_eq!(asm.nack_recovered_frames, 1);
+    }
+
+    #[test]
+    fn high_rtt_270ms_keyframe_survives_20_subsequent_pframes_during_nack() {
+        // Real 60fps @ 270ms RTT: while Frame #1 (IDR) waits 300ms for its NACK reply,
+        // ~18-20 subsequent P-frames arrive. FecFrameAssembler::new(12) MUST NOT let those
+        // P-frames evict Frame #1 before its NACK reply returns!
+        let kf_data: Vec<u8> = (0..45_000u32).map(|i| ((i * 37 + 13) & 0xff) as u8).collect();
+        let pf_data: Vec<u8> = (0..4_000u32).map(|i| ((i * 11 + 5) & 0xff) as u8).collect();
+        let kf_shards = encode_frame_shards(
+            1,
+            VideoCodec::Hevc,
+            frame_flags::KEYFRAME | frame_flags::CURSOR_SEPARATED,
+            2560,
+            1440,
+            1000,
+            &kf_data,
+            1024,
+            200,
+        );
+        let mut asm = FecFrameAssembler::new(12);
+        asm.set_rtt_ms(270);
+        let t0 = Instant::now();
+
+        let mut lost = Vec::new();
+        for s in &kf_shards {
+            if matches!(s.header.shard_idx, 4..=15) {
+                lost.push(s.clone());
+                continue;
+            }
+            let _ = asm.push_shard_at(&s.header, &s.payload, t0).unwrap();
+        }
+        assert_eq!(asm.poll_nacks(t0 + Duration::from_millis(16)).len(), 1);
+
+        // Stream 20 subsequent complete P-frames over the next 300ms (15ms each)
+        for fid in 2..=21u32 {
+            let p_shards = encode_frame_shards(
+                fid,
+                VideoCodec::Hevc,
+                frame_flags::CURSOR_SEPARATED,
+                2560,
+                1440,
+                1000 + u64::from(fid) * 16_000,
+                &pf_data,
+                1024,
+                100,
+            );
+            let ts = t0 + Duration::from_millis(u64::from(fid - 1) * 15);
+            for s in &p_shards {
+                let _ = asm.push_shard_at(&s.header, &s.payload, ts).unwrap();
+            }
+            let _ = asm.drain_ready(ts);
+        }
+
+        // At t0+310ms, NACK reply for Frame #1 arrives -> Frame #1 MUST still be alive and assemble!
+        let mut delivered = None;
+        for s in &lost {
+            if let Some(f) = asm
+                .push_shard_at(&s.header, &s.payload, t0 + Duration::from_millis(310))
+                .unwrap()
+            {
+                delivered = Some(f);
+            }
+        }
+        let kf = delivered.expect("IDR keyframe must survive 20 P-frames during 270ms RTT NACK");
+        assert_eq!(kf.frame_id, 1);
+        assert_eq!(kf.bytes, kf_data);
+        assert_eq!(asm.dropped_keyframes, 0);
     }
 }

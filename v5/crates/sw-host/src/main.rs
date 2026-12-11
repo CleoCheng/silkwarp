@@ -32,8 +32,9 @@ use sw_proto::{
     InputEvent, NackPacket, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
-    accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync, now_us,
-    resolve_ipv4_endpoints, EncryptedUdpSession, HostRelayConfig,
+    accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync,
+    complete_pending_host_handshake, now_us, resolve_ipv4_endpoints, EncryptedUdpSession,
+    HostRecvEvent, HostRelayConfig, PendingHostHandshake,
 };
 use tokio::sync::mpsc;
 
@@ -111,6 +112,7 @@ enum HostControlMsg {
     Reconfig(ControlReconfig),
     Clipboard(ClipboardTextPacket),
     SystemAction(RemoteSystemAction),
+    Preempted(PendingHostHandshake),
     Disconnected,
 }
 
@@ -961,8 +963,43 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         "SilkWarp v5 native host ready; waiting for client handshake"
     );
 
+    let mut pending_handshake: Option<PendingHostHandshake> = None;
+    // Hoisted across instant reconnect preemptions so we capture the true pre-session host mute
+    // state ONCE (idle -> active), never overwrite it with a muted mid-session value, and always
+    // release display awake guard + SudoVDA virtual display on every non-resuming exit or error!
+    let mut session_resources_active = false;
+    let mut saved_orig_host_muted: Option<bool> = None;
+    let mut cur_host_muted = false;
+    let cleanup_session_resources =
+        |capture: &mut DxgiCapture,
+         resources_active: &mut bool,
+         orig_muted: &mut Option<bool>,
+         cur_muted: &mut bool| {
+            if !*resources_active {
+                return;
+            }
+            if let Some(orig) = orig_muted.take() {
+                if *cur_muted != orig {
+                    let _ = set_host_master_mute(orig);
+                }
+            }
+            *cur_muted = false;
+            #[cfg(windows)]
+            set_display_awake_guard(false);
+            capture.release_virtual_display();
+            *resources_active = false;
+        };
+    let shared_relay_cfg: Arc<std::sync::RwLock<Option<Arc<HostRelayConfig>>>> =
+        Arc::new(std::sync::RwLock::new(relay_cfg.clone().map(Arc::new)));
+
     loop {
         if worker_stop.load(Ordering::Relaxed) {
+            cleanup_session_resources(
+                &mut capture,
+                &mut session_resources_active,
+                &mut saved_orig_host_muted,
+                &mut cur_host_muted,
+            );
             tracing::info!("Service stop requested while idle; exiting worker cleanly");
             break;
         }
@@ -972,45 +1009,82 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         width = cur_w;
         height = cur_h;
 
-        let accept_fut = accept_client_with_relay(
-            socket.clone(),
-            relay_cfg.as_ref(),
-            codec,
-            width as u16,
-            height as u16,
-            args.fps,
-            args.bitrate_kbps,
-        );
-        let stop_watch = async {
-            loop {
-                if worker_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        };
-        let session = tokio::select! {
-            _ = stop_watch => {
-                tracing::info!("Service stop requested during accept wait; exiting worker cleanly");
-                break;
-            }
-            res = accept_fut => match res {
+        let session = if let Some(pending) = pending_handshake.take() {
+            match complete_pending_host_handshake(
+                socket.clone(),
+                pending,
+                codec,
+                width as u16,
+                height as u16,
+                args.fps,
+                args.bitrate_kbps,
+            )
+            .await
+            {
                 Ok(s) => Arc::new(s),
                 Err(err) => {
-                    tracing::warn!(%err, "Transient accept error; retrying accept loop");
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    tracing::warn!(%err, "Failed to complete preempted reconnect handshake; releasing session resources and returning to accept loop");
+                    cleanup_session_resources(
+                        &mut capture,
+                        &mut session_resources_active,
+                        &mut saved_orig_host_muted,
+                        &mut cur_host_muted,
+                    );
                     continue;
+                }
+            }
+        } else {
+            let accept_fut = accept_client_with_relay(
+                socket.clone(),
+                relay_cfg.as_ref(),
+                codec,
+                width as u16,
+                height as u16,
+                args.fps,
+                args.bitrate_kbps,
+            );
+            let stop_watch = async {
+                loop {
+                    if worker_stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            };
+            tokio::select! {
+                _ = stop_watch => {
+                    tracing::info!("Service stop requested during accept wait; exiting worker cleanly");
+                    break;
+                }
+                res = accept_fut => match res {
+                    Ok(s) => Arc::new(s),
+                    Err(err) => {
+                        tracing::warn!(%err, "Transient accept error; retrying accept loop");
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        continue;
+                    }
                 }
             }
         };
 
         let neg = session.negotiated.clone();
+        // Capture pre-session mute state ONCE when transitioning idle -> active (never overwrite
+        // across instant reconnect preemptions, otherwise host stays permanently muted on exit!).
+        if !session_resources_active {
+            saved_orig_host_muted = get_host_master_mute().ok();
+            cur_host_muted = saved_orig_host_muted.unwrap_or(false);
+            session_resources_active = true;
+        }
         // Wake sleeping display / recover headless 0-monitor host (e.g. closed lid or UU 超级屏 detached)
         // immediately upon client connection, plugging in a session-scoped SudoVDA virtual display if needed!
         #[cfg(windows)]
         {
             set_display_awake_guard(true);
-            wake_remote_display(!args.no_input_inject);
+            // CRITICAL: NEVER broadcast SC_MONITORPOWER when SudoVDA is already active across a
+            // preempted reconnect (causes DWM DXGI_ERROR_ACCESS_LOST!).
+            if !capture.virtual_display_active() {
+                wake_remote_display(!args.no_input_inject);
+            }
         }
         capture.ensure_live_display_for_session(args.monitor, width, height, neg.target_fps);
         #[cfg(windows)]
@@ -1046,9 +1120,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             "Client connected via 1-RTT X25519 AEAD handshake"
         );
 
-        let orig_host_muted = get_host_master_mute().ok();
-        let mut cur_host_muted = orig_host_muted.unwrap_or(false);
-        if args.mute_host && set_host_master_mute(true).is_ok() {
+        if args.mute_host && !cur_host_muted && set_host_master_mute(true).is_ok() {
             cur_host_muted = true;
         }
 
@@ -1117,9 +1189,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 if let Some(t) = audio_task {
                     let _ = t.join();
                 }
-                #[cfg(windows)]
-                set_display_awake_guard(false);
-                capture.release_virtual_display();
+                cleanup_session_resources(
+                    &mut capture,
+                    &mut session_resources_active,
+                    &mut saved_orig_host_muted,
+                    &mut cur_host_muted,
+                );
                 if args.oneshot {
                     return Err(err);
                 }
@@ -1162,13 +1237,24 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
 
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
         let rx_session = session.clone();
+        let rx_relay_cfg = shared_relay_cfg.clone();
         let rx_no_input_inject = args.no_input_inject;
         let rx_ft_tx = ft_tx.clone();
         let rx_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
-                match tokio::time::timeout(Duration::from_secs(10), rx_session.recv_packet(&mut buf)).await {
-                    Ok(Ok((hdr, body))) => match hdr.kind {
+                let relay_snap = rx_relay_cfg.read().ok().and_then(|g| g.clone());
+                match tokio::time::timeout(
+                    Duration::from_secs(10),
+                    rx_session.recv_packet_host(&mut buf, relay_snap.as_deref()),
+                )
+                .await
+                {
+                    Ok(Ok(HostRecvEvent::NewHandshake(pending))) => {
+                        let _ = ctrl_tx.send(HostControlMsg::Preempted(pending)).await;
+                        break;
+                    }
+                    Ok(Ok(HostRecvEvent::Packet(hdr, body))) => match hdr.kind {
                         PacketKind::Nack => {
                             // Selective 1-RTT shard retransmission IMMEDIATELY on rx_task (<0.1ms!) so
                             // lost shards heal before the client ever needs to freeze waiting for a giant IDR!
@@ -1303,7 +1389,15 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     last_relay_dns_refresh = Instant::now();
                     let fresh = resolve_ipv4_endpoints(&cfg.relay_hostnames).await;
                     if !fresh.is_empty() {
-                        active_relay_addrs = fresh;
+                        active_relay_addrs = fresh.clone();
+                        if let Ok(mut guard) = shared_relay_cfg.write() {
+                            *guard = Some(Arc::new(HostRelayConfig {
+                                relay_addrs: fresh,
+                                relay_hostnames: cfg.relay_hostnames.clone(),
+                                host_id: cfg.host_id.clone(),
+                                secret: cfg.secret.clone(),
+                            }));
+                        }
                     }
                 }
                 if !active_relay_addrs.is_empty()
@@ -1326,7 +1420,9 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 match msg {
                     HostControlMsg::Feedback(fb) => {
                         let decision = abr.on_feedback(&fb);
-                        shared_rtt_ms.store((fb.rtt_us / 1000).max(4), Ordering::Relaxed);
+                        let rtt_ms = (fb.rtt_us / 1000).max(4);
+                        shared_rtt_ms.store(rtt_ms, Ordering::Relaxed);
+                        session.set_estimated_rtt_ms(rtt_ms);
                         shared_video_congested.store(
                             decision.state == CongestionState::Overusing
                                 || (fb.rx_bitrate_kbps > 0 && fb.rx_bitrate_kbps < 2_500),
@@ -1572,6 +1668,15 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             }
                         }
                     }
+                    HostControlMsg::Preempted(pending) => {
+                        tracing::info!(
+                            route = pending.route_mode().label(),
+                            "Client reconnect handshake arrived during active session; preempting immediately"
+                        );
+                        pending_handshake = Some(pending);
+                        disconnect = true;
+                        break;
+                    }
                     HostControlMsg::Disconnected => {
                         disconnect = true;
                         break;
@@ -1745,10 +1850,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 let capture_ts = now_us();
                 // Avoid periodic 2s IDR spikes that cause micro-stutters; use 10s periodic IDR + instant <1 RTT PLI recovery!
                 let periodic_idr = frame_id == 1 || frame_id % (u32::from(neg.target_fps.max(1)) * 10) == 0;
+                let idr_cooldown_ms =
+                    u64::from(shared_rtt_ms.load(Ordering::Relaxed)).clamp(160, 450);
                 let force_idr = periodic_idr
                     || (next_force_idr
                         && last_idr_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(160)));
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(idr_cooldown_ms)));
                 if force_idr {
                     next_force_idr = false;
                     last_idr_at = Some(Instant::now());
@@ -1831,20 +1938,32 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         // and RAII deletes any incomplete `.swpart` / `.swzip.tmp` without waiting for timeout!
         drop(ft_tx);
         let _ = tokio::time::timeout(Duration::from_millis(500), ft_task).await;
-        if let Some(orig) = orig_host_muted {
-            if cur_host_muted != orig {
-                let _ = set_host_master_mute(orig);
-            }
+        let will_resume_preempted =
+            pending_handshake.is_some() && !args.oneshot && !worker_stop.load(Ordering::Relaxed);
+        if !will_resume_preempted {
+            cleanup_session_resources(
+                &mut capture,
+                &mut session_resources_active,
+                &mut saved_orig_host_muted,
+                &mut cur_host_muted,
+            );
         }
-        #[cfg(windows)]
-        set_display_awake_guard(false);
-        capture.release_virtual_display();
-        tracing::info!(frames_sent = frame_id.saturating_sub(1), "Client session ended");
+        tracing::info!(
+            frames_sent = frame_id.saturating_sub(1),
+            preempted = will_resume_preempted,
+            "Client session ended"
+        );
         if args.oneshot || worker_stop.load(Ordering::Relaxed) {
             break;
         }
     }
 
+    cleanup_session_resources(
+        &mut capture,
+        &mut session_resources_active,
+        &mut saved_orig_host_muted,
+        &mut cur_host_muted,
+    );
     Ok(())
 }
 

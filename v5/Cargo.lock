@@ -543,7 +543,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sw-audio-win"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "sw-proto",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "sw-capture-win"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "sw-proto",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "sw-client"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "sw-codec-win"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "sw-proto",
@@ -591,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "sw-ffi"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "sw-proto",
  "sw-transport",
@@ -600,7 +600,7 @@ dependencies = [
 
 [[package]]
 name = "sw-host"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -621,7 +621,7 @@ dependencies = [
 
 [[package]]
 name = "sw-proto"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "sha2",
  "thiserror",
@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "sw-relay"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "clap",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "sw-render-win"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "sw-codec-win",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "sw-transport"
-version = "5.0.0-beta.18"
+version = "5.0.0-beta.19"
 dependencies = [
  "anyhow",
  "chacha20poly1305",

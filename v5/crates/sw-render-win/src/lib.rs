@@ -658,6 +658,24 @@ mod win_impl {
                 let sc2: IDXGISwapChain2 = sc.cast()?;
                 let _ = sc2.SetMaximumFrameLatency(1);
                 let waitable = sc2.GetFrameLatencyWaitableObject();
+                // Present one sleek dark frame (#0B0F17) immediately so the viewer never shows a
+                // blinding blank white Win32 surface while awaiting the first decoded IDR keyframe.
+                // CRITICAL: consume the initial waitable token BEFORE calling Present(0, 0) per
+                // Microsoft IDXGISwapChain2::GetFrameLatencyWaitableObject spec so the semaphore
+                // count never drifts permanently to 2!
+                if !waitable.0.is_null() && WaitForSingleObject(waitable, 100).0 == 0 {
+                    if let Ok(back_buf) = sc.GetBuffer::<ID3D11Texture2D>(0) {
+                        let mut rtv = None;
+                        if device.CreateRenderTargetView(&back_buf, None, Some(&mut rtv)).is_ok() {
+                            if let Some(rtv) = rtv {
+                                let bg = [0.043f32, 0.059f32, 0.090f32, 1.0f32];
+                                context.ClearRenderTargetView(&rtv, &bg);
+                                let _ =
+                                    sc.Present(0, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+                            }
+                        }
+                    }
+                }
                 (sc, waitable)
             };
 
