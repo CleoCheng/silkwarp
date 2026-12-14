@@ -15,9 +15,12 @@ extern "C" {
 #define SW_CODEC_AV1  3
 
 /* Frame flags matching sw_proto::frame_flags */
-#define SW_FLAG_KEYFRAME         (1u << 0)
-#define SW_FLAG_YUV444           (1u << 1)
-#define SW_FLAG_CURSOR_SEPARATED (1u << 2)
+#define SW_FLAG_KEYFRAME             (1u << 0)
+#define SW_FLAG_YUV444               (1u << 1)
+#define SW_FLAG_CURSOR_SEPARATED     (1u << 2)
+#define SW_FLAG_ARS_SCALED           (1u << 4)
+#define SW_FLAG_CAPTURE_GDI_FALLBACK (1u << 5)
+#define SW_FLAG_MANUAL_GPU_SCALED    (1u << 6)
 
 /* Touch phases for Android & HarmonyOS touchscreens */
 #define SW_TOUCH_DOWN   1

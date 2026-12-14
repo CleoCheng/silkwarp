@@ -73,6 +73,8 @@ struct PersistedSession {
     audio_volume: u8,
     #[serde(default = "default_true")]
     ars_enabled: bool,
+    #[serde(default)]
+    clarity_lock: bool,
 }
 
 impl Default for PersistedSession {
@@ -92,6 +94,7 @@ impl Default for PersistedSession {
             audio_device_id: String::new(),
             audio_volume: default_audio_volume(),
             ars_enabled: true,
+            clarity_lock: false,
         }
     }
 }
@@ -346,6 +349,8 @@ struct LaunchClientParams {
     audio_device_id: Option<String>,
     #[serde(default)]
     audio_volume: Option<u8>,
+    #[serde(default)]
+    clarity_lock: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -577,6 +582,18 @@ fn resolve_viewer_audio_args(params: &LaunchClientParams, sess: &PersistedSessio
     args.push("--audio-volume".to_string());
     args.push(effective_volume.to_string());
     args
+}
+
+fn effective_clarity_lock(params: &LaunchClientParams, sess: &PersistedSession) -> bool {
+    params.clarity_lock.unwrap_or(sess.clarity_lock)
+}
+
+fn resolve_viewer_clarity_args(params: &LaunchClientParams, sess: &PersistedSession) -> Vec<String> {
+    if effective_clarity_lock(params, sess) {
+        vec!["--no-ars".to_string()]
+    } else {
+        Vec::new()
+    }
 }
 
 fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Result<String, String> {
@@ -2209,6 +2226,7 @@ async fn v5_login(
         prev_audio_device_id,
         prev_audio_volume,
         prev_ars_enabled,
+        prev_clarity_lock,
     ) = {
         let s = state.session.lock().unwrap();
         (
@@ -2218,6 +2236,7 @@ async fn v5_login(
             s.audio_device_id.clone(),
             clamp_audio_volume(s.audio_volume),
             s.ars_enabled,
+            s.clarity_lock,
         )
     };
 
@@ -2320,6 +2339,7 @@ async fn v5_login(
         audio_device_id: prev_audio_device_id,
         audio_volume: prev_audio_volume,
         ars_enabled: prev_ars_enabled,
+        clarity_lock: prev_clarity_lock,
     };
 
     {
@@ -3168,7 +3188,16 @@ async fn v5_launch_viewer(
 ) -> Result<String, String> {
     let bin = resolve_native_bin("sw-client")
         .ok_or_else(|| "未找到 sw-client 原生渲染器可执行文件".to_string())?;
-    let sess = state.session.lock().unwrap().clone();
+    let sess = {
+        let mut s = state.session.lock().unwrap();
+        if let Some(lock) = params.clarity_lock {
+            if s.clarity_lock != lock {
+                s.clarity_lock = lock;
+                save_persisted_session(&s);
+            }
+        }
+        s.clone()
+    };
 
     let mut cmd = Command::new(&bin);
     configure_hidden_cmd(&mut cmd);
@@ -3229,6 +3258,7 @@ async fn v5_launch_viewer(
         &params.bitrate_kbps.to_string(),
     ]);
     cmd.args(resolve_viewer_audio_args(&params, &sess));
+    cmd.args(resolve_viewer_clarity_args(&params, &sess));
 
     let mut child = cmd
         .spawn()
@@ -3496,6 +3526,65 @@ mod tests {
         assert_eq!(sess.audio_device_id, "");
         assert_eq!(sess.audio_volume, 100);
         assert!(sess.ars_enabled);
+        assert!(!sess.clarity_lock);
+    }
+
+    #[test]
+    fn clarity_lock_params_and_session_forward_no_ars_flag_cleanly() {
+        let mut sess = PersistedSession::default();
+        assert!(!sess.clarity_lock);
+
+        let params_unspecified: LaunchClientParams = serde_json::from_str(
+            r#"{
+                "host": "127.0.0.1",
+                "port": 19850,
+                "codec": "hevc",
+                "fps": 60,
+                "bitrateKbps": 35000
+            }"#,
+        )
+        .expect("LaunchClientParams without clarityLock must deserialize");
+        assert_eq!(params_unspecified.clarity_lock, None);
+        assert!(resolve_viewer_clarity_args(&params_unspecified, &sess).is_empty());
+
+        // Persisted session clarityLock=true applies when params omits clarityLock
+        sess.clarity_lock = true;
+        assert_eq!(
+            resolve_viewer_clarity_args(&params_unspecified, &sess),
+            vec!["--no-ars".to_string()]
+        );
+
+        // Explicit params clarityLock=false overrides persisted true
+        let params_false: LaunchClientParams = serde_json::from_str(
+            r#"{
+                "host": "127.0.0.1",
+                "port": 19850,
+                "codec": "hevc",
+                "fps": 60,
+                "bitrateKbps": 35000,
+                "clarityLock": false
+            }"#,
+        )
+        .expect("LaunchClientParams with clarityLock=false");
+        assert!(resolve_viewer_clarity_args(&params_false, &sess).is_empty());
+
+        // Explicit params clarityLock=true overrides persisted false
+        sess.clarity_lock = false;
+        let params_true: LaunchClientParams = serde_json::from_str(
+            r#"{
+                "host": "127.0.0.1",
+                "port": 19850,
+                "codec": "hevc",
+                "fps": 60,
+                "bitrateKbps": 35000,
+                "clarityLock": true
+            }"#,
+        )
+        .expect("LaunchClientParams with clarityLock=true");
+        assert_eq!(
+            resolve_viewer_clarity_args(&params_true, &sess),
+            vec!["--no-ars".to_string()]
+        );
     }
 
     #[test]
@@ -3545,6 +3634,7 @@ mod tests {
             bitrate_kbps: 20_000,
             audio_device_id: None,
             audio_volume: None,
+            clarity_lock: None,
         };
         assert_eq!(
             resolve_viewer_audio_args(&params_fallback, &sess),

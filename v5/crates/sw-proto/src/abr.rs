@@ -104,6 +104,8 @@ pub struct AbrController {
     min_rtt_cur_bucket: Option<u32>,
     min_rtt_bucket_ticks: u32,
     rtt_inflated_ticks: u32,
+    severe_loss_ticks: u32,
+    delay_overuse_ticks: u32,
     fps_divisor: u32,
     low_fps_ticks: u32,
     high_fps_ticks: u32,
@@ -130,6 +132,8 @@ impl AbrController {
             min_rtt_cur_bucket: None,
             min_rtt_bucket_ticks: 0,
             rtt_inflated_ticks: 0,
+            severe_loss_ticks: 0,
+            delay_overuse_ticks: 0,
             fps_divisor: 1,
             low_fps_ticks: 0,
             high_fps_ticks: 0,
@@ -149,6 +153,8 @@ impl AbrController {
         self.resolution_scale = ResolutionScale::Full;
         self.low_bw_ticks = 0;
         self.high_bw_ticks = 0;
+        self.severe_loss_ticks = 0;
+        self.delay_overuse_ticks = 0;
         self.fps_divisor = 1;
         self.low_fps_ticks = 0;
         self.high_fps_ticks = 0;
@@ -204,13 +210,15 @@ impl AbrController {
 
     /// Applies an explicit user quality profile ceiling (up or down) without restarting the stream.
     pub fn set_user_target_bitrate(&mut self, target_kbps: u32) -> AbrDecision {
-        let clamped = target_kbps.clamp(self.cfg.min_bitrate_kbps, 50_000);
+        let clamped = target_kbps.clamp(self.cfg.min_bitrate_kbps, 80_000);
         self.cfg.max_bitrate_kbps = clamped;
         self.current_bitrate_kbps = clamped;
         self.last_applied_bitrate_kbps = clamped;
         self.clean_ticks = 0;
         self.low_bw_ticks = 0;
         self.high_bw_ticks = 0;
+        self.severe_loss_ticks = 0;
+        self.delay_overuse_ticks = 0;
         self.low_fps_ticks = 0;
         self.high_fps_ticks = 0;
         if clamped >= 3_500 {
@@ -245,27 +253,33 @@ impl AbrController {
         //   (e.g. EasyTier P2P 20ms -> Mesh Relay 200ms) so ABR never locks on low bitrate/30fps!
         const MIN_RTT_BUCKET_TICKS: u32 = 55;
         let mut rtt_standing_queue = false;
+        let rtt_ms = if report.rtt_us >= 1_000 {
+            report.rtt_us / 1000
+        } else {
+            0
+        };
+        let lan_low_rtt = report.rtt_us > 0 && rtt_ms < 15;
         if report.rtt_us >= 1_000 {
-            let rtt_ms = (report.rtt_us / 1000).max(1);
+            let sample_rtt_ms = rtt_ms.max(1);
             self.min_rtt_bucket_ticks = self.min_rtt_bucket_ticks.saturating_add(1);
             if self.min_rtt_bucket_ticks >= MIN_RTT_BUCKET_TICKS {
                 self.min_rtt_prev_bucket = self.min_rtt_cur_bucket;
-                self.min_rtt_cur_bucket = Some(rtt_ms);
+                self.min_rtt_cur_bucket = Some(sample_rtt_ms);
                 self.min_rtt_bucket_ticks = 0;
             } else {
                 self.min_rtt_cur_bucket = Some(match self.min_rtt_cur_bucket {
-                    Some(cur) => cur.min(rtt_ms),
-                    None => rtt_ms,
+                    Some(cur) => cur.min(sample_rtt_ms),
+                    None => sample_rtt_ms,
                 });
             }
             let eff_min = match (self.min_rtt_prev_bucket, self.min_rtt_cur_bucket) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) => a,
                 (None, Some(b)) => b,
-                (None, None) => rtt_ms,
+                (None, None) => sample_rtt_ms,
             };
             let inflate_thresh = eff_min.saturating_add((eff_min / 2).max(35));
-            if rtt_ms > inflate_thresh {
+            if sample_rtt_ms > inflate_thresh {
                 self.rtt_inflated_ticks = self.rtt_inflated_ticks.saturating_add(1);
                 // Require >= 6 consecutive ticks (>=600ms, spanning 2-3 independent 250ms Ping/Pong
                 // probes) so a single Pong jitter spike can NEVER false-trigger standing-queue backoff!
@@ -277,20 +291,51 @@ impl AbrController {
             }
         }
 
+        // Idle / static low-throughput desktop (e.g. 8fps static 4K desktop at ~900 kbps vs 35M ceiling):
+        // encoder simply has little motion to send; the network pipe is NOT saturated.
+        let is_idle_low_throughput = report.rx_bitrate_kbps < 2_500
+            && u64::from(report.rx_bitrate_kbps) * 3 < u64::from(self.current_bitrate_kbps);
+
         let severe_loss = loss_rate >= self.cfg.high_loss_threshold;
         let moderate_loss = loss_rate >= 0.004;
-        let delay_overuse = self.smoothed_gradient_ms >= self.cfg.overuse_gradient_ms;
+
+        // On idle low-throughput desktops, require >= 2 consecutive overuse ticks (>=200ms) so a single
+        // OS thread scheduling wakeup jitter NEVER fires delay_overuse!
+        let raw_delay_overuse = self.smoothed_gradient_ms >= self.cfg.overuse_gradient_ms;
+        if raw_delay_overuse {
+            self.delay_overuse_ticks = self.delay_overuse_ticks.saturating_add(1);
+        } else {
+            self.delay_overuse_ticks = 0;
+        }
+        let delay_overuse =
+            raw_delay_overuse && (!is_idle_low_throughput || self.delay_overuse_ticks >= 2);
+
+        if loss_rate >= 0.04 {
+            self.severe_loss_ticks = self.severe_loss_ticks.saturating_add(1);
+        } else if loss_rate < 0.02 {
+            self.severe_loss_ticks = 0;
+        }
 
         if severe_loss || delay_overuse || report.request_pli || rtt_standing_queue {
             self.state = CongestionState::Overusing;
             self.clean_ticks = 0;
-            // Multiplicative decrease proportional to severity, bounded to [0.62, 0.90].
-            // When ONLY `rtt_standing_queue` fires (0% loss, no queuing delay gradient), pace the
-            // gentle 10% drain to once every 3 ticks (~300ms) and NEVER death-spiral below 80% of
-            // verified lossless receiver throughput (prevents permanent route shifts like EasyTier
-            // 20ms -> 200ms from collapsing 12 Mbps links down to 800 kbps / 30fps / 75% ARS!).
-            let pure_standing_queue = rtt_standing_queue && !severe_loss && !delay_overuse && !report.request_pli;
-            let factor = if loss_rate >= 0.10 {
+            let pure_standing_queue =
+                rtt_standing_queue && !severe_loss && !delay_overuse && !report.request_pli;
+            // Gentle damping on idle low-throughput desktops during brief 1-2 tick jitter/loss spikes
+            // prevents static 4K desktops from crashing straight down to 800 kbps!
+            let gentle_idle_guard =
+                is_idle_low_throughput && self.severe_loss_ticks < 3 && !report.request_pli;
+            let factor = if gentle_idle_guard {
+                if severe_loss {
+                    0.92
+                } else if delay_overuse {
+                    0.94
+                } else if self.rtt_inflated_ticks.saturating_sub(6).is_multiple_of(3) {
+                    0.92
+                } else {
+                    1.0
+                }
+            } else if loss_rate >= 0.10 {
                 0.62
             } else if loss_rate >= 0.05 {
                 0.70
@@ -305,27 +350,42 @@ impl AbrController {
                 1.0
             };
             let mut next = ((self.current_bitrate_kbps as f32) * factor).round() as u32;
-            // Anchor to real measured receiver throughput when the link is clearly saturated:
-            // never keep pumping 20 Mbps into a 3 Mbps congested pipe!
-            // CRITICAL idle-desktop guard: when ONLY `rtt_standing_queue` fired (zero loss, zero
-            // delay gradient), only apply strong `rx_anchor` if the stream is genuinely active
-            // (`rx >= 2.5 Mbps` and at least 1/3 of target bitrate) — never collapse an idle/office
-            // desktop (`rx ~ 900 kbps`) from 20 Mbps straight down to 800 kbps!
+            // Anchor to real measured receiver throughput ONLY when the pipe is genuinely saturated
+            // or suffering sustained multi-tick weak-link loss (never collapse a static 900 kbps 4K desktop!).
             if (severe_loss || delay_overuse || rtt_standing_queue)
                 && report.rx_bitrate_kbps >= 400
                 && report.rx_bitrate_kbps < self.current_bitrate_kbps
             {
                 let rx_anchor = ((report.rx_bitrate_kbps as f32) * 0.88).round() as u32;
-                let active_stream_saturated = rtt_standing_queue
-                    && report.rx_bitrate_kbps >= 2_500
+                let active_stream_saturated = report.rx_bitrate_kbps >= 2_500
                     && u64::from(report.rx_bitrate_kbps) * 3 >= u64::from(self.current_bitrate_kbps);
-                if loss_rate >= 0.025 || self.smoothed_gradient_ms >= 8.0 || active_stream_saturated {
+                let heavy_active_congestion = report.rx_bitrate_kbps >= 2_000
+                    && (loss_rate >= 0.05
+                        || (loss_rate >= 0.025 && self.smoothed_gradient_ms >= 8.0));
+                let sustained_weak_link_loss =
+                    self.severe_loss_ticks >= 3 && (!lan_low_rtt || loss_rate >= 0.08);
+                let allow_rx_anchor = (active_stream_saturated
+                    && (loss_rate >= 0.025
+                        || self.smoothed_gradient_ms >= 8.0
+                        || rtt_standing_queue))
+                    || heavy_active_congestion
+                    || sustained_weak_link_loss;
+                if allow_rx_anchor {
                     next = next.min(rx_anchor);
                 }
             }
             if pure_standing_queue && loss_rate == 0.0 && report.rx_bitrate_kbps >= 2_500 {
                 let lossless_floor = ((report.rx_bitrate_kbps as f32) * 0.80).round() as u32;
                 next = next.max(lossless_floor.min(self.current_bitrate_kbps));
+            }
+            // Never collapse ultra-low-latency LAN (<15ms RTT) below 6 Mbps on sporadic jitter/loss
+            // unless suffering sustained severe loss (>=5 ticks of >=4% loss OR >=3 ticks of >=8% loss).
+            if lan_low_rtt
+                && self.severe_loss_ticks < 5
+                && !(loss_rate >= 0.08 && self.severe_loss_ticks >= 3)
+            {
+                let lan_floor = self.cfg.max_bitrate_kbps.min(6_000);
+                next = next.max(lan_floor.min(self.current_bitrate_kbps));
             }
             self.current_bitrate_kbps = next.clamp(self.cfg.min_bitrate_kbps, self.cfg.max_bitrate_kbps);
             // Boost FEC redundancy immediately (up to 32% under heavy burst drops) to keep frames unbroken!
@@ -409,14 +469,23 @@ impl AbrController {
         }
 
         // Hysteresis-guarded Adaptive Resolution Scaling (ARS):
-        // Step down only under sustained severe congestion (<1.6 Mbps / <1.0 Mbps), and step back up
-        // only after sustained clean bandwidth so resolution never ping-pongs!
+        // Step down only under genuine sustained weak-link congestion (<1.4 Mbps / <900 kbps),
+        // strictly immunize <15ms LAN against ARS 50% (and against ARS 75% unless loss >= 5%),
+        // and recover cleanly back to 100% native clarity as soon as the link stabilizes!
         match self.resolution_scale {
             ResolutionScale::Full => {
                 self.high_bw_ticks = 0;
-                if self.current_bitrate_kbps <= 1_600 && self.cfg.max_bitrate_kbps > 1_600 {
+                let ars_down_signal = self.state == CongestionState::Overusing
+                    && (loss_rate >= 0.025
+                        || self.smoothed_gradient_ms >= 8.0
+                        || self.rtt_inflated_ticks >= 8);
+                if (!lan_low_rtt || loss_rate >= 0.05)
+                    && ars_down_signal
+                    && self.current_bitrate_kbps <= 1_400
+                    && self.cfg.max_bitrate_kbps > 1_600
+                {
                     self.low_bw_ticks = self.low_bw_ticks.saturating_add(1);
-                    if self.low_bw_ticks >= 15 {
+                    if self.low_bw_ticks >= 18 {
                         self.resolution_scale = ResolutionScale::Medium;
                         self.low_bw_ticks = 0;
                     }
@@ -425,17 +494,27 @@ impl AbrController {
                 }
             }
             ResolutionScale::Medium => {
-                if self.current_bitrate_kbps <= 1_000 {
+                let ars_low_signal = self.state == CongestionState::Overusing
+                    && (loss_rate >= 0.04 || self.smoothed_gradient_ms >= 10.0);
+                let up_full_ticks = if lan_low_rtt && loss_rate == 0.0 { 10 } else { 20 };
+                let up_full_bw = if lan_low_rtt && loss_rate == 0.0 {
+                    2_500
+                } else {
+                    3_000
+                };
+                if !lan_low_rtt && ars_low_signal && self.current_bitrate_kbps <= 900 {
                     self.high_bw_ticks = 0;
                     self.low_bw_ticks = self.low_bw_ticks.saturating_add(1);
-                    if self.low_bw_ticks >= 20 {
+                    if self.low_bw_ticks >= 22 {
                         self.resolution_scale = ResolutionScale::Low;
                         self.low_bw_ticks = 0;
                     }
-                } else if self.state == CongestionState::Normal && self.current_bitrate_kbps >= 4_000 {
+                } else if self.state == CongestionState::Normal
+                    && self.current_bitrate_kbps >= up_full_bw
+                {
                     self.low_bw_ticks = 0;
                     self.high_bw_ticks = self.high_bw_ticks.saturating_add(1);
-                    if self.high_bw_ticks >= 40 {
+                    if self.high_bw_ticks >= up_full_ticks {
                         self.resolution_scale = ResolutionScale::Full;
                         self.high_bw_ticks = 0;
                     }
@@ -446,9 +525,10 @@ impl AbrController {
             }
             ResolutionScale::Low => {
                 self.low_bw_ticks = 0;
-                if self.state == CongestionState::Normal && self.current_bitrate_kbps >= 2_400 {
+                let up_med_ticks = if lan_low_rtt && loss_rate == 0.0 { 10 } else { 18 };
+                if self.state == CongestionState::Normal && self.current_bitrate_kbps >= 1_800 {
                     self.high_bw_ticks = self.high_bw_ticks.saturating_add(1);
-                    if self.high_bw_ticks >= 35 {
+                    if self.high_bw_ticks >= up_med_ticks {
                         self.resolution_scale = ResolutionScale::Medium;
                         self.high_bw_ticks = 0;
                     }
@@ -830,5 +910,240 @@ mod tests {
             });
         }
         assert_eq!(abr.recommended_fps_divisor(), 1);
+    }
+
+    #[test]
+    fn abr_1ms_lan_8fps_static_desktop_never_collapses_or_triggers_ars() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 35_000,
+            initial_bitrate_kbps: 35_000,
+            ..Default::default()
+        });
+        for i in 1..=100 {
+            let is_jitter = i % 10 == 3;
+            let is_brief_loss = i % 20 == 7;
+            let d = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 1_000,
+                delay_gradient_us: if is_jitter { 12_000 } else { 0 },
+                loss_permille: if is_brief_loss { 100 } else { 0 },
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+            assert_eq!(
+                d.recommended_scale,
+                ResolutionScale::Full,
+                "1ms LAN static 4K desktop must NEVER drop below Full (tick {i})"
+            );
+            assert_eq!(
+                d.recommended_fps_divisor, 1,
+                "1ms LAN static 4K desktop must keep full FPS divisor (tick {i})"
+            );
+            assert!(
+                d.target_bitrate_kbps >= 25_000,
+                "1ms LAN static 4K desktop must stay >= 25 Mbps, got {} at tick {i}",
+                d.target_bitrate_kbps
+            );
+        }
+    }
+
+    #[test]
+    fn abr_lan_under_15ms_never_enters_ars_50_even_under_sustained_loss() {
+        // 1. Sustained 6% loss + 15ms gradient on 2ms LAN: deepest allowed is Medium (75%), NEVER Low (50%).
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 35_000,
+            initial_bitrate_kbps: 35_000,
+            ..Default::default()
+        });
+        for i in 1..=80 {
+            let d = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 2_000,
+                delay_gradient_us: 15_000,
+                loss_permille: 60,
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+            assert_ne!(
+                d.recommended_scale,
+                ResolutionScale::Low,
+                "<15ms LAN must NEVER enter ARS 50% (tick {i})"
+            );
+        }
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Medium);
+
+        // 2. Sustained 3% loss on 2ms LAN: keeps Full (100%) and >= 6 Mbps floor!
+        let mut abr_3pct = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 35_000,
+            initial_bitrate_kbps: 35_000,
+            ..Default::default()
+        });
+        for i in 1..=80 {
+            let d = abr_3pct.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 2_000,
+                delay_gradient_us: 10_000,
+                loss_permille: 30,
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+            assert_eq!(
+                d.recommended_scale,
+                ResolutionScale::Full,
+                "3% sustained loss on 2ms LAN must stay Full (tick {i})"
+            );
+            assert!(
+                d.target_bitrate_kbps >= 6_000,
+                "3% sustained loss on 2ms LAN must respect 6 Mbps floor, got {} (tick {i})",
+                d.target_bitrate_kbps
+            );
+        }
+    }
+
+    #[test]
+    fn abr_idle_wan_single_jitter_and_brief_loss_never_anchors_to_800kbps() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 35_000,
+            initial_bitrate_kbps: 35_000,
+            ..Default::default()
+        });
+        // Single tick 12ms gradient on idle 900 kbps desktop -> stays Normal and 35_000!
+        let d1 = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 1,
+            rtt_us: 30_000,
+            delay_gradient_us: 12_000,
+            loss_permille: 0,
+            rx_bitrate_kbps: 900,
+            request_pli: false,
+        });
+        assert_eq!(d1.state, CongestionState::Normal);
+        assert_eq!(d1.target_bitrate_kbps, 35_000);
+        assert_eq!(d1.recommended_scale, ResolutionScale::Full);
+
+        // Reset clean, then 2 consecutive jitter ticks + 1 tick 3% loss -> gentle damping >= 25_000 & Full!
+        let _ = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 2,
+            rtt_us: 30_000,
+            delay_gradient_us: 0,
+            loss_permille: 0,
+            rx_bitrate_kbps: 900,
+            request_pli: false,
+        });
+        let _ = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 3,
+            rtt_us: 30_000,
+            delay_gradient_us: 12_000,
+            loss_permille: 0,
+            rx_bitrate_kbps: 900,
+            request_pli: false,
+        });
+        let _ = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 4,
+            rtt_us: 30_000,
+            delay_gradient_us: 12_000,
+            loss_permille: 0,
+            rx_bitrate_kbps: 900,
+            request_pli: false,
+        });
+        let d_last = abr.on_feedback(&FeedbackReport {
+            acked_frame_id: 5,
+            rtt_us: 30_000,
+            delay_gradient_us: 0,
+            loss_permille: 30,
+            rx_bitrate_kbps: 900,
+            request_pli: false,
+        });
+        assert!(
+            d_last.target_bitrate_kbps >= 25_000,
+            "brief idle WAN jitter/loss must not anchor to 800 kbps (got {})",
+            d_last.target_bitrate_kbps
+        );
+        assert_eq!(d_last.recommended_scale, ResolutionScale::Full);
+    }
+
+    #[test]
+    fn abr_sustained_wan_weak_link_still_steps_down_and_recovers_faster() {
+        let mut abr = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 15_000,
+            ..Default::default()
+        });
+        for i in 1..=45 {
+            let _ = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 110_000,
+                delay_gradient_us: 15_000,
+                loss_permille: 60,
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+        }
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Low);
+
+        // WAN recovery back to Full within <= 65 ticks (<= 6.5s)
+        let mut wan_recover_ticks = 0u32;
+        for i in 46..=120 {
+            wan_recover_ticks += 1;
+            let d = abr.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 40_000,
+                delay_gradient_us: 0,
+                loss_permille: 0,
+                rx_bitrate_kbps: 15_000,
+                request_pli: false,
+            });
+            if d.recommended_scale == ResolutionScale::Full {
+                break;
+            }
+        }
+        assert_eq!(abr.recommended_scale(), ResolutionScale::Full);
+        assert!(
+            wan_recover_ticks <= 65,
+            "WAN ARS recovery must reach Full in <=65 ticks (took {wan_recover_ticks})"
+        );
+
+        // Fast LAN recovery (rtt=2ms, 0% loss) from Low -> Full within <= 35 ticks
+        let mut abr_lan = AbrController::new(AbrConfig {
+            min_bitrate_kbps: 800,
+            max_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 15_000,
+            ..Default::default()
+        });
+        for i in 1..=45 {
+            let _ = abr_lan.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 110_000,
+                delay_gradient_us: 15_000,
+                loss_permille: 60,
+                rx_bitrate_kbps: 900,
+                request_pli: false,
+            });
+        }
+        assert_eq!(abr_lan.recommended_scale(), ResolutionScale::Low);
+        let mut lan_recover_ticks = 0u32;
+        for i in 46..=100 {
+            lan_recover_ticks += 1;
+            let d = abr_lan.on_feedback(&FeedbackReport {
+                acked_frame_id: i,
+                rtt_us: 2_000,
+                delay_gradient_us: 0,
+                loss_permille: 0,
+                rx_bitrate_kbps: 15_000,
+                request_pli: false,
+            });
+            if d.recommended_scale == ResolutionScale::Full {
+                break;
+            }
+        }
+        assert_eq!(abr_lan.recommended_scale(), ResolutionScale::Full);
+        assert!(
+            lan_recover_ticks <= 35,
+            "LAN ARS recovery must reach Full in <=35 ticks (took {lan_recover_ticks})"
+        );
     }
 }

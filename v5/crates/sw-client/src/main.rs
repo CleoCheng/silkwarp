@@ -24,15 +24,15 @@ use sw_proto::{
         is_host_originated, FileTransferPacket, FileTransferStatus, TransferDirection,
         TRANSFER_ID_HOST_BIT,
     },
-    frame_flags, ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, InputEvent,
-    PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
+    frame_flags, ArsModeRequest, ClipboardTextPacket, ControlReconfig, DisplayInfo,
+    DisplayListPacket, InputEvent, PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
 use sw_render_win::{
     hotkeys::{
         format_conflict_summary, load_hotkey_overrides, probe_hotkey_conflicts_with_overrides,
         HotkeyOverrides, ResolvedHotkeys,
     },
-    HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent,
+    HudAction, HudTelemetry, NativeViewerWindow, StreamScaleReason, ViewerEvent,
 };
 use sw_transport::{
     clipboard::ClipboardSync, connect_client_smart, connect_client_smart_with_relay_hint, now_us,
@@ -76,6 +76,9 @@ struct Args {
     /// Initial local audio playback volume in percent (0..=150, default 100)
     #[arg(long, default_value_t = 100)]
     audio_volume: u8,
+    /// Clarity-first native resolution lock (disables remote host automatic ARS downscaling)
+    #[arg(long, default_value_t = false)]
+    no_ars: bool,
     /// Headless real-hardware end-to-end benchmark duration in seconds (0 = open GUI viewer)
     #[arg(long, default_value_t = 0)]
     bench_seconds: u64,
@@ -94,6 +97,64 @@ fn derive_ars_scale_pct(stream_w: u16, native_w: u16) -> u8 {
         }
     } else {
         100
+    }
+}
+
+/// Distinguishes network ARS downscaling from Tier-3 GDI fallback capture and user-selected GPU scaling,
+/// keeping 100% backward compatibility with older hosts that do not emit `frame_flags` bits 4..6.
+fn classify_stream_scale(
+    flags: u16,
+    stream_w: u16,
+    native_w: u16,
+    remote_res_modified: bool,
+    active_display_is_gdi: bool,
+) -> (StreamScaleReason, u8) {
+    let pct = derive_ars_scale_pct(stream_w, native_w);
+    if (flags & frame_flags::MANUAL_GPU_SCALED) != 0 || remote_res_modified {
+        (StreamScaleReason::ManualGpuScale, pct)
+    } else if (flags & frame_flags::ARS_SCALED) != 0 && pct < 100 {
+        (StreamScaleReason::NetworkArs, pct)
+    } else if (flags & frame_flags::CAPTURE_GDI_FALLBACK) != 0 || active_display_is_gdi {
+        (StreamScaleReason::GdiFallback, pct)
+    } else if pct < 100 {
+        (StreamScaleReason::NetworkArs, pct)
+    } else {
+        (StreamScaleReason::None, 100)
+    }
+}
+
+fn is_active_display_gdi(displays: &[DisplayInfo], active_index: u8) -> bool {
+    displays
+        .iter()
+        .find(|d| d.index == active_index)
+        .or_else(|| displays.first())
+        .is_some_and(|d| d.name.contains("[gdi"))
+}
+
+fn format_title_scale_tag(reason: StreamScaleReason, pct: u8) -> String {
+    match reason {
+        StreamScaleReason::None => String::new(),
+        StreamScaleReason::ManualGpuScale => {
+            if pct < 100 {
+                " [GPU缩放]".to_string()
+            } else {
+                String::new()
+            }
+        }
+        StreamScaleReason::NetworkArs => {
+            if pct < 100 {
+                format!(" [ARS {pct}%]")
+            } else {
+                String::new()
+            }
+        }
+        StreamScaleReason::GdiFallback => {
+            if pct < 100 {
+                format!(" [GDI 兼容 {pct}%]")
+            } else {
+                " [GDI 原生]".to_string()
+            }
+        }
     }
 }
 
@@ -477,8 +538,8 @@ async fn main() -> Result<()> {
         effective_secret.trim(),
         args.force_relay,
         codec,
-        2560,
-        1440,
+        3840,
+        2160,
         args.fps,
         args.bitrate_kbps,
         Duration::from_secs(6),
@@ -573,6 +634,7 @@ async fn main() -> Result<()> {
             stream_width: neg.max_width,
             stream_height: neg.max_height,
             ars_scale_pct: 100,
+            scale_reason: StreamScaleReason::None,
             passthrough_active: false,
             resolution_overridden: false,
         });
@@ -681,10 +743,16 @@ async fn main() -> Result<()> {
             }
         }
     }
+    let mut session_clarity_lock = args.no_ars;
     {
         let init_rc = ControlReconfig {
             force_keyframe: true,
             request_cursor_shape: true,
+            ars_mode: if session_clarity_lock {
+                ArsModeRequest::ClarityLockNative as u8
+            } else {
+                ArsModeRequest::Unchanged as u8
+            },
             ..ControlReconfig::default()
         };
         let mut init_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
@@ -728,6 +796,7 @@ async fn main() -> Result<()> {
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
     let mut stream_w: u16 = neg.max_width;
     let mut stream_h: u16 = neg.max_height;
+    let mut last_frame_flags: u16 = 0;
     let mut remote_res_modified = false;
     let mut resolution_cycle_idx: usize = 0;
     let mut pending_res: Option<PendingResolutionChange> = None;
@@ -939,7 +1008,29 @@ async fn main() -> Result<()> {
                         }
                     }
                     HudAction::RestoreResolution => {
-                        if !remote_res_modified && stream_w == native_w && stream_h == native_h {
+                        let (cur_scale_reason, cur_scale_pct) = classify_stream_scale(
+                            last_frame_flags,
+                            stream_w,
+                            native_w,
+                            remote_res_modified,
+                            is_active_display_gdi(&display_list, active_display_index),
+                        );
+                        if !remote_res_modified
+                            && cur_scale_reason == StreamScaleReason::NetworkArs
+                            && cur_scale_pct < 100
+                        {
+                            // User clicked "原屏" while downscaled by network ARS: lock native 100% clarity for this session!
+                            session_clarity_lock = true;
+                            let rc = ControlReconfig {
+                                force_keyframe: true,
+                                ars_mode: ArsModeRequest::ClarityLockNative as u8,
+                                ..ControlReconfig::default()
+                            };
+                            let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                            rc.encode(&mut buf);
+                            let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                            v.show_hud_toast("✓ 已恢复并锁定原画 100% 清晰度...");
+                        } else if !remote_res_modified && stream_w == native_w && stream_h == native_h {
                             v.show_hud_toast(&format!(
                                 "当前已是远端原始分辨率 {stream_w}×{stream_h}"
                             ));
@@ -1231,6 +1322,17 @@ async fn main() -> Result<()> {
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
                 let fps_now = (window_frames_in_period as f64)
                     / last_title_update.elapsed().as_secs_f64().max(0.1);
+                let (scale_reason, scale_pct) = if decoded_frames > 0 {
+                    classify_stream_scale(
+                        last_frame_flags,
+                        stream_w,
+                        native_w,
+                        remote_res_modified,
+                        is_active_display_gdi(&display_list, active_display_index),
+                    )
+                } else {
+                    (StreamScaleReason::None, 100)
+                };
                 v.update_hud_telemetry(HudTelemetry {
                     route_label: route_cn.to_string(),
                     rtt_ms,
@@ -1242,7 +1344,8 @@ async fn main() -> Result<()> {
                     audio_device_label: audio_device_label.clone(),
                     stream_width: stream_w,
                     stream_height: stream_h,
-                    ars_scale_pct: derive_ars_scale_pct(stream_w, native_w),
+                    ars_scale_pct: scale_pct,
+                    scale_reason,
                     passthrough_active: passthrough_mode,
                     resolution_overridden: remote_res_modified,
                 });
@@ -1372,6 +1475,11 @@ async fn main() -> Result<()> {
                         let rc = ControlReconfig {
                             force_keyframe: true,
                             request_cursor_shape: true,
+                            ars_mode: if session_clarity_lock {
+                                ArsModeRequest::ClarityLockNative as u8
+                            } else {
+                                ArsModeRequest::Unchanged as u8
+                            },
                             ..ControlReconfig::default()
                         };
                         let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
@@ -1511,8 +1619,8 @@ async fn main() -> Result<()> {
                                     &sec,
                                     f_relay,
                                     codec,
-                                    2560,
-                                    1440,
+                                    3840,
+                                    2160,
                                     fps_arg,
                                     br_arg,
                                     Duration::from_millis(4000),
@@ -1616,22 +1724,24 @@ async fn main() -> Result<()> {
                 window_frames_in_period = 0;
                 last_title_update = Instant::now();
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
-                let ars_pct = if decoded_frames > 0 {
-                    derive_ars_scale_pct(stream_w, native_w)
+                let (scale_reason, scale_pct) = if decoded_frames > 0 {
+                    classify_stream_scale(
+                        last_frame_flags,
+                        stream_w,
+                        native_w,
+                        remote_res_modified,
+                        is_active_display_gdi(&display_list, active_display_index),
+                    )
                 } else {
-                    100
+                    (StreamScaleReason::None, 100)
                 };
-                let ars_tag = if ars_pct < 100 {
-                    format!(" [ARS {ars_pct}%]")
-                } else {
-                    String::new()
-                };
+                let scale_tag = format_title_scale_tag(scale_reason, scale_pct);
                 v.set_title(&format!(
                     "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
                     route_cn,
                     stream_w,
                     stream_h,
-                    ars_tag,
+                    scale_tag,
                     fps_recent,
                     current_rx_kbps as f64 / 1000.0,
                     rtt_ms,
@@ -1648,7 +1758,8 @@ async fn main() -> Result<()> {
                     audio_device_label: audio_device_label.clone(),
                     stream_width: stream_w,
                     stream_height: stream_h,
-                    ars_scale_pct: ars_pct,
+                    ars_scale_pct: scale_pct,
+                    scale_reason,
                     passthrough_active: passthrough_mode,
                     resolution_overridden: remote_res_modified,
                 });
@@ -1742,6 +1853,17 @@ async fn main() -> Result<()> {
                                             ));
                                         }
                                         let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                                        let (dl_scale_reason, dl_scale_pct) =
+                                            classify_stream_scale(
+                                                last_frame_flags,
+                                                new_w,
+                                                new_w,
+                                                remote_res_modified,
+                                                is_active_display_gdi(
+                                                    &display_list,
+                                                    active_display_index,
+                                                ),
+                                            );
                                         v.update_hud_telemetry(HudTelemetry {
                                             route_label: route_cn.to_string(),
                                             rtt_ms,
@@ -1757,7 +1879,8 @@ async fn main() -> Result<()> {
                                             audio_device_label: audio_device_label.clone(),
                                             stream_width: new_w,
                                             stream_height: new_h,
-                                            ars_scale_pct: 100,
+                                            ars_scale_pct: dl_scale_pct,
+                                            scale_reason: dl_scale_reason,
                                             passthrough_active: passthrough_mode,
                                             resolution_overridden: remote_res_modified,
                                         });
@@ -1952,6 +2075,8 @@ async fn main() -> Result<()> {
         let batch_len = ready_batch.len();
         for (batch_idx, frame) in ready_batch.into_iter().enumerate() {
             acked_frame_id = frame.frame_id;
+            let prev_frame_flags = last_frame_flags;
+            last_frame_flags = frame.frame_flags;
             let is_kf = (frame.frame_flags & frame_flags::KEYFRAME) != 0;
             if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
                 cursor_separated_frames += 1;
@@ -1994,12 +2119,26 @@ async fn main() -> Result<()> {
                     u32::from(frame.height),
                 ) {
                     Ok(rebuilt) => {
-                        let prev_ars = derive_ars_scale_pct(stream_w, native_w);
+                        let gdi_display =
+                            is_active_display_gdi(&display_list, active_display_index);
+                        let (prev_reason, prev_pct) = classify_stream_scale(
+                            prev_frame_flags,
+                            stream_w,
+                            native_w,
+                            remote_res_modified,
+                            gdi_display,
+                        );
                         decoder = rebuilt;
                         stream_w = frame.width;
                         stream_h = frame.height;
                         consecutive_decode_errors = 0;
-                        let new_ars = derive_ars_scale_pct(stream_w, native_w);
+                        let (new_reason, new_pct) = classify_stream_scale(
+                            last_frame_flags,
+                            stream_w,
+                            native_w,
+                            remote_res_modified,
+                            gdi_display,
+                        );
                         if let Some(v) = viewer.as_mut() {
                             let gpu_fallback_res = pending_res.as_ref().is_some_and(|p| {
                                 !p.is_restore && (stream_w != native_w || stream_h != native_h)
@@ -2010,11 +2149,23 @@ async fn main() -> Result<()> {
                                 v.show_hud_toast(&format!(
                                     "⚠ 远端不支持系统切换，已自动启用 GPU 缩放 {stream_w}×{stream_h}"
                                 ));
-                            } else if new_ars < 100 && !remote_res_modified {
+                            } else if new_reason == StreamScaleReason::NetworkArs
+                                && new_pct < 100
+                                && !remote_res_modified
+                            {
                                 v.show_hud_toast(&format!(
-                                    "⚡ 弱网自适应流畅模式：{stream_w}×{stream_h}（{new_ars}%）"
+                                    "⚡ 弱网自适应流畅模式：{stream_w}×{stream_h}（{new_pct}%）"
                                 ));
-                            } else if prev_ars < 100 && !remote_res_modified {
+                            } else if new_reason == StreamScaleReason::GdiFallback
+                                && !remote_res_modified
+                            {
+                                v.show_hud_toast(&format!(
+                                    "ℹ 远端切换至兼容采集模式：{stream_w}×{stream_h}"
+                                ));
+                            } else if prev_reason == StreamScaleReason::NetworkArs
+                                && prev_pct < 100
+                                && !remote_res_modified
+                            {
                                 v.show_hud_toast(&format!(
                                     "✓ 网络恢复，已切回原生 {stream_w}×{stream_h}"
                                 ));
@@ -2034,7 +2185,8 @@ async fn main() -> Result<()> {
                                 audio_device_label: audio_device_label.clone(),
                                 stream_width: stream_w,
                                 stream_height: stream_h,
-                                ars_scale_pct: new_ars,
+                                ars_scale_pct: new_pct,
+                                scale_reason: new_reason,
                                 passthrough_active: passthrough_mode,
                                 resolution_overridden: remote_res_modified,
                             });
@@ -2201,6 +2353,7 @@ mod tests {
         let def = Args::try_parse_from(["sw-client"]).expect("default args");
         assert!(def.audio_device.is_empty());
         assert_eq!(def.audio_volume, 100);
+        assert!(!def.no_ars);
 
         let custom = Args::try_parse_from([
             "sw-client",
@@ -2208,10 +2361,78 @@ mod tests {
             "{0.0.0.00000000}.{abc-123}",
             "--audio-volume",
             "135",
+            "--no-ars",
         ])
         .expect("audio args");
         assert_eq!(custom.audio_device, "{0.0.0.00000000}.{abc-123}");
         assert_eq!(custom.audio_volume, 135);
+        assert!(custom.no_ars);
+    }
+
+    #[test]
+    fn classify_stream_scale_and_title_tag_distinguish_ars_gdi_manual_and_legacy() {
+        // 1. Native DXGI 100% -> None
+        assert_eq!(
+            classify_stream_scale(frame_flags::CURSOR_SEPARATED, 3840, 3840, false, false),
+            (StreamScaleReason::None, 100)
+        );
+        assert_eq!(format_title_scale_tag(StreamScaleReason::None, 100), "");
+
+        // 2. Genuine network ARS 75% -> NetworkArs
+        assert_eq!(
+            classify_stream_scale(frame_flags::ARS_SCALED, 2880, 3840, false, false),
+            (StreamScaleReason::NetworkArs, 75)
+        );
+        assert_eq!(
+            format_title_scale_tag(StreamScaleReason::NetworkArs, 75),
+            " [ARS 75%]"
+        );
+
+        // 3. GDI fallback native 100% (4K) -> GdiFallback(100), never ARS!
+        assert_eq!(
+            classify_stream_scale(frame_flags::CAPTURE_GDI_FALLBACK, 3840, 3840, false, false),
+            (StreamScaleReason::GdiFallback, 100)
+        );
+        assert_eq!(
+            format_title_scale_tag(StreamScaleReason::GdiFallback, 100),
+            " [GDI 原生]"
+        );
+
+        // 4. GDI fallback >4K capped (5K -> 4K = 75%) -> GdiFallback(75), NEVER NetworkArs!
+        assert_eq!(
+            classify_stream_scale(frame_flags::CAPTURE_GDI_FALLBACK, 3840, 5120, false, false),
+            (StreamScaleReason::GdiFallback, 75)
+        );
+        assert_eq!(
+            format_title_scale_tag(StreamScaleReason::GdiFallback, 75),
+            " [GDI 兼容 75%]"
+        );
+
+        // 5. Legacy host (no new flag bits) reporting `[gdi_gpu_fallback]` in DisplayInfo name -> GdiFallback
+        assert_eq!(
+            classify_stream_scale(0, 1920, 3840, false, true),
+            (StreamScaleReason::GdiFallback, 50)
+        );
+
+        // 6. Legacy host without new flag bits and without GDI display name -> backward-compatible NetworkArs
+        assert_eq!(
+            classify_stream_scale(0, 1920, 3840, false, false),
+            (StreamScaleReason::NetworkArs, 50)
+        );
+
+        // 7. User manual GPU-scaled resolution -> ManualGpuScale (never ARS!)
+        assert_eq!(
+            classify_stream_scale(frame_flags::MANUAL_GPU_SCALED, 1920, 3840, false, false),
+            (StreamScaleReason::ManualGpuScale, 50)
+        );
+        assert_eq!(
+            classify_stream_scale(0, 1920, 3840, true, false),
+            (StreamScaleReason::ManualGpuScale, 50)
+        );
+        assert_eq!(
+            format_title_scale_tag(StreamScaleReason::ManualGpuScale, 50),
+            " [GPU缩放]"
+        );
     }
 
     #[test]

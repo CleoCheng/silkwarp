@@ -73,9 +73,9 @@ mod win_impl {
                 },
                 Gdi::{
                     BitBlt, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
-                    GetObjectW, InvalidateRect, ReleaseDC, SelectObject, SetStretchBltMode,
-                    StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR,
-                    DIB_RGB_COLORS, SRCCOPY,
+                    GetObjectW, InvalidateRect, ReleaseDC, SelectObject, SetBrushOrgEx,
+                    SetStretchBltMode, StretchBlt, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+                    DIB_RGB_COLORS, HALFTONE, SRCCOPY,
                 },
             },
             UI::{
@@ -119,6 +119,8 @@ mod win_impl {
             hbm: windows::Win32::Graphics::Gdi::HBITMAP,
             bits_ptr: *mut u8,
             last_hcursor: isize,
+            frame_count: u64,
+            accum_capture_us: u64,
         },
     }
 
@@ -201,6 +203,8 @@ mod win_impl {
         gdi_probe_buf: Option<GdiProbeBuffer>,
         consecutive_black_frames: u32,
         last_reprobe_at: Instant,
+        gdi_dxgi_probe_failures: u32,
+        dxgi_probed_from_gdi: bool,
         last_known_desktop_name: Option<String>,
         virtual_display: Option<VirtualDisplayGuard>,
         active_device_name: Option<String>,
@@ -242,6 +246,74 @@ mod win_impl {
         left: i32,
         top: i32,
         is_primary: bool,
+    }
+
+    /// Exponential backoff schedule for non-black Tier-3 GDI -> Tier-1 DXGI self-heal probes.
+    /// Prevents permanent lock-in after transient UAC/DWM/driver glitches while avoiding
+    /// oscillation loops on permanently broken IddCx virtual displays.
+    pub(crate) const GDI_DXGI_PROBE_BASE_SECS: u64 = 20;
+    pub(crate) const GDI_DXGI_PROBE_MAX_SECS: u64 = 300;
+    pub(crate) const GDI_DXGI_STABLE_RESET_FRAMES: u64 = 3;
+    pub(crate) const GDI_DXGI_STABLE_RESET_SECS: u64 = 10;
+
+    /// Returns true ONLY when DWM/GDI pixels demonstrably changed while DXGI delivered no pixel update.
+    /// Never evicts a healthy DXGI duplication on a completely static desktop or hardware-cursor-only movement.
+    pub(crate) fn should_declare_dxgi_frozen(
+        gdi_pixels_changed: bool,
+        dxgi_real_frames: u64,
+        last_gdi_hash: u64,
+        cur_hash: u64,
+    ) -> bool {
+        let _ = dxgi_real_frames;
+        gdi_pixels_changed && last_gdi_hash != 0 && cur_hash != 0 && cur_hash != last_gdi_hash
+    }
+
+    /// Computes Tier-3 GDI capture dimensions for physical monitor `(phys_w, phys_h)`.
+    ///
+    /// Clarity-first contract:
+    /// - Up to and including 4K UHD (`<= 3840x2160`): ALWAYS capture 1:1 native via `BitBlt(SRCCOPY)`
+    ///   with zero CPU downscaling (preserves 1px CJK strokes and avoids slow GDI software StretchBlt!).
+    /// - Above 4K (`> 3840` wide or `> 2160` tall, e.g. 5K/6K/8K ultrawide): preserve exact aspect ratio
+    ///   within a `3840x2160` ceiling (even-aligned) and scale ONLY via `HALFTONE` + `SetBrushOrgEx(0, 0)`.
+    pub(crate) fn compute_gdi_capture_dims(phys_w: u32, phys_h: u32) -> (u32, u32) {
+        let pw = (phys_w & !1).max(640);
+        let ph = (phys_h & !1).max(480);
+        const MAX_GDI_NATIVE_W: u32 = 3840;
+        const MAX_GDI_NATIVE_H: u32 = 2160;
+        if pw <= MAX_GDI_NATIVE_W && ph <= MAX_GDI_NATIVE_H {
+            return (pw, ph);
+        }
+        let scale_w = f64::from(MAX_GDI_NATIVE_W) / f64::from(pw);
+        let scale_h = f64::from(MAX_GDI_NATIVE_H) / f64::from(ph);
+        let s = scale_w.min(scale_h);
+        let cap_w = (((f64::from(pw) * s).round() as u32) & !1).clamp(640, MAX_GDI_NATIVE_W);
+        let cap_h = (((f64::from(ph) * s).round() as u32) & !1).clamp(480, MAX_GDI_NATIVE_H);
+        (cap_w, cap_h)
+    }
+
+    pub(crate) fn gdi_dxgi_probe_interval(consecutive_failures: u32) -> Duration {
+        let exp = consecutive_failures.min(4);
+        let secs = GDI_DXGI_PROBE_BASE_SECS.saturating_mul(1u64 << exp);
+        Duration::from_secs(secs.min(GDI_DXGI_PROBE_MAX_SECS))
+    }
+
+    pub(crate) fn should_probe_dxgi_from_gdi(
+        on_secure_desktop: bool,
+        cooldown_elapsed: bool,
+        consecutive_black_frames: u32,
+        elapsed_since_last_probe: Duration,
+        consecutive_probe_failures: u32,
+    ) -> bool {
+        if on_secure_desktop || !cooldown_elapsed {
+            return false;
+        }
+        // Black-screen fast recovery (monitor waking from sleep): keep 2s cadence.
+        if consecutive_black_frames >= 15 {
+            return elapsed_since_last_probe >= Duration::from_secs(2);
+        }
+        // Non-black live desktop: periodic low-overhead recovery with exponential backoff
+        // 20s -> 40s -> 80s -> 160s -> 300s (cap).
+        elapsed_since_last_probe >= gdi_dxgi_probe_interval(consecutive_probe_failures)
     }
 
     fn utf16z_to_string(slice: &[u16]) -> String {
@@ -420,6 +492,8 @@ mod win_impl {
                         gdi_probe_buf: None,
                         consecutive_black_frames: 0,
                         last_reprobe_at: Instant::now(),
+                        gdi_dxgi_probe_failures: 0,
+                        dxgi_probed_from_gdi: false,
                         last_known_desktop_name: initial_desktop,
                         virtual_display: None,
                         active_device_name: Some(opened.device_name),
@@ -439,8 +513,9 @@ mod win_impl {
 
             // Resilient fallback: create hardware D3D11 device + persistent zero-alloc DIBSection BitBlt + GetCursorInfo!
             let (device, context) = Self::create_d3d11_device(None)?;
-            let width = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
-            let height = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+            let phys_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
+            let phys_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
+            let (width, height) = compute_gdi_capture_dims(phys_w, phys_h);
             let (hdc_mem, hbm, bits_ptr) = create_gdi_dib_section(width, height)?;
             let fallback_dev_name = resolve_device_name_from_point(0, 0);
             let mut cap = Self {
@@ -451,13 +526,15 @@ mod win_impl {
                     hbm,
                     bits_ptr,
                     last_hcursor: 0,
+                    frame_count: 0,
+                    accum_capture_us: 0,
                 },
                 width,
                 height,
                 monitor_left: 0,
                 monitor_top: 0,
-                monitor_phys_w: width,
-                monitor_phys_h: height,
+                monitor_phys_w: phys_w,
+                monitor_phys_h: phys_h,
                 target_output_index: output_index,
                 device_generation: 1,
                 copy_tex: None,
@@ -485,6 +562,8 @@ mod win_impl {
                 gdi_probe_buf: None,
                 consecutive_black_frames: 0,
                 last_reprobe_at: Instant::now(),
+                gdi_dxgi_probe_failures: 0,
+                dxgi_probed_from_gdi: false,
                 last_known_desktop_name: initial_desktop,
                 virtual_display: None,
                 active_device_name: fallback_dev_name,
@@ -894,8 +973,8 @@ mod win_impl {
             }
         }
 
-        /// Switches directly into Tier-3 GPU-backed GDI capture at live display dimensions
-        /// (half-scaling 4K desktops -> 1080p for 3x–4x higher FPS while preserving exact 4K physical mouse mapping!).
+        /// Switches directly into Tier-3 GPU-backed GDI capture at 1:1 native dimensions (up to 4K UHD)
+        /// preserving crisp 1px text strokes while keeping physical mouse mapping exact.
         fn switch_to_gdi_fallback(&mut self, output_index: u32, frozen_dxgi: bool) -> Result<bool> {
             self.target_output_index = output_index;
             self.last_reprobe_at = Instant::now();
@@ -919,13 +998,9 @@ mod win_impl {
             } else {
                 (self.monitor_phys_w.max(640), self.monitor_phys_h.max(480))
             };
-            // On 4K+ screens in CPU-GDI fallback, half-scale capture/encode to 1080p (4x lighter copy + 5x faster iGPU encode!)
-            // while keeping `monitor_phys_w/h` at full 4K so cursor & clicks stay pixel-exact!
-            let (cap_w, cap_h) = if phys_w > 2560 || phys_h > 1440 {
-                (((phys_w / 2) & !1).max(640), ((phys_h / 2) & !1).max(480))
-            } else {
-                (phys_w & !1, phys_h & !1)
-            };
+            // Clarity-first policy: capture 1:1 native up to 3840x2160 via zero-downscale BitBlt;
+            // only >4K screens scale aspect-preserving into 3840x2160 via HALFTONE + SetBrushOrgEx.
+            let (cap_w, cap_h) = compute_gdi_capture_dims(phys_w, phys_h);
 
             let need_new_backend = !matches!(self.backend, CaptureBackend::GdiFallback { .. });
             if need_new_backend && !was_gpu_backend {
@@ -941,6 +1016,8 @@ mod win_impl {
                     hbm,
                     bits_ptr,
                     last_hcursor: 0,
+                    frame_count: 0,
+                    accum_capture_us: 0,
                 };
                 let dims_changed = cap_w != self.width || cap_h != self.height;
                 self.width = cap_w;
@@ -971,7 +1048,7 @@ mod win_impl {
                     gen = self.device_generation,
                     frozen_dxgi,
                     last_dxgi_err = format_args!("0x{:08X}", self.last_dxgi_hresult),
-                    "Switched capture cleanly to fast GPU-backed GDI fallback"
+                    "Switched capture cleanly to native-clarity GPU-backed GDI fallback"
                 );
                 return Ok(true);
             }
@@ -1011,10 +1088,12 @@ mod win_impl {
                 .is_some_and(|n| !crate::desktop::is_secure_desktop_name(n));
 
             if global_changed {
-                // Reset 3-strike circuit breaker on genuine desktop transitions (`Default` <-> `Winlogon`).
+                // Reset 3-strike circuit breaker and GDI->DXGI backoff on genuine desktop transitions (`Default` <-> `Winlogon`).
                 self.dxgi_reinit_no_frame = 0;
                 self.dxgi_cooldown_until = None;
                 self.frozen_dxgi_fallback = false;
+                self.gdi_dxgi_probe_failures = 0;
+                self.dxgi_probed_from_gdi = false;
                 tracing::info!(
                     desktop = ?cur_name,
                     on_secure,
@@ -1062,7 +1141,8 @@ mod win_impl {
         /// Handles a DXGI `AcquireNextFrame` failure with a 3-strike zero-frame thrash circuit breaker:
         /// - Strike 1: drop old duplication, wait 80ms, retry `DuplicateOutput1`.
         /// - Strike 2: drop old duplication, wait 120ms, retry plain `IDXGIOutput1::DuplicateOutput`.
-        /// - Strike 3+: switch cleanly to GPU-backed GDI capture (15s cooldown) so we NEVER loop rebuilds at 0 FPS!
+        /// - Strike 3+: switch cleanly to GPU-backed GDI capture (15s cooldown, or exponential backoff if
+        ///   triggered during a GDI->DXGI self-heal probe) so we NEVER loop rebuilds at 0 FPS!
         pub fn handle_dxgi_failure(&mut self, output_index: u32, err_code: u32) {
             self.last_dxgi_hresult = err_code;
             if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
@@ -1080,9 +1160,17 @@ mod win_impl {
                 tracing::warn!(
                     strikes = self.dxgi_reinit_no_frame,
                     err = format_args!("0x{:08X}", err_code),
+                    probed_from_gdi = self.dxgi_probed_from_gdi,
                     "DXGI AcquireNextFrame failed repeatedly without producing a frame; tripping circuit breaker to GPU-backed GDI capture"
                 );
-                self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(15));
+                if self.dxgi_probed_from_gdi {
+                    self.gdi_dxgi_probe_failures = self.gdi_dxgi_probe_failures.saturating_add(1);
+                    self.dxgi_probed_from_gdi = false;
+                    let backoff = gdi_dxgi_probe_interval(self.gdi_dxgi_probe_failures);
+                    self.dxgi_cooldown_until = Some(Instant::now() + backoff);
+                } else {
+                    self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(15));
+                }
                 let _ = self.switch_to_wgc_or_gdi_fallback(output_index, false);
                 return;
             }
@@ -1178,6 +1266,8 @@ mod win_impl {
                 // Only clear DXGI cooldown when a virtual display topology actually changed!
                 self.dxgi_cooldown_until = None;
                 self.frozen_dxgi_fallback = false;
+                self.gdi_dxgi_probe_failures = 0;
+                self.dxgi_probed_from_gdi = false;
                 // Drop triggers IOCTL_REMOVE_VIRTUAL_DISPLAY + stops watchdog ping thread cleanly.
                 let _ = self.reinitialize(self.target_output_index);
             }
@@ -1216,6 +1306,8 @@ mod win_impl {
 
             self.dxgi_cooldown_until = None;
             self.frozen_dxgi_fallback = false;
+            self.gdi_dxgi_probe_failures = 0;
+            self.dxgi_probed_from_gdi = false;
 
             tracing::warn!(
                 desired_w,
@@ -1670,6 +1762,8 @@ mod win_impl {
                 self.last_dxgi_frame_at = Instant::now();
                 self.seeded_by_gdi = false;
                 self.frozen_dxgi_fallback = false;
+                self.gdi_dxgi_probe_failures = 0;
+                self.dxgi_probed_from_gdi = false;
                 self.nudged_zero_dxgi = false;
                 self.last_gdi_hash = 0;
                 self.input_events_since_dxgi_frame = 0;
@@ -2036,20 +2130,19 @@ mod win_impl {
             }
 
             let gdi_pixels_changed = self.last_gdi_hash != 0 && cur_hash != self.last_gdi_hash;
-            let zero_dxgi_dead = self.dxgi_real_frames == 0
-                && self.seeded_by_gdi
-                && self.nudged_zero_dxgi
-                && (self.dxgi_started_at.elapsed() >= Duration::from_millis(1400)
-                    || (self.input_events_since_dxgi_frame >= 1
-                        && self.dxgi_started_at.elapsed() >= Duration::from_millis(850)));
 
-            if gdi_pixels_changed || zero_dxgi_dead {
+            if should_declare_dxgi_frozen(
+                gdi_pixels_changed,
+                self.dxgi_real_frames,
+                self.last_gdi_hash,
+                cur_hash,
+            ) {
                 tracing::warn!(
                     gdi_pixels_changed,
-                    zero_dxgi_dead,
                     dxgi_real_frames = self.dxgi_real_frames,
                     inputs_since_dxgi = self.input_events_since_dxgi_frame,
-                    "Frozen DXGI output duplication detected while DWM/GDI desktop is live; switching seamlessly to GPU-backed GDI capture"
+                    probed_from_gdi = self.dxgi_probed_from_gdi,
+                    "Frozen DXGI output duplication verified by live DWM/GDI pixel change; switching seamlessly to fallback capture"
                 );
                 let uploaded = if let Ok(dst_tex) = self.ensure_copy_texture_dims(w, h) {
                     unsafe {
@@ -2061,11 +2154,18 @@ mod win_impl {
                     None
                 };
                 self.last_gdi_hash = cur_hash;
-                self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+                if self.dxgi_probed_from_gdi {
+                    self.gdi_dxgi_probe_failures = self.gdi_dxgi_probe_failures.saturating_add(1);
+                    self.dxgi_probed_from_gdi = false;
+                    let backoff = gdi_dxgi_probe_interval(self.gdi_dxgi_probe_failures);
+                    self.dxgi_cooldown_until = Some(Instant::now() + backoff);
+                } else {
+                    self.dxgi_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+                }
                 let _ = self.switch_to_wgc_or_gdi_fallback(out_idx, true);
                 let (os_shape, os_state) = self.poll_os_cursor_hybrid(self.last_shape_id == 0);
-                // Only emit the pre-uploaded 4K texture if the new backend kept identical dimensions
-                // (if GDI fallback half-scaled 4K -> 1080p, let sw-host rebuild the 1080p encoder first!).
+                // Only emit the pre-uploaded texture if the new backend kept identical dimensions
+                // (if GDI fallback scaled >4K down to 4K ceiling, let sw-host rebuild the encoder first!).
                 let same_dims = self.width == w && self.height == h;
                 return uploaded.filter(|_| same_dims).map(|tex| CapturedFrame {
                     texture: Some(tex),
@@ -2343,6 +2443,19 @@ mod win_impl {
                         self.seeded_by_gdi = false;
                         self.input_events_since_dxgi_frame = 0;
                         self.last_gdi_hash = 0;
+                        if self.dxgi_probed_from_gdi
+                            && self.dxgi_real_frames >= GDI_DXGI_STABLE_RESET_FRAMES
+                            && self.dxgi_started_at.elapsed()
+                                >= Duration::from_secs(GDI_DXGI_STABLE_RESET_SECS)
+                        {
+                            tracing::info!(
+                                real_frames = self.dxgi_real_frames,
+                                "DXGI recovered from Tier-3 GDI remained stable >=10s; resetting exponential backoff"
+                            );
+                            self.gdi_dxgi_probe_failures = 0;
+                            self.dxgi_probed_from_gdi = false;
+                            self.frozen_dxgi_fallback = false;
+                        }
                     }
                     out_tex = Some(dst);
                 }
@@ -2357,12 +2470,147 @@ mod win_impl {
             })
         }
 
+        /// Non-destructive atomic probe from Tier-3 GDI -> Tier-1 DXGI:
+        /// opens a candidate DXGI duplication WITHOUT tearing down the active GDI DIB buffer first,
+        /// runs a 60ms liveness pre-check, and only commits the switch if healthy (zero flicker / zero
+        /// encoder rebuild on failure).
+        fn try_recover_dxgi_from_gdi(&mut self) -> bool {
+            self.last_reprobe_at = Instant::now();
+            let latest_gdi_hash = if self.consecutive_black_frames == 0 {
+                if let CaptureBackend::GdiFallback { bits_ptr, .. } = &self.backend {
+                    unsafe { hash_dib_sparse(*bits_ptr, self.width, self.height) }
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let opened = match Self::try_open_dxgi(self.target_output_index, false) {
+                Ok(o) => o,
+                Err(err) => {
+                    self.gdi_dxgi_probe_failures = self.gdi_dxgi_probe_failures.saturating_add(1);
+                    tracing::debug!(
+                        %err,
+                        failures = self.gdi_dxgi_probe_failures,
+                        next_probe_secs = gdi_dxgi_probe_interval(self.gdi_dxgi_probe_failures).as_secs(),
+                        "Periodic GDI->DXGI self-heal probe could not open DXGI; staying on GDI"
+                    );
+                    return false;
+                }
+            };
+
+            if self.frozen_dxgi_fallback {
+                unsafe {
+                    let _ = InvalidateRect(None, None, false);
+                }
+            }
+            let mut probe_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut probe_res = None;
+            let acq = unsafe {
+                opened
+                    .duplication
+                    .AcquireNextFrame(60, &mut probe_info, &mut probe_res)
+            };
+            match acq {
+                Ok(()) => {
+                    drop(probe_res);
+                    unsafe {
+                        let _ = opened.duplication.ReleaseFrame();
+                    }
+                    if probe_info.AccumulatedFrames == 0
+                        && self.frozen_dxgi_fallback
+                        && self.gdi_dxgi_probe_failures > 0
+                    {
+                        self.gdi_dxgi_probe_failures =
+                            self.gdi_dxgi_probe_failures.saturating_add(1);
+                        tracing::debug!(
+                            failures = self.gdi_dxgi_probe_failures,
+                            next_probe_secs =
+                                gdi_dxgi_probe_interval(self.gdi_dxgi_probe_failures).as_secs(),
+                            "GDI->DXGI liveness probe saw 0 accumulated frames on previously frozen output; keeping GDI"
+                        );
+                        return false;
+                    }
+                }
+                Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    if self.frozen_dxgi_fallback && self.gdi_dxgi_probe_failures > 0 {
+                        self.gdi_dxgi_probe_failures =
+                            self.gdi_dxgi_probe_failures.saturating_add(1);
+                        tracing::debug!(
+                            failures = self.gdi_dxgi_probe_failures,
+                            next_probe_secs =
+                                gdi_dxgi_probe_interval(self.gdi_dxgi_probe_failures).as_secs(),
+                            "GDI->DXGI liveness probe timed out on previously frozen output; keeping GDI"
+                        );
+                        return false;
+                    }
+                }
+                Err(err) => {
+                    self.last_dxgi_hresult = err.code().0 as u32;
+                    self.gdi_dxgi_probe_failures = self.gdi_dxgi_probe_failures.saturating_add(1);
+                    tracing::debug!(
+                        %err,
+                        failures = self.gdi_dxgi_probe_failures,
+                        next_probe_secs =
+                            gdi_dxgi_probe_interval(self.gdi_dxgi_probe_failures).as_secs(),
+                        "GDI->DXGI liveness probe AcquireNextFrame failed; keeping GDI without rebuild"
+                    );
+                    return false;
+                }
+            }
+
+            let preserved_hash = if latest_gdi_hash != 0 {
+                latest_gdi_hash
+            } else {
+                self.last_gdi_hash
+            };
+            self.device = opened.device;
+            self.context = opened.context;
+            self.backend = CaptureBackend::Dxgi {
+                duplication: Some(opened.duplication),
+                output_index: self.target_output_index,
+                pointer_buf: Vec::with_capacity(64 * 1024),
+            };
+            self.width = opened.width;
+            self.height = opened.height;
+            self.monitor_left = opened.left;
+            self.monitor_top = opened.top;
+            self.monitor_phys_w = opened.width;
+            self.monitor_phys_h = opened.height;
+            self.active_device_name = Some(opened.device_name);
+            self.copy_tex = None;
+            self.device_generation = self.device_generation.wrapping_add(1);
+            self.consecutive_black_frames = 0;
+            self.dxgi_empty_timeouts = 0;
+            self.dxgi_reinit_no_frame = 0;
+            self.dxgi_real_frames = 0;
+            self.dxgi_started_at = Instant::now();
+            self.last_dxgi_frame_at = Instant::now();
+            self.seeded_by_gdi = false;
+            self.nudged_zero_dxgi = false;
+            self.last_gdi_hash = preserved_hash;
+            self.last_gdi_probe_at = None;
+            self.input_events_since_dxgi_frame = 0;
+            self.gdi_probe_buf = None;
+            self.dxgi_probed_from_gdi = true;
+            self.backend_name = "dxgi_duplication";
+            tracing::info!(
+                width = opened.width,
+                height = opened.height,
+                display = %opened.desc_label,
+                gen = self.device_generation,
+                "Recovered Tier-1 DXGI Desktop Duplication atomically from Tier-3 GDI fallback"
+            );
+            true
+        }
+
         fn capture_next_gdi(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
             if timeout_ms > 1 {
                 std::thread::sleep(Duration::from_millis(u64::from(timeout_ms - 1).min(8)));
             }
-            // Live resolution hot-plug check: compare against physical monitor dimensions (so 4K -> 1080p
-            // fast GDI scaling never falsely triggers a topology reinitialize!).
+            // Live resolution hot-plug check: compare against physical monitor dimensions (so >4K
+            // ceiling scaling never falsely triggers a topology reinitialize!).
             let is_primary = self.monitor_left == 0 && self.monitor_top == 0;
             if is_primary {
                 let live_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
@@ -2380,20 +2628,26 @@ mod win_impl {
                 }
             }
 
-            // If recent GDI captures are solid black (e.g. monitor was asleep or locked/IDD transition)
-            // and the DXGI thrash cooldown has elapsed, probe DXGI across all adapters to recover a live output!
+            // Periodic non-destructive DXGI self-heal probe:
+            // - Black screen (>=15 frames): 2s fast recovery cadence;
+            // - Live desktop: exponential backoff 20s -> 40s -> 80s -> 160s -> 300s (never during secure desktop).
+            let on_secure_desktop = self
+                .last_known_desktop_name
+                .as_deref()
+                .is_some_and(crate::desktop::is_secure_desktop_name);
             let cooldown_ok = self
                 .dxgi_cooldown_until
                 .map(|t| Instant::now() >= t)
                 .unwrap_or(true);
-            if cooldown_ok
-                && self.consecutive_black_frames >= 15
-                && self.last_reprobe_at.elapsed() >= Duration::from_secs(2)
+            if should_probe_dxgi_from_gdi(
+                on_secure_desktop,
+                cooldown_ok,
+                self.consecutive_black_frames,
+                self.last_reprobe_at.elapsed(),
+                self.gdi_dxgi_probe_failures,
+            ) && self.try_recover_dxgi_from_gdi()
             {
-                let _ = self.reinitialize(self.target_output_index);
-                if matches!(self.backend, CaptureBackend::Dxgi { .. }) {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
 
             let w = self.width;
@@ -2411,20 +2665,25 @@ mod win_impl {
                 hdc_mem,
                 bits_ptr,
                 last_hcursor,
+                frame_count,
+                accum_capture_us,
                 ..
             } = &mut self.backend
             else {
                 unreachable!();
             };
 
+            let cap_t0 = Instant::now();
             let bitblt_ok;
             let is_black;
             unsafe {
                 let hdc_screen = GetDC(None);
                 // SRCCOPY without CAPTUREBLT excludes hardware cursor cleanly and writes directly into persistent DIB.
-                // When half-scaling 4K -> 1080p on iGPU fallback, StretchBlt(COLORONCOLOR) cuts copy & encode by 4x!
+                // Up to 4K UHD (<=3840x2160) ALWAYS runs 1:1 native BitBlt with zero CPU downscaling!
+                // Only >4K screens scale via HALFTONE + SetBrushOrgEx(0, 0).
                 if w != phys_w || h != phys_h {
-                    let _ = SetStretchBltMode(*hdc_mem, COLORONCOLOR);
+                    let _ = SetStretchBltMode(*hdc_mem, HALFTONE);
+                    let _ = SetBrushOrgEx(*hdc_mem, 0, 0, None);
                     bitblt_ok = StretchBlt(
                         *hdc_mem,
                         0,
@@ -2478,6 +2737,20 @@ mod win_impl {
                         visible,
                     });
                 }
+            }
+            *frame_count = frame_count.saturating_add(1);
+            *accum_capture_us = accum_capture_us.saturating_add(cap_t0.elapsed().as_micros() as u64);
+            if *frame_count % 60 == 0 {
+                let avg_ms = (*accum_capture_us as f64) / 60_000.0;
+                tracing::debug!(
+                    width = w,
+                    height = h,
+                    phys_w,
+                    phys_h,
+                    avg_capture_ms = format!("{avg_ms:.2}"),
+                    "Tier-3 GDI capture cadence"
+                );
+                *accum_capture_us = 0;
             }
 
             if !bitblt_ok {
@@ -2879,5 +3152,118 @@ mod tests {
             cur_w,
             cur_h
         );
+    }
+
+    #[test]
+    fn gdi_capture_dims_keeps_native_1to1_up_to_4k_and_preserves_aspect_above_4k() {
+        assert_eq!(win_impl::compute_gdi_capture_dims(1920, 1080), (1920, 1080));
+        assert_eq!(win_impl::compute_gdi_capture_dims(2560, 1440), (2560, 1440));
+        assert_eq!(win_impl::compute_gdi_capture_dims(3840, 2160), (3840, 2160));
+        assert_eq!(win_impl::compute_gdi_capture_dims(5120, 2880), (3840, 2160));
+        assert_eq!(win_impl::compute_gdi_capture_dims(5120, 1440), (3840, 1080));
+        assert_eq!(win_impl::compute_gdi_capture_dims(7680, 4320), (3840, 2160));
+    }
+
+    #[test]
+    fn frozen_dxgi_predicate_requires_real_gdi_pixel_change() {
+        // Static desktop or hardware cursor move (no GDI pixel change): NEVER declare DXGI frozen!
+        assert!(!win_impl::should_declare_dxgi_frozen(false, 0, 111, 111));
+        assert!(!win_impl::should_declare_dxgi_frozen(false, 0, 111, 222));
+        assert!(!win_impl::should_declare_dxgi_frozen(false, 50, 111, 222));
+        // Zero/uninitialized hashes must not trigger false positives
+        assert!(!win_impl::should_declare_dxgi_frozen(true, 0, 0, 222));
+        assert!(!win_impl::should_declare_dxgi_frozen(true, 0, 111, 0));
+        assert!(!win_impl::should_declare_dxgi_frozen(true, 0, 111, 111));
+        // Real GDI pixel change with distinct non-zero hashes declares DXGI frozen
+        assert!(win_impl::should_declare_dxgi_frozen(true, 0, 111, 222));
+        assert!(win_impl::should_declare_dxgi_frozen(true, 42, 111, 222));
+    }
+
+    #[test]
+    fn gdi_dxgi_recovery_backoff_schedule_and_secure_desktop_gate() {
+        use std::time::Duration;
+        // Exponential backoff schedule: 20s -> 40s -> 80s -> 160s -> 300s (cap)
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(0), Duration::from_secs(20));
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(1), Duration::from_secs(40));
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(2), Duration::from_secs(80));
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(3), Duration::from_secs(160));
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(4), Duration::from_secs(300));
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(5), Duration::from_secs(300));
+        assert_eq!(win_impl::gdi_dxgi_probe_interval(6), Duration::from_secs(300));
+
+        // Secure desktop (Winlogon/UAC) ALWAYS suppresses probe
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            true,
+            true,
+            0,
+            Duration::from_secs(600),
+            0
+        ));
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            true,
+            true,
+            30,
+            Duration::from_secs(10),
+            0
+        ));
+        // Active cooldown ALWAYS suppresses probe
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            false,
+            false,
+            0,
+            Duration::from_secs(600),
+            0
+        ));
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            false,
+            false,
+            30,
+            Duration::from_secs(10),
+            0
+        ));
+        // Solid-black >= 15 frames keeps fast 2s cadence regardless of failure count
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            false,
+            true,
+            15,
+            Duration::from_secs(1),
+            4
+        ));
+        assert!(win_impl::should_probe_dxgi_from_gdi(
+            false,
+            true,
+            15,
+            Duration::from_secs(2),
+            4
+        ));
+        // Live non-black desktop respects exponential backoff
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            false,
+            true,
+            0,
+            Duration::from_secs(19),
+            0
+        ));
+        assert!(win_impl::should_probe_dxgi_from_gdi(
+            false,
+            true,
+            0,
+            Duration::from_secs(20),
+            0
+        ));
+        assert!(!win_impl::should_probe_dxgi_from_gdi(
+            false,
+            true,
+            0,
+            Duration::from_secs(79),
+            2
+        ));
+        assert!(win_impl::should_probe_dxgi_from_gdi(
+            false,
+            true,
+            0,
+            Duration::from_secs(80),
+            2
+        ));
     }
 }

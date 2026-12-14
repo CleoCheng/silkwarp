@@ -21,7 +21,8 @@ mod win_impl {
     use std::sync::mpsc::{self, Receiver, Sender};
     use std::time::Duration;
     use sw_codec_win::{
-        create_gpu_texture, upload_nv12_to_texture_cached, DecodedNv12Frame, GpuColorConverter,
+        create_gpu_texture, upload_nv12_to_texture_cached, ColorConversionDirection,
+        DecodedNv12Frame, GpuColorConverter,
     };
     use sw_proto::{cursor::CursorShape, DisplayInfo, InputEvent, RemoteSystemAction};
     use windows::{
@@ -65,13 +66,13 @@ mod win_impl {
                     TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
                     GWL_STYLE, HICON, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
                     MSG, MSGFLT_ALLOW, PM_REMOVE, SC_KEYMENU, SM_CXSCREEN, SM_CYSCREEN,
-                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+                    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
                     SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
-                    WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
-                    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WM_SYSCOMMAND,
-                    WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-                    WS_VISIBLE,
+                    WM_DPICHANGED, WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+                    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+                    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
+                    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+                    WS_POPUP, WS_VISIBLE,
                 },
             },
         },
@@ -369,6 +370,23 @@ mod win_impl {
                 }
                 return LRESULT(0);
             }
+            WM_DPICHANGED => {
+                // Keep window dimensions aligned with Windows' Per-Monitor V2 DPI suggestion so dragging
+                // between 100% and 150%/200% 4K monitors never triggers blurry DWM bitmap upscaling.
+                if lparam.0 != 0 {
+                    let suggested = &*(lparam.0 as *const RECT);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        (suggested.right - suggested.left).max(64),
+                        (suggested.bottom - suggested.top).max(64),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                return LRESULT(0);
+            }
             WM_CLOSE => {
                 emit_event(ViewerEvent::Closed);
                 PostQuitMessage(0);
@@ -559,7 +577,13 @@ mod win_impl {
                 let _ = ShowWindow(hwnd, SW_SHOW);
                 let _ = SetForegroundWindow(hwnd);
                 let _ = SetFocus(hwnd);
-                (hwnd, scaled_w, scaled_h)
+                // Measure exact physical client area (excluding borders/titlebar) so the initial
+                // SwapChain backbuffer matches 1:1 physical pixels without first-frame DXGI stretch.
+                let mut init_rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut init_rc);
+                let bb_init_w = (init_rc.right - init_rc.left).max(64) as u32;
+                let bb_init_h = (init_rc.bottom - init_rc.top).max(64) as u32;
+                (hwnd, bb_init_w, bb_init_h)
             };
 
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
@@ -940,20 +964,28 @@ mod win_impl {
                     conv.clear_view_cache();
                 }
                 unsafe {
-                    if self
-                        .swap_chain
-                        .ResizeBuffers(
-                            0,
-                            client_w,
-                            client_h,
-                            DXGI_FORMAT_UNKNOWN,
-                            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
-                        )
-                        .is_ok()
-                    {
-                        self.bb_w = client_w;
-                        self.bb_h = client_h;
-                        self.converter = None;
+                    match self.swap_chain.ResizeBuffers(
+                        0,
+                        client_w,
+                        client_h,
+                        DXGI_FORMAT_UNKNOWN,
+                        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                    ) {
+                        Ok(()) => {
+                            self.bb_w = client_w;
+                            self.bb_h = client_h;
+                            self.converter = None;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                client_w,
+                                client_h,
+                                bb_w = self.bb_w,
+                                bb_h = self.bb_h,
+                                "SwapChain ResizeBuffers failed; preserving previous backbuffer size and retrying next frame"
+                            );
+                        }
                     }
                 }
             }
@@ -974,13 +1006,14 @@ mod win_impl {
                 || self.bb_h != out_h
                 || self.converter.is_none()
             {
-                self.converter = Some(GpuColorConverter::new_scaled(
+                self.converter = Some(GpuColorConverter::new_scaled_with_direction(
                     &self.device,
                     &self.context,
                     frame.width,
                     frame.height,
                     out_w,
                     out_h,
+                    ColorConversionDirection::Nv12ToBgra,
                 )?);
                 self.video_w = frame.width;
                 self.video_h = frame.height;
@@ -1265,4 +1298,4 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{NativeViewerWindow, ViewerEvent};
 #[cfg(windows)]
-pub use hud_toolbar::{HudAction, HudHotkeyHints, HudTelemetry};
+pub use hud_toolbar::{HudAction, HudHotkeyHints, HudTelemetry, StreamScaleReason};

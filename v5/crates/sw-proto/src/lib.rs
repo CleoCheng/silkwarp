@@ -120,6 +120,12 @@ pub mod frame_flags {
     /// Indicates cursor was cleanly excluded from the video texture (rendered via independent cursor channel).
     pub const CURSOR_SEPARATED: u16 = 1 << 2;
     pub const IS_PARITY_SHARD: u16 = 1 << 3;
+    /// Host is actively encoding below native resolution due to network ARS.
+    pub const ARS_SCALED: u16 = 1 << 4;
+    /// Host is capturing via Tier-3 GDI fallback (not zero-copy DXGI/WGC).
+    pub const CAPTURE_GDI_FALLBACK: u16 = 1 << 5;
+    /// Host is applying a user-requested manual GPU-scale resolution override.
+    pub const MANUAL_GPU_SCALED: u16 = 1 << 6;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,6 +310,18 @@ pub enum ResolutionRequest {
     Set { width: u16, height: u16 },
 }
 
+/// Parsed per-session ARS policy instruction carried inside [`ControlReconfig`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArsModeRequest {
+    /// Keep the remote host's current ARS configuration unchanged (`0` or any unknown value).
+    Unchanged = 0,
+    /// Allow automatic network ARS (still subject to the host's `--no-ars` flag).
+    AutoArs = 1,
+    /// Clarity-first native lock: pin 100% native resolution, disabling automatic ARS downscaling.
+    ClarityLockNative = 2,
+}
+
 /// Live no-restart stream reconfiguration message (Client -> Host).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlReconfig {
@@ -323,6 +341,8 @@ pub struct ControlReconfig {
     pub target_width: u16,
     /// Optional target remote display height (`0` = unchanged, `0xFFFF` = restore original).
     pub target_height: u16,
+    /// Optional ARS mode override (`0` = unchanged, `1` = auto ARS, `2` = clarity-lock native 100%).
+    pub ars_mode: u8,
 }
 
 impl Default for ControlReconfig {
@@ -336,13 +356,15 @@ impl Default for ControlReconfig {
             host_mute_mode: 0,
             target_width: 0,
             target_height: 0,
+            ars_mode: 0,
         }
     }
 }
 
 impl ControlReconfig {
     pub const BASE_ENCODED_LEN: usize = 10;
-    pub const ENCODED_LEN: usize = 14;
+    pub const RESOLUTION_ENCODED_LEN: usize = 14;
+    pub const ENCODED_LEN: usize = 15;
     pub const RESOLUTION_UNCHANGED: (u16, u16) = (0, 0);
     pub const RESOLUTION_RESTORE_ORIGINAL: (u16, u16) = (u16::MAX, u16::MAX);
     pub const MIN_TARGET_WIDTH: u16 = 640;
@@ -368,6 +390,14 @@ impl ControlReconfig {
         }
     }
 
+    pub fn ars_mode_request(&self) -> ArsModeRequest {
+        match self.ars_mode {
+            1 => ArsModeRequest::AutoArs,
+            2 => ArsModeRequest::ClarityLockNative,
+            _ => ArsModeRequest::Unchanged,
+        }
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
         out.extend_from_slice(&self.target_fps.to_le_bytes());
@@ -377,13 +407,14 @@ impl ControlReconfig {
         out.push(self.host_mute_mode);
         out.extend_from_slice(&self.target_width.to_le_bytes());
         out.extend_from_slice(&self.target_height.to_le_bytes());
+        out.push(self.ars_mode);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
         if buf.len() < 8 {
             return Err(ProtoError::TooShort(buf.len()));
         }
-        let (target_width, target_height) = if buf.len() >= Self::ENCODED_LEN {
+        let (target_width, target_height) = if buf.len() >= Self::RESOLUTION_ENCODED_LEN {
             (
                 u16::from_le_bytes([buf[10], buf[11]]),
                 u16::from_le_bytes([buf[12], buf[13]]),
@@ -400,6 +431,7 @@ impl ControlReconfig {
             host_mute_mode: buf.get(9).copied().unwrap_or(0),
             target_width,
             target_height,
+            ars_mode: buf.get(14).copied().unwrap_or(0),
         })
     }
 }
@@ -843,6 +875,7 @@ mod tests {
             host_mute_mode: 2,
             target_width: 1920,
             target_height: 1080,
+            ars_mode: 2,
         };
         buf.clear();
         rc.encode(&mut buf);
@@ -947,7 +980,7 @@ mod tests {
 
     #[test]
     fn control_reconfig_14b_round_trip_and_legacy_10b_8b_compat() {
-        // 1. 14-byte round-trip with valid resolution
+        // 1. 15-byte round-trip with valid resolution
         let set_rc = ControlReconfig {
             target_bitrate_kbps: 20_000,
             target_fps: 60,
@@ -957,6 +990,7 @@ mod tests {
             host_mute_mode: 0,
             target_width: 1920,
             target_height: 1080,
+            ars_mode: 0,
         };
         let mut buf = Vec::new();
         set_rc.encode(&mut buf);
@@ -980,7 +1014,7 @@ mod tests {
         };
         buf.clear();
         restore_rc.encode(&mut buf);
-        assert_eq!(buf.len(), 14);
+        assert_eq!(buf.len(), ControlReconfig::ENCODED_LEN);
         assert_eq!(
             ControlReconfig::decode(&buf).unwrap().resolution_request(),
             ResolutionRequest::RestoreOriginal
@@ -1063,5 +1097,84 @@ mod tests {
                 height: 4320
             }
         );
+    }
+
+    #[test]
+    fn control_reconfig_v15_ars_mode_roundtrip_and_legacy_compat() {
+        assert_eq!(ControlReconfig::ENCODED_LEN, 15);
+        assert_eq!(ControlReconfig::RESOLUTION_ENCODED_LEN, 14);
+
+        // 1. 15-byte round-trip for ars_mode = 0 / 1 / 2
+        for (raw, expected) in [
+            (0u8, ArsModeRequest::Unchanged),
+            (1u8, ArsModeRequest::AutoArs),
+            (2u8, ArsModeRequest::ClarityLockNative),
+        ] {
+            let rc = ControlReconfig {
+                target_bitrate_kbps: 35_000,
+                target_fps: 60,
+                force_keyframe: true,
+                target_width: 3840,
+                target_height: 2160,
+                ars_mode: raw,
+                ..ControlReconfig::default()
+            };
+            let mut buf = Vec::new();
+            rc.encode(&mut buf);
+            assert_eq!(buf.len(), 15);
+            let dec = ControlReconfig::decode(&buf).expect("15B decode");
+            assert_eq!(dec, rc);
+            assert_eq!(dec.ars_mode_request(), expected);
+            assert_eq!(
+                dec.resolution_request(),
+                ResolutionRequest::Set {
+                    width: 3840,
+                    height: 2160
+                }
+            );
+        }
+
+        // 2. Legacy 14-byte (beta.21/22), 10-byte, and 8-byte packets decode ars_mode = 0 (Unchanged)
+        //    while 14-byte packets MUST still preserve target_width/target_height!
+        let full = ControlReconfig {
+            target_bitrate_kbps: 35_000,
+            target_fps: 60,
+            force_keyframe: true,
+            target_width: 2560,
+            target_height: 1440,
+            ars_mode: 2,
+            ..ControlReconfig::default()
+        };
+        let mut buf = Vec::new();
+        full.encode(&mut buf);
+
+        let leg14 = ControlReconfig::decode(&buf[..14]).expect("legacy 14B decode");
+        assert_eq!(leg14.target_width, 2560);
+        assert_eq!(leg14.target_height, 1440);
+        assert_eq!(leg14.ars_mode, 0);
+        assert_eq!(leg14.ars_mode_request(), ArsModeRequest::Unchanged);
+
+        let leg10 = ControlReconfig::decode(&buf[..10]).expect("legacy 10B decode");
+        assert_eq!((leg10.target_width, leg10.target_height), (0, 0));
+        assert_eq!(leg10.ars_mode, 0);
+        assert_eq!(leg10.ars_mode_request(), ArsModeRequest::Unchanged);
+
+        let leg8 = ControlReconfig::decode(&buf[..8]).expect("legacy 8B decode");
+        assert_eq!(leg8.ars_mode, 0);
+        assert_eq!(leg8.ars_mode_request(), ArsModeRequest::Unchanged);
+
+        // 3. Unknown/invalid ars_mode byte degrades safely to Unchanged
+        for bad_mode in [3u8, 42u8, 255u8] {
+            let bad = ControlReconfig {
+                ars_mode: bad_mode,
+                ..ControlReconfig::default()
+            };
+            assert_eq!(bad.ars_mode_request(), ArsModeRequest::Unchanged);
+        }
+
+        // 4. Verify new frame_flags bit positions stay disjoint
+        assert_eq!(frame_flags::ARS_SCALED, 1 << 4);
+        assert_eq!(frame_flags::CAPTURE_GDI_FALLBACK, 1 << 5);
+        assert_eq!(frame_flags::MANUAL_GPU_SCALED, 1 << 6);
     }
 }

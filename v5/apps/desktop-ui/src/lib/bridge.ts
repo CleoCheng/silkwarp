@@ -56,6 +56,7 @@ export interface PersistedSession {
   audioDeviceId: string;
   audioVolume: number;
   arsEnabled: boolean;
+  clarityLock?: boolean;
 }
 
 export interface HostServiceStatus {
@@ -173,6 +174,7 @@ export interface LaunchClientParams {
   bitrateKbps: number;
   audioDeviceId?: string;
   audioVolume?: number;
+  clarityLock?: boolean;
 }
 
 export interface StartHostParams {
@@ -212,6 +214,7 @@ const EMPTY_SESSION: PersistedSession = {
   audioDeviceId: '',
   audioVolume: 100,
   arsEnabled: true,
+  clarityLock: false,
 };
 
 const MOCK_WEB_AUDIO_DEVICES: AudioOutputDevice[] = [
@@ -673,6 +676,7 @@ function readWebSession(): PersistedSession {
       audioDeviceId: typeof parsed.audioDeviceId === 'string' ? parsed.audioDeviceId : '',
       audioVolume: clampAudioVolume(typeof parsed.audioVolume === 'number' ? parsed.audioVolume : 100),
       arsEnabled: parsed.arsEnabled !== false,
+      clarityLock: Boolean(parsed.clarityLock),
       autoUpdate: parsed.autoUpdate !== false,
     };
   } catch {
@@ -726,7 +730,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.22',
+    appVersion: '5.0.0-beta.23',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -900,6 +904,7 @@ export async function loginControlPlane(params: LoginParams): Promise<PersistedS
     audioDeviceId: prev.audioDeviceId,
     audioVolume: prev.audioVolume,
     arsEnabled: prev.arsEnabled,
+    clarityLock: Boolean(prev.clarityLock),
   };
   localStorage.setItem('sw5_web_session', JSON.stringify(sess));
   return sess;
@@ -1049,8 +1054,18 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<string>('v5_launch_viewer', { params });
   }
-  const vol = clampAudioVolume(params.audioVolume ?? readWebSession().audioVolume);
-  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M · 音量 ${vol}%)`;
+  const session = readWebSession();
+  const effectiveClarityLock = params.clarityLock ?? Boolean(session.clarityLock);
+  if (params.clarityLock !== undefined && Boolean(session.clarityLock) !== params.clarityLock) {
+    session.clarityLock = params.clarityLock;
+    try {
+      localStorage.setItem('sw5_web_session', JSON.stringify(session));
+    } catch {
+      // ignore storage errors
+    }
+  }
+  const vol = clampAudioVolume(params.audioVolume ?? session.audioVolume);
+  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M${effectiveClarityLock ? ' · 原画锁定' : ''} · 音量 ${vol}%)`;
 }
 
 export async function startNativeHost(params: StartHostParams): Promise<string> {
@@ -1101,8 +1116,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.22',
-    latestVersion: '5.0.0-beta.22',
+    currentVersion: '5.0.0-beta.23',
+    latestVersion: '5.0.0-beta.23',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

@@ -270,6 +270,66 @@ select:focus-visible {
   color: #ffffff;
 }
 
+.sw-clarity-lock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-inset);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.sw-clarity-lock-btn:hover {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: rgba(148, 163, 184, 0.28);
+  color: var(--text-primary);
+}
+
+.sw-clarity-lock-btn.active {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.28) 0%, rgba(14, 165, 233, 0.22) 100%);
+  border-color: rgba(56, 189, 248, 0.6);
+  color: #e0f2fe;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.16), 0 4px 14px rgba(14, 165, 233, 0.18);
+}
+
+.sw-clarity-lock-btn.active svg {
+  color: var(--accent-cyan);
+}
+
+.sw-clarity-lock-btn.active:hover {
+  background: linear-gradient(135deg, rgba(37, 99, 235, 0.36) 0%, rgba(14, 165, 233, 0.28) 100%);
+  border-color: rgba(56, 189, 248, 0.78);
+  color: #f0f9ff;
+}
+
+.sw-clarity-lock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  flex-shrink: 0;
+  transition: background var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.sw-clarity-lock-dot.on {
+  background: var(--accent-cyan);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
+}
+
 .sw-btn-primary {
   display: inline-flex;
   align-items: center;
@@ -837,6 +897,20 @@ select:focus-visible {
   align-items: center;
   gap: 6px;
   white-space: nowrap;
+}
+
+.sw-tip-clarity-lock {
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  background: rgba(56, 189, 248, 0.13);
+  color: #bae6fd;
+  font-weight: 500;
+}
+
+.sw-tip-clarity-lock svg {
+  color: var(--accent-cyan);
+  flex-shrink: 0;
 }
 
 .sw-kbd {

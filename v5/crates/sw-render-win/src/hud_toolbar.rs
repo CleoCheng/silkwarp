@@ -104,6 +104,20 @@ mod win_hud {
         Disconnect,
     }
 
+    /// Distinguishes why the live stream differs from native physical display dimensions or uses GDI capture
+    /// so the HUD never misleads users with `ARS 50%` on healthy 1ms LAN or GDI fallback sessions.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub enum StreamScaleReason {
+        #[default]
+        None,
+        /// Genuine weak-link Adaptive Resolution Scaling.
+        NetworkArs,
+        /// Host is running Tier-3 GDI fallback capture (100% native or >4K capped).
+        GdiFallback,
+        /// User explicitly selected a resolution degraded to GPU scaling.
+        ManualGpuScale,
+    }
+
     #[derive(Debug, Clone)]
     pub struct HudTelemetry {
         pub route_label: String,
@@ -117,6 +131,7 @@ mod win_hud {
         pub stream_width: u16,
         pub stream_height: u16,
         pub ars_scale_pct: u8,
+        pub scale_reason: StreamScaleReason,
         pub passthrough_active: bool,
         pub resolution_overridden: bool,
     }
@@ -135,6 +150,7 @@ mod win_hud {
                 stream_width: 0,
                 stream_height: 0,
                 ars_scale_pct: 100,
+                scale_reason: StreamScaleReason::None,
                 passthrough_active: false,
                 resolution_overridden: false,
             }
@@ -184,6 +200,93 @@ mod win_hud {
     #[inline]
     fn dp(scale: f32, px: i32) -> i32 {
         ((px as f32) * scale).round() as i32
+    }
+
+    pub(crate) fn is_scale_warning(telemetry: &HudTelemetry) -> bool {
+        matches!(
+            telemetry.scale_reason,
+            StreamScaleReason::NetworkArs | StreamScaleReason::GdiFallback
+        ) && telemetry.ars_scale_pct < 100
+    }
+
+    pub(crate) fn format_collapsed_telemetry_pill(telemetry: &HudTelemetry) -> String {
+        match telemetry.scale_reason {
+            StreamScaleReason::NetworkArs if telemetry.ars_scale_pct < 100 => {
+                if telemetry.is_fullscreen {
+                    format!(
+                        "全屏 · ARS {}% · {:.0}fps ▾",
+                        telemetry.ars_scale_pct, telemetry.fps
+                    )
+                } else {
+                    format!(
+                        "SilkWarp · ARS {}% · {:.0}ms ▾",
+                        telemetry.ars_scale_pct, telemetry.rtt_ms
+                    )
+                }
+            }
+            StreamScaleReason::GdiFallback => {
+                if telemetry.ars_scale_pct < 100 {
+                    if telemetry.is_fullscreen {
+                        format!(
+                            "全屏 · GDI {}% · {:.0}fps ▾",
+                            telemetry.ars_scale_pct, telemetry.fps
+                        )
+                    } else {
+                        format!(
+                            "SilkWarp · GDI {}% · {:.0}ms ▾",
+                            telemetry.ars_scale_pct, telemetry.rtt_ms
+                        )
+                    }
+                } else if telemetry.is_fullscreen {
+                    format!("全屏 · GDI · {:.0}fps ▾", telemetry.fps)
+                } else {
+                    format!("SilkWarp · GDI · {:.0}ms ▾", telemetry.rtt_ms)
+                }
+            }
+            StreamScaleReason::None | StreamScaleReason::ManualGpuScale | StreamScaleReason::NetworkArs => {
+                if telemetry.is_fullscreen {
+                    format!(
+                        "全屏工具条 · {:.0}ms · {:.0}fps ▾",
+                        telemetry.rtt_ms, telemetry.fps
+                    )
+                } else {
+                    format!(
+                        "SilkWarp · {} · {:.0}ms ▾",
+                        telemetry.route_label, telemetry.rtt_ms
+                    )
+                }
+            }
+        }
+    }
+
+    pub(crate) fn format_expanded_telemetry_stat(telemetry: &HudTelemetry) -> String {
+        match telemetry.scale_reason {
+            StreamScaleReason::NetworkArs if telemetry.ars_scale_pct < 100 => {
+                format!(
+                    "ARS {}% · {:.0}ms · {:.0}fps",
+                    telemetry.ars_scale_pct, telemetry.rtt_ms, telemetry.fps
+                )
+            }
+            StreamScaleReason::GdiFallback => {
+                if telemetry.ars_scale_pct < 100 {
+                    format!(
+                        "GDI {}% · {:.0}ms · {:.0}fps",
+                        telemetry.ars_scale_pct, telemetry.rtt_ms, telemetry.fps
+                    )
+                } else {
+                    format!(
+                        "GDI原生 · {:.0}ms · {:.0}fps",
+                        telemetry.rtt_ms, telemetry.fps
+                    )
+                }
+            }
+            StreamScaleReason::None | StreamScaleReason::ManualGpuScale | StreamScaleReason::NetworkArs => {
+                format!(
+                    "{} · {:.0}ms · {:.0}fps",
+                    telemetry.route_label, telemetry.rtt_ms, telemetry.fps
+                )
+            }
+        }
     }
 
     pub(crate) fn collapsed_pill_width(passthrough_active: bool, hints: &HudHotkeyHints) -> i32 {
@@ -725,7 +828,7 @@ mod win_hud {
                 let dot_color = if toast.is_some() {
                     rgb(56, 189, 248)
                 } else if st.telemetry.passthrough_active
-                    || st.telemetry.ars_scale_pct < 100
+                    || is_scale_warning(&st.telemetry)
                     || st.telemetry.rtt_ms > 60.0
                 {
                     rgb(245, 158, 11)
@@ -765,28 +868,8 @@ mod win_hud {
                     msg.to_string()
                 } else if st.telemetry.passthrough_active {
                     format_collapsed_passthrough_pill(&st.hotkey_hints)
-                } else if st.telemetry.ars_scale_pct < 100 {
-                    if st.telemetry.is_fullscreen {
-                        format!(
-                            "全屏 · ARS {}% · {:.0}fps ▾",
-                            st.telemetry.ars_scale_pct, st.telemetry.fps
-                        )
-                    } else {
-                        format!(
-                            "SilkWarp · ARS {}% · {:.0}ms ▾",
-                            st.telemetry.ars_scale_pct, st.telemetry.rtt_ms
-                        )
-                    }
-                } else if st.telemetry.is_fullscreen {
-                    format!(
-                        "全屏工具条 · {:.0}ms · {:.0}fps ▾",
-                        st.telemetry.rtt_ms, st.telemetry.fps
-                    )
                 } else {
-                    format!(
-                        "SilkWarp · {} · {:.0}ms ▾",
-                        st.telemetry.route_label, st.telemetry.rtt_ms
-                    )
+                    format_collapsed_telemetry_pill(&st.telemetry)
                 };
                 let mut wide: Vec<u16> = HSTRING::from(&pill_txt).as_wide().to_vec();
                 let mut tr = RECT {
@@ -827,7 +910,7 @@ mod win_hud {
             let dot_color = if toast.is_some() {
                 rgb(56, 189, 248)
             } else if st.telemetry.passthrough_active
-                || st.telemetry.ars_scale_pct < 100
+                || is_scale_warning(&st.telemetry)
                 || st.telemetry.rtt_ms > 60.0
             {
                 rgb(245, 158, 11)
@@ -870,16 +953,8 @@ mod win_hud {
                     "⚡ 透传中 · {:.0}ms · {:.0}fps",
                     st.telemetry.rtt_ms, st.telemetry.fps
                 )
-            } else if st.telemetry.ars_scale_pct < 100 {
-                format!(
-                    "ARS {}% · {:.0}ms · {:.0}fps",
-                    st.telemetry.ars_scale_pct, st.telemetry.rtt_ms, st.telemetry.fps
-                )
             } else {
-                format!(
-                    "{} · {:.0}ms · {:.0}fps",
-                    st.telemetry.route_label, st.telemetry.rtt_ms, st.telemetry.fps
-                )
+                format_expanded_telemetry_stat(&st.telemetry)
             };
             let mut stat_w: Vec<u16> = HSTRING::from(&stat_str).as_wide().to_vec();
             let mut stat_rc = RECT {
@@ -1991,8 +2066,76 @@ mod win_hud {
             assert!(btn.starts_with("⌨ 全键透传 ("));
             assert!(btn.contains('…'));
         }
+
+        #[test]
+        fn hud_scale_reason_formats_distinguish_ars_gdi_and_manual_gpu_scale() {
+            // 1. None (100%)
+            let t_none = HudTelemetry {
+                route_label: "局域网直连".to_string(),
+                rtt_ms: 1.0,
+                fps: 60.0,
+                ars_scale_pct: 100,
+                scale_reason: StreamScaleReason::None,
+                ..HudTelemetry::default()
+            };
+            assert!(!is_scale_warning(&t_none));
+            assert_eq!(format_expanded_telemetry_stat(&t_none), "局域网直连 · 1ms · 60fps");
+            assert_eq!(format_collapsed_telemetry_pill(&t_none), "SilkWarp · 局域网直连 · 1ms ▾");
+
+            // 2. ManualGpuScale (<100%) must NEVER show ARS or warning dot
+            let t_manual = HudTelemetry {
+                route_label: "局域网直连".to_string(),
+                rtt_ms: 2.0,
+                fps: 60.0,
+                ars_scale_pct: 75,
+                scale_reason: StreamScaleReason::ManualGpuScale,
+                ..HudTelemetry::default()
+            };
+            assert!(!is_scale_warning(&t_manual));
+            assert_eq!(format_expanded_telemetry_stat(&t_manual), "局域网直连 · 2ms · 60fps");
+            assert_eq!(format_collapsed_telemetry_pill(&t_manual), "SilkWarp · 局域网直连 · 2ms ▾");
+
+            // 3. NetworkArs (<100%) shows ARS xx% + amber dot
+            let t_ars = HudTelemetry {
+                route_label: "公网中继".to_string(),
+                rtt_ms: 85.0,
+                fps: 45.0,
+                ars_scale_pct: 75,
+                scale_reason: StreamScaleReason::NetworkArs,
+                ..HudTelemetry::default()
+            };
+            assert!(is_scale_warning(&t_ars));
+            assert_eq!(format_expanded_telemetry_stat(&t_ars), "ARS 75% · 85ms · 45fps");
+            assert_eq!(format_collapsed_telemetry_pill(&t_ars), "SilkWarp · ARS 75% · 85ms ▾");
+
+            // 4. GdiFallback (100% native 4K) shows GDI原生 + green dot on LAN
+            let t_gdi_native = HudTelemetry {
+                route_label: "局域网直连".to_string(),
+                rtt_ms: 1.0,
+                fps: 30.0,
+                ars_scale_pct: 100,
+                scale_reason: StreamScaleReason::GdiFallback,
+                ..HudTelemetry::default()
+            };
+            assert!(!is_scale_warning(&t_gdi_native));
+            assert_eq!(format_expanded_telemetry_stat(&t_gdi_native), "GDI原生 · 1ms · 30fps");
+            assert_eq!(format_collapsed_telemetry_pill(&t_gdi_native), "SilkWarp · GDI · 1ms ▾");
+
+            // 5. GdiFallback (<100%, e.g. >4K screen capped to 4K) shows GDI xx% + amber dot (NEVER ARS!)
+            let t_gdi_scaled = HudTelemetry {
+                route_label: "局域网直连".to_string(),
+                rtt_ms: 1.0,
+                fps: 25.0,
+                ars_scale_pct: 75,
+                scale_reason: StreamScaleReason::GdiFallback,
+                ..HudTelemetry::default()
+            };
+            assert!(is_scale_warning(&t_gdi_scaled));
+            assert_eq!(format_expanded_telemetry_stat(&t_gdi_scaled), "GDI 75% · 1ms · 25fps");
+            assert_eq!(format_collapsed_telemetry_pill(&t_gdi_scaled), "SilkWarp · GDI 75% · 1ms ▾");
+        }
     }
 }
 
 #[cfg(windows)]
-pub use win_hud::{FloatingHudToolbar, HudAction, HudHotkeyHints, HudTelemetry};
+pub use win_hud::{FloatingHudToolbar, HudAction, HudHotkeyHints, HudTelemetry, StreamScaleReason};

@@ -29,6 +29,8 @@ import {
   FolderUp,
   ShieldCheck,
   ExternalLink,
+  Lock,
+  LockOpen,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
@@ -145,6 +147,7 @@ export default function App() {
   const [directPort, setDirectPort] = useState('19850');
   const [directCodec, setDirectCodec] = useState<'hevc' | 'h264'>('hevc');
   const [defaultBitrate, setDefaultBitrate] = useState(20000);
+  const [clarityLock, setClarityLock] = useState(false);
   const [forceRelayMode, setForceRelayMode] = useState(false);
 
   // Client audio playback preferences (persisted in session.json)
@@ -740,6 +743,7 @@ export default function App() {
             : 100
         );
         setHostArsEnabled(info.session.arsEnabled !== false);
+        setClarityLock(Boolean(info.session.clarityLock));
         if (info.suggestedApiUrl) {
           setLoginApiUrl(info.suggestedApiUrl);
         }
@@ -825,6 +829,7 @@ export default function App() {
           : 100
       );
       setHostArsEnabled(sess.arsEnabled !== false);
+      setClarityLock(Boolean(sess.clarityLock));
       setLoginPass('');
       setGuestMode(false);
       setBannerKind('ok');
@@ -846,6 +851,7 @@ export default function App() {
     await logoutControlPlane();
     const info = await getRuntimeInfo();
     setRuntime(info);
+    setClarityLock(Boolean(info.session.clarityLock));
     setDevices([]);
     setGuestMode(false);
     setBannerMsg('');
@@ -875,7 +881,11 @@ export default function App() {
           bitrateKbps: defaultBitrate,
           audioDeviceId,
           audioVolume,
+          clarityLock,
         });
+        setRuntime((prev) =>
+          prev ? { ...prev, session: { ...prev.session, clarityLock } } : prev
+        );
         setBannerKind('ok');
         setBannerMsg(`${dev.name}：${msg}`);
         if (!isTauriRuntime()) {
@@ -897,7 +907,7 @@ export default function App() {
         setConnectingId(null);
       }
     },
-    [audioDeviceId, audioVolume, defaultBitrate, directCodec, forceRelayMode, runtime?.session]
+    [audioDeviceId, audioVolume, clarityLock, defaultBitrate, directCodec, forceRelayMode, runtime?.session]
   );
 
   const openEditDeviceModal = useCallback((dev: ControlPlaneDevice) => {
@@ -983,7 +993,11 @@ export default function App() {
         bitrateKbps: defaultBitrate,
         audioDeviceId,
         audioVolume,
+        clarityLock,
       });
+      setRuntime((prev) =>
+        prev ? { ...prev, session: { ...prev.session, clarityLock } } : prev
+      );
       setBannerKind('ok');
       setBannerMsg(msg);
       if (!isTauriRuntime()) {
@@ -1420,7 +1434,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.22'}
+                v{runtime?.appVersion || '5.0.0-beta.23'}
               </span>
               <button
                 type="button"
@@ -1566,7 +1580,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.22'}
+                v{runtime?.appVersion || '5.0.0-beta.23'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1651,6 +1665,26 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+                <button
+                  type="button"
+                  aria-pressed={clarityLock}
+                  aria-label={
+                    clarityLock
+                      ? '原画锁定已开启：禁止远端 ARS 自动降分辨率，恒定原生清晰度'
+                      : '原画锁定已关闭：允许持续弱网 ARS 平滑降分辨率保流畅'
+                  }
+                  title={
+                    clarityLock
+                      ? '原画锁定已开启：禁止远端 ARS 自动降分辨率，恒定 100% 原生清晰度；关闭后则允许持续弱网平滑降分辨率保流畅（发起连接时生效并自动记忆）'
+                      : '开启原画锁定后锁定 100% 原生分辨率，不触发弱网 ARS 自动降清；关闭则允许持续弱网（<1.4 Mbps）平滑降分辨率保流畅，1ms 局域网永不降糊'
+                  }
+                  className={`sw-clarity-lock-btn ${clarityLock ? 'active' : ''}`}
+                  onClick={() => setClarityLock((v) => !v)}
+                >
+                  {clarityLock ? <Lock size={13} /> : <LockOpen size={13} />}
+                  <span>原画锁定</span>
+                  <span className={`sw-clarity-lock-dot ${clarityLock ? 'on' : ''}`} aria-hidden="true" />
+                </button>
                 <button
                   type="button"
                   className={updateInfo?.hasUpdate ? 'sw-btn-primary' : 'sw-btn-ghost'}
@@ -1819,6 +1853,12 @@ export default function App() {
             </section>
 
             <div className="sw-session-tips" aria-label="远控会话操作提示">
+              {clarityLock && (
+                <span className="sw-tip-item sw-tip-clarity-lock">
+                  <Lock size={12} />
+                  原画锁定已开启：禁止远端 ARS 自动降分辨率，恒定原生清晰度
+                </span>
+              )}
               <span className="sw-tip-item">
                 <FolderUp size={13} color="#38bdf8" />
                 拖入文件或文件夹自动打包直传桌面
@@ -2506,7 +2546,7 @@ export default function App() {
                         </span>
                       </span>
                       <span className="sw-ars-desc">
-                        持续弱网（&lt;1.6 Mbps）自动硬件降档 75% / 50% 分辨率保帧率，网络恢复后无感升回原生，鼠标像素精准不变。
+                        仅在非局域网持续弱网（&lt;1.4 Mbps 且伴随丢包/拥塞）时自动硬件降档保流畅，1ms 局域网永不降糊；网络恢复后秒级升回原生。若主控端在「我的设备」顶栏开启「原画锁定」，本次会话将始终锁定 100% 原生分辨率不降档。
                         {runtime?.hostRunning && hostArsEnabled !== (sess?.arsEnabled !== false) && (
                           <span style={{ color: '#fbbf24', marginLeft: 6 }}>
                             （已变更，点击上方「

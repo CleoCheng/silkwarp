@@ -1746,6 +1746,16 @@ async fn finish_host_handshake(
         host_codec
     };
 
+    // Honor client requested bitrate ceiling above default 20 Mbps (e.g. 35 Mbps Ultra preset)
+    // while still respecting explicit high-cap host ceilings up to 80 Mbps.
+    let negotiated_ceiling = host_bitrate_kbps.clamp(45_000, 80_000);
+    let requested_kbps = if hello.target_bitrate_kbps == 0 {
+        host_bitrate_kbps
+    } else {
+        hello.target_bitrate_kbps
+    };
+    let target_bitrate_kbps = requested_kbps.clamp(2_500, negotiated_ceiling);
+
     let ack = HandshakePayload {
         ephemeral_pubkey: kp.public,
         session_nonce: host_nonce,
@@ -1753,7 +1763,7 @@ async fn finish_host_handshake(
         max_width: host_width,
         max_height: host_height,
         target_fps: host_fps.min(hello.target_fps.max(30)),
-        target_bitrate_kbps: host_bitrate_kbps.min(hello.target_bitrate_kbps.max(2_500)),
+        target_bitrate_kbps,
         supports_independent_cursor: hello.supports_independent_cursor,
     };
 
@@ -1939,7 +1949,9 @@ impl ReceiverTelemetry {
                 if tx_ts_us >= prev_tx {
                     let rx_delta = now.saturating_duration_since(prev_rx).as_micros() as i64;
                     let tx_delta = (tx_ts_us - prev_tx) as i64;
-                    if tx_delta < 500_000 && rx_delta < 500_000 {
+                    // Exclude sparse inter-frame gaps (>150ms, e.g. static 8fps desktop) where
+                    // OS scheduler wakeups create fake delay-gradient spikes.
+                    if tx_delta <= 150_000 && rx_delta < 500_000 {
                         self.gradient_accum_us += rx_delta - tx_delta;
                         self.gradient_samples += 1;
                     }
@@ -1964,7 +1976,9 @@ impl ReceiverTelemetry {
         } else {
             0
         };
-        let delay_gradient_us = if self.gradient_samples > 0 {
+        // Require >= 3 inter-arrival samples per window so 1-2 sparse packets on static desktops
+        // never manufacture a fake queuing-delay gradient.
+        let delay_gradient_us = if self.gradient_samples >= 3 {
             (self.gradient_accum_us / i64::from(self.gradient_samples)).clamp(-250_000, 250_000) as i32
         } else {
             0
@@ -3201,5 +3215,122 @@ mod tests {
             "overall_deadline anchored at entry must keep Phase 1 + Phase 2-4 within ~1100ms (got {:?})",
             elapsed
         );
+    }
+
+    #[test]
+    fn telemetry_filters_sparse_interframe_gradient_but_preserves_loss() {
+        // 1. Only 2 packets 125ms apart with ~12ms jitter (<3 gradient samples) -> delay_gradient_us == 0
+        let mut t = ReceiverTelemetry::new();
+        t.observe_packet(1, 1_000_000, 1100);
+        std::thread::sleep(Duration::from_millis(137));
+        t.observe_packet(2, 1_125_000, 1100);
+        let r_sparse = t.build_report(1, false);
+        assert_eq!(
+            r_sparse.delay_gradient_us, 0,
+            "2 sparse packets must not manufacture a fake queuing-delay gradient"
+        );
+        assert_eq!(r_sparse.loss_permille, 0);
+
+        // 2. Even with 4 packets, inter-frame gaps >150ms are excluded from gradient accumulation
+        let mut t_gap = ReceiverTelemetry::new();
+        t_gap.observe_packet(10, 1_000_000, 1100);
+        for k in 1..=3u32 {
+            std::thread::sleep(Duration::from_millis(20));
+            t_gap.observe_packet(10 + k, 1_000_000 + u64::from(k) * 200_000, 1100);
+        }
+        let r_gap = t_gap.build_report(2, false);
+        assert_eq!(r_gap.delay_gradient_us, 0);
+
+        // 3. >= 4 closely spaced packets (10ms tx delta, ~25ms rx delta) accurately report positive gradient
+        let mut t_queue = ReceiverTelemetry::new();
+        t_queue.observe_packet(100, 5_000_000, 1100);
+        for k in 1..=4u32 {
+            std::thread::sleep(Duration::from_millis(22));
+            t_queue.observe_packet(100 + k, 5_000_000 + u64::from(k) * 5_000, 1100);
+        }
+        let r_queue = t_queue.build_report(3, false);
+        assert!(
+            r_queue.delay_gradient_us >= 8_000,
+            "genuine multi-packet queuing buildup must report positive gradient (got {})",
+            r_queue.delay_gradient_us
+        );
+    }
+
+    #[tokio::test]
+    async fn handshake_honors_client_35m_above_host_default_20m() {
+        // Case 1: Host default 20_000 kbps + client Ultra 35_000 kbps -> negotiated 35_000 kbps!
+        {
+            let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let host_addr = host_sock.local_addr().unwrap();
+            let host_task = tokio::spawn(async move {
+                accept_client(host_sock, VideoCodec::Hevc, 3840, 2160, 60, 20_000)
+                    .await
+                    .unwrap()
+            });
+            let client = connect_client(
+                host_addr,
+                VideoCodec::Hevc,
+                3840,
+                2160,
+                60,
+                35_000,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let host = host_task.await.unwrap();
+            assert_eq!(client.negotiated.target_bitrate_kbps, 35_000);
+            assert_eq!(host.negotiated.target_bitrate_kbps, 35_000);
+        }
+
+        // Case 2: Host default 20_000 kbps + client 5_000 kbps -> negotiated 5_000 kbps
+        {
+            let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let host_addr = host_sock.local_addr().unwrap();
+            let host_task = tokio::spawn(async move {
+                accept_client(host_sock, VideoCodec::Hevc, 1920, 1080, 60, 20_000)
+                    .await
+                    .unwrap()
+            });
+            let client = connect_client(
+                host_addr,
+                VideoCodec::Hevc,
+                1920,
+                1080,
+                60,
+                5_000,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let host = host_task.await.unwrap();
+            assert_eq!(client.negotiated.target_bitrate_kbps, 5_000);
+            assert_eq!(host.negotiated.target_bitrate_kbps, 5_000);
+        }
+
+        // Case 3: Host explicitly configured to 60_000 kbps + client 60_000 kbps -> 60_000 kbps
+        {
+            let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let host_addr = host_sock.local_addr().unwrap();
+            let host_task = tokio::spawn(async move {
+                accept_client(host_sock, VideoCodec::Hevc, 3840, 2160, 60, 60_000)
+                    .await
+                    .unwrap()
+            });
+            let client = connect_client(
+                host_addr,
+                VideoCodec::Hevc,
+                3840,
+                2160,
+                60,
+                60_000,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+            let host = host_task.await.unwrap();
+            assert_eq!(client.negotiated.target_bitrate_kbps, 60_000);
+            assert_eq!(host.negotiated.target_bitrate_kbps, 60_000);
+        }
     }
 }

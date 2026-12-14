@@ -28,9 +28,9 @@ use sw_proto::{
     file_transfer::FileTransferPacket,
     frame_flags,
     relay::{hash_auth_secret, hash_host_id, RelayMessage},
-    ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, FeedbackReport,
-    InputEvent, NackPacket, PacketKind, RemoteSystemAction, ResolutionRequest, TouchEvent,
-    TouchPhase, VideoCodec,
+    ArsModeRequest, ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket,
+    FeedbackReport, InputEvent, NackPacket, PacketKind, RemoteSystemAction, ResolutionRequest,
+    TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
     accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync,
@@ -39,7 +39,10 @@ use sw_transport::{
 };
 use tokio::sync::{mpsc, Semaphore};
 
-const ARS_SWITCH_COOLDOWN: Duration = Duration::from_secs(6);
+/// Asymmetric ARS switching cooldowns: resist rapid downscale churn (8s) while restoring crisp
+/// native resolution 2x faster (3s) once network bandwidth recovers.
+const ARS_DOWNSCALE_COOLDOWN: Duration = Duration::from_secs(8);
+const ARS_UPSCALE_COOLDOWN: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_NACK_TASKS: usize = 2;
 const HOST_RX_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 const HOST_ACTIVE_RELAY_KEEPALIVE: Duration = Duration::from_secs(8);
@@ -859,10 +862,37 @@ fn should_trigger_ars_switch(
     } else {
         ResolutionScale::Full
     };
-    if desired != active && elapsed_since_last >= ARS_SWITCH_COOLDOWN {
+    if desired == active {
+        return None;
+    }
+    let required_cooldown = if desired > active {
+        ARS_UPSCALE_COOLDOWN
+    } else {
+        ARS_DOWNSCALE_COOLDOWN
+    };
+    if elapsed_since_last >= required_cooldown {
         Some(desired)
     } else {
         None
+    }
+}
+
+/// Computes route-aware periodic IDR interval in frames:
+/// - Ultra-low-latency direct LAN (`< 35ms` RTT): refresh clean IDR every `4s` to clear drift cleanly;
+/// - WAN / Public P2P / Public Relay / High-RTT Mesh (`>= 35ms`): keep `10s` interval to avoid bursts.
+fn periodic_idr_interval_frames(target_fps: u16, is_fast_lan: bool) -> u32 {
+    let fps = u32::from(target_fps.max(1));
+    let secs = if is_fast_lan { 4 } else { 10 };
+    fps.saturating_mul(secs)
+}
+
+/// Applies a client-requested `ArsModeRequest` to the current session's ARS flag while
+/// respecting the host's `--no-ars` policy ceiling.
+fn apply_ars_mode_request(host_no_ars: bool, current_enabled: bool, req: ArsModeRequest) -> bool {
+    match req {
+        ArsModeRequest::Unchanged => current_enabled,
+        ArsModeRequest::ClarityLockNative => false,
+        ArsModeRequest::AutoArs => !host_no_ars,
     }
 }
 
@@ -1404,7 +1434,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             abr.set_baseline_fec_permille(140);
         }
 
-        let ars_enabled = !args.no_ars;
+        let mut session_ars_enabled = !args.no_ars;
         let mut active_ars_scale = ResolutionScale::Full;
         let mut last_ars_switch_at: Option<Instant> = None;
         let mut manual_gpu_scale_override: Option<(u32, u32)> = None;
@@ -1629,7 +1659,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         let mut rebuilt_for_ars = false;
                         if manual_gpu_scale_override.is_none() {
                             if let Some(desired_scale) = should_trigger_ars_switch(
-                                ars_enabled,
+                                session_ars_enabled,
                                 active_ars_scale,
                                 decision.recommended_scale,
                                 elapsed_since_or_ready(last_ars_switch_at),
@@ -2034,14 +2064,56 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 }
                             }
                         }
+                        let ars_req = rc.ars_mode_request();
+                        session_ars_enabled =
+                            apply_ars_mode_request(args.no_ars, session_ars_enabled, ars_req);
+                        if ars_req == ArsModeRequest::ClarityLockNative {
+                            abr.reset_resolution_scale();
+                            if active_ars_scale != ResolutionScale::Full
+                                && manual_gpu_scale_override.is_none()
+                            {
+                                match MfHardwareEncoder::new_scaled(
+                                    capture.device().clone(),
+                                    capture.context().clone(),
+                                    neg.preferred_codec,
+                                    width,
+                                    height,
+                                    width,
+                                    height,
+                                    u32::from(neg.target_fps.max(1)),
+                                    abr.current_bitrate_kbps().max(800),
+                                ) {
+                                    Ok(rebuilt) => {
+                                        encoder = rebuilt;
+                                        active_ars_scale = ResolutionScale::Full;
+                                        last_ars_switch_at = Some(Instant::now());
+                                        consecutive_encode_errors = 0;
+                                        next_force_idr = true;
+                                        last_idr_at = None;
+                                        tracing::info!(
+                                            width,
+                                            height,
+                                            "Client locked native clarity (ars_mode=2); restored native 100% resolution immediately"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            %err,
+                                            "Failed to rebuild native encoder on clarity-lock request"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if rc.force_keyframe {
                             next_force_idr = true;
-                            // When a PLI arrives mid-stream (not initial startup) without an explicit user bitrate/monitor/resolution change,
+                            // When a PLI arrives mid-stream (not initial startup) without an explicit user bitrate/monitor/resolution/ARS change,
                             // gently pre-trim bitrate & raise FEC so the recovery IDR stays compact and arrives cleanly!
                             if rc.target_bitrate_kbps == 0
                                 && !rc.request_cursor_shape
                                 && rc.monitor_index == 0xFF
                                 && res_req == ResolutionRequest::Unchanged
+                                && ars_req == ArsModeRequest::Unchanged
                                 && frame_id > 15
                                 && (abr.state() == CongestionState::Overusing
                                     || last_idr_at
@@ -2314,8 +2386,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
 
             if let Some(tex) = tex_to_encode {
                 let capture_ts = now_us();
-                // Avoid periodic 2s IDR spikes that cause micro-stutters; use 10s periodic IDR + instant <1 RTT PLI recovery!
-                let periodic_idr = frame_id == 1 || frame_id % (u32::from(neg.target_fps.max(1)) * 10) == 0;
+                // Route-aware periodic IDR: refresh every 4s on <35ms direct LAN to clear drift cleanly;
+                // keep 10s interval on WAN/P2P/Relay/high-RTT Mesh to preserve zero-stutter pacing!
+                let is_fast_lan = session.route_mode() == sw_transport::RouteMode::DirectLan
+                    && shared_rtt_ms.load(Ordering::Relaxed) < 35;
+                let idr_interval = periodic_idr_interval_frames(neg.target_fps, is_fast_lan);
+                let periodic_idr = frame_id == 1 || frame_id % idr_interval == 0;
                 let idr_cooldown_ms =
                     u64::from(shared_rtt_ms.load(Ordering::Relaxed)).clamp(160, 450);
                 let force_idr = periodic_idr
@@ -2368,6 +2444,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         continue;
                     }
                     let mut flags = frame_flags::CURSOR_SEPARATED;
+                    if active_ars_scale != ResolutionScale::Full
+                        && manual_gpu_scale_override.is_none()
+                    {
+                        flags |= frame_flags::ARS_SCALED;
+                    }
+                    if capture.backend_name == "gdi_gpu_fallback" {
+                        flags |= frame_flags::CAPTURE_GDI_FALLBACK;
+                    }
+                    if manual_gpu_scale_override.is_some() {
+                        flags |= frame_flags::MANUAL_GPU_SCALED;
+                    }
                     let mut frame_fec = abr.fec_ratio_permille();
                     if pkt.is_keyframe {
                         flags |= frame_flags::KEYFRAME;
@@ -2444,25 +2531,43 @@ mod tests {
 
     #[test]
     fn ars_switch_gating_respects_cooldown_and_no_ars_flag() {
-        // Enabled + cooldown elapsed -> switches to Medium
+        // Downscale requires >= 8s cooldown
         assert_eq!(
             should_trigger_ars_switch(
                 true,
                 ResolutionScale::Full,
                 ResolutionScale::Medium,
-                Duration::from_secs(6)
+                Duration::from_secs(7)
+            ),
+            None
+        );
+        assert_eq!(
+            should_trigger_ars_switch(
+                true,
+                ResolutionScale::Full,
+                ResolutionScale::Medium,
+                Duration::from_secs(8)
             ),
             Some(ResolutionScale::Medium)
         );
-        // Inside 6s cooldown -> suppressed to avoid ping-pong encoder rebuilds
+        // Upscale recovery only requires >= 3s cooldown (2x faster crisp restoration!)
         assert_eq!(
             should_trigger_ars_switch(
                 true,
-                ResolutionScale::Full,
                 ResolutionScale::Medium,
-                Duration::from_secs(5)
+                ResolutionScale::Full,
+                Duration::from_secs(2)
             ),
             None
+        );
+        assert_eq!(
+            should_trigger_ars_switch(
+                true,
+                ResolutionScale::Medium,
+                ResolutionScale::Full,
+                Duration::from_secs(3)
+            ),
+            Some(ResolutionScale::Full)
         );
         // Same scale -> no rebuild
         assert_eq!(
@@ -2484,16 +2589,46 @@ mod tests {
             ),
             None
         );
-        // If somehow downscaled while disabled, snaps back to Full once cooldown allows
+        // If somehow downscaled while disabled, snaps back to Full once 3s upscale cooldown allows
         assert_eq!(
             should_trigger_ars_switch(
                 false,
                 ResolutionScale::Medium,
                 ResolutionScale::Low,
-                Duration::from_secs(10)
+                Duration::from_secs(3)
             ),
             Some(ResolutionScale::Full)
         );
+    }
+
+    #[test]
+    fn route_aware_periodic_idr_and_ars_mode_override_behave_as_specified() {
+        // Fast LAN (<35ms direct) -> 4s periodic IDR; WAN/Relay/High-RTT -> 10s periodic IDR
+        assert_eq!(periodic_idr_interval_frames(60, true), 240);
+        assert_eq!(periodic_idr_interval_frames(60, false), 600);
+        assert_eq!(periodic_idr_interval_frames(120, true), 480);
+        assert_eq!(periodic_idr_interval_frames(120, false), 1200);
+        assert_eq!(periodic_idr_interval_frames(0, true), 4);
+
+        // Client ars_mode=2 (ClarityLockNative) disables ARS immediately;
+        // ars_mode=1 (AutoArs) re-enables only when host was not launched with --no-ars.
+        assert!(!apply_ars_mode_request(
+            false,
+            true,
+            ArsModeRequest::ClarityLockNative
+        ));
+        assert!(apply_ars_mode_request(false, false, ArsModeRequest::AutoArs));
+        assert!(!apply_ars_mode_request(true, false, ArsModeRequest::AutoArs));
+        assert!(apply_ars_mode_request(
+            false,
+            true,
+            ArsModeRequest::Unchanged
+        ));
+        assert!(!apply_ars_mode_request(
+            false,
+            false,
+            ArsModeRequest::Unchanged
+        ));
     }
 
     #[test]
@@ -2552,7 +2687,8 @@ mod tests {
 
     #[test]
     fn cold_start_elapsed_or_ready_triggers_without_instant_underflow() {
-        assert!(elapsed_since_or_ready(None) >= ARS_SWITCH_COOLDOWN);
+        assert!(elapsed_since_or_ready(None) >= ARS_DOWNSCALE_COOLDOWN);
+        assert!(elapsed_since_or_ready(None) >= ARS_UPSCALE_COOLDOWN);
         assert_eq!(
             should_trigger_ars_switch(
                 true,
@@ -2562,7 +2698,7 @@ mod tests {
             ),
             Some(ResolutionScale::Medium)
         );
-        assert!(elapsed_since_or_ready(Some(Instant::now())) < ARS_SWITCH_COOLDOWN);
+        assert!(elapsed_since_or_ready(Some(Instant::now())) < ARS_UPSCALE_COOLDOWN);
     }
 
     #[test]
