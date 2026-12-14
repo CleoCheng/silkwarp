@@ -3,9 +3,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-#[cfg(any(windows, test))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use tauri::{
@@ -2970,9 +2968,12 @@ async fn v5_stop_host(state: State<'_, NativeAppState>) -> Result<String, String
 pub struct HotkeyConflictItemDto {
     pub id: String,
     pub combo: String,
+    pub default_combo: String,
     pub action: String,
     pub category: String,
     pub conflicted: bool,
+    pub customized: bool,
+    pub disabled: bool,
     pub suggestion: String,
 }
 
@@ -2983,30 +2984,55 @@ pub struct HotkeyConflictReportDto {
     pub checked_at: u64,
     pub total_count: usize,
     pub conflict_count: usize,
+    pub customized_count: usize,
     pub items: Vec<HotkeyConflictItemDto>,
+}
+
+#[cfg(windows)]
+fn hotkey_report_to_dto(
+    rep: sw_render_win::hotkeys::HotkeyConflictReport,
+) -> HotkeyConflictReportDto {
+    HotkeyConflictReportDto {
+        checked_at: rep.checked_at,
+        total_count: rep.total_count,
+        conflict_count: rep.conflict_count,
+        customized_count: rep.customized_count,
+        items: rep
+            .items
+            .into_iter()
+            .map(|i| HotkeyConflictItemDto {
+                id: i.id,
+                combo: i.combo,
+                default_combo: i.default_combo,
+                action: i.action,
+                category: i.category,
+                conflicted: i.conflicted,
+                customized: i.customized,
+                disabled: i.disabled,
+                suggestion: i.suggestion,
+            })
+            .collect(),
+    }
+}
+
+fn hotkeys_file_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        sw_render_win::hotkeys::default_hotkeys_file_path()
+    }
+    #[cfg(not(windows))]
+    {
+        session_file_path()
+            .parent()
+            .map(|p| p.join("hotkeys.json"))
+            .unwrap_or_else(|| PathBuf::from("silkwarp-v5-hotkeys.json"))
+    }
 }
 
 fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
     #[cfg(windows)]
     {
-        let rep = sw_render_win::hotkeys::empty_hotkey_conflict_report();
-        HotkeyConflictReportDto {
-            checked_at: rep.checked_at,
-            total_count: rep.total_count,
-            conflict_count: rep.conflict_count,
-            items: rep
-                .items
-                .into_iter()
-                .map(|i| HotkeyConflictItemDto {
-                    id: i.id,
-                    combo: i.combo,
-                    action: i.action,
-                    category: i.category,
-                    conflicted: i.conflicted,
-                    suggestion: i.suggestion,
-                })
-                .collect(),
-        }
+        hotkey_report_to_dto(sw_render_win::hotkeys::empty_hotkey_conflict_report())
     }
     #[cfg(not(windows))]
     {
@@ -3015,8 +3041,7 @@ fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         const FALLBACK_HOTKEYS: &[(&str, &str, &str, &str)] = &[
-            ("toggle_fullscreen_alt_enter", "Alt+Enter", "切换无边框全屏", "view"),
-            ("toggle_fullscreen", "Ctrl+Alt+F", "切换无边框全屏", "view"),
+            ("toggle_fullscreen", "Alt+Enter", "切换无边框全屏", "view"),
             ("toggle_hud", "Ctrl+Alt+T", "展开/收起顶部悬浮工具条", "view"),
             ("toggle_passthrough", "Ctrl+Alt+P", "开启/退出全键透传模式", "view"),
             ("cycle_resolution", "Ctrl+Alt+R", "切换远程屏幕分辨率", "display"),
@@ -3041,9 +3066,12 @@ fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
             .map(|&(id, combo, action, category)| HotkeyConflictItemDto {
                 id: id.to_string(),
                 combo: combo.to_string(),
+                default_combo: combo.to_string(),
                 action: action.to_string(),
                 category: category.to_string(),
                 conflicted: false,
+                customized: false,
+                disabled: false,
                 suggestion: String::new(),
             })
             .collect();
@@ -3051,44 +3079,86 @@ fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
             checked_at,
             total_count: items.len(),
             conflict_count: 0,
+            customized_count: 0,
             items,
         }
     }
 }
 
-fn probe_hotkey_conflicts_dto_sync() -> HotkeyConflictReportDto {
+fn probe_hotkey_conflicts_dto_at(path: &Path) -> HotkeyConflictReportDto {
     #[cfg(windows)]
     {
-        let rep = sw_render_win::hotkeys::probe_hotkey_conflicts();
-        HotkeyConflictReportDto {
-            checked_at: rep.checked_at,
-            total_count: rep.total_count,
-            conflict_count: rep.conflict_count,
-            items: rep
-                .items
-                .into_iter()
-                .map(|i| HotkeyConflictItemDto {
-                    id: i.id,
-                    combo: i.combo,
-                    action: i.action,
-                    category: i.category,
-                    conflicted: i.conflicted,
-                    suggestion: i.suggestion,
-                })
-                .collect(),
-        }
+        let overrides = sw_render_win::hotkeys::load_hotkey_overrides_from(path);
+        hotkey_report_to_dto(
+            sw_render_win::hotkeys::probe_hotkey_conflicts_with_overrides(&overrides),
+        )
     }
     #[cfg(not(windows))]
     {
+        let _ = path;
         empty_hotkey_conflict_report_dto()
+    }
+}
+
+fn save_hotkey_override_dto_at(
+    path: &Path,
+    id: &str,
+    combo: &str,
+) -> Result<HotkeyConflictReportDto, String> {
+    #[cfg(windows)]
+    {
+        sw_render_win::hotkeys::save_hotkey_override_at(path, id, combo).map(hotkey_report_to_dto)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, id, combo);
+        Err("当前平台暂不支持自定义 Windows 查看器热键".to_string())
+    }
+}
+
+fn reset_hotkey_overrides_dto_at(
+    path: &Path,
+    id: Option<&str>,
+) -> Result<HotkeyConflictReportDto, String> {
+    #[cfg(windows)]
+    {
+        sw_render_win::hotkeys::reset_hotkey_overrides_at(path, id).map(hotkey_report_to_dto)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, id);
+        Err("当前平台暂不支持自定义 Windows 查看器热键".to_string())
     }
 }
 
 #[tauri::command]
 async fn check_hotkey_conflicts() -> HotkeyConflictReportDto {
-    tauri::async_runtime::spawn_blocking(probe_hotkey_conflicts_dto_sync)
-        .await
-        .unwrap_or_else(|_| empty_hotkey_conflict_report_dto())
+    tauri::async_runtime::spawn_blocking(|| {
+        let path = hotkeys_file_path();
+        probe_hotkey_conflicts_dto_at(&path)
+    })
+    .await
+    .unwrap_or_else(|_| empty_hotkey_conflict_report_dto())
+}
+
+#[tauri::command]
+async fn save_hotkey_override(id: String, combo: String) -> Result<HotkeyConflictReportDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = hotkeys_file_path();
+        save_hotkey_override_dto_at(&path, &id, &combo)
+    })
+    .await
+    .map_err(|e| format!("保存快捷键配置线程异常：{e}"))?
+}
+
+#[tauri::command]
+async fn reset_hotkey_overrides(id: Option<String>) -> Result<HotkeyConflictReportDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = hotkeys_file_path();
+        reset_hotkey_overrides_dto_at(&path, id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("重置快捷键配置线程异常：{e}"))?
 }
 
 #[tauri::command]
@@ -3394,7 +3464,9 @@ pub fn run() {
             v5_start_host,
             v5_stop_host,
             v5_launch_viewer,
-            check_hotkey_conflicts
+            check_hotkey_conflicts,
+            save_hotkey_override,
+            reset_hotkey_overrides
         ])
         .run(tauri::generate_context!())
         .expect("error while running SilkWarp v5 Tauri application");
@@ -3905,17 +3977,41 @@ mod tests {
     }
 
     #[test]
-    fn check_hotkey_conflicts_ipc_dto_camel_case_and_counts_invariant() {
-        let dto = tauri::async_runtime::block_on(check_hotkey_conflicts());
-        assert_eq!(dto.total_count, 20);
-        assert_eq!(dto.items.len(), dto.total_count);
-        let counted = dto.items.iter().filter(|x| x.conflicted).count();
-        assert_eq!(dto.conflict_count, counted);
+    fn t_ipc_01_check_hotkey_conflicts_dto_camel_case_and_19_dedup_invariants() {
+        use std::collections::HashSet;
+        let dir = std::env::temp_dir().join(format!(
+            "sw5_tauri_hk_ipc01_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create isolated temp dir");
+        let iso_path = dir.join("hotkeys.json");
+
+        let dto = probe_hotkey_conflicts_dto_at(&iso_path);
+        assert_eq!(dto.total_count, 19);
+        assert_eq!(dto.items.len(), 19);
+        assert_eq!(dto.customized_count, 0);
+        let counted_conflicts = dto.items.iter().filter(|x| x.conflicted).count();
+        assert_eq!(dto.conflict_count, counted_conflicts);
+        let counted_custom = dto.items.iter().filter(|x| x.customized).count();
+        assert_eq!(dto.customized_count, counted_custom);
         assert!(dto.checked_at > 0);
+
+        let mut ids = HashSet::new();
+        let mut actions = HashSet::new();
         for item in &dto.items {
             assert!(!item.id.is_empty());
-            assert!(!item.combo.is_empty());
+            assert_ne!(item.id, "toggle_fullscreen_alt_enter");
+            assert!(ids.insert(item.id.clone()), "duplicate id: {}", item.id);
             assert!(!item.action.is_empty());
+            assert!(
+                actions.insert(item.action.clone()),
+                "duplicate action: {}",
+                item.action
+            );
+            assert!(!item.default_combo.is_empty());
+            assert_eq!(item.disabled, item.combo.is_empty());
+            assert_eq!(item.customized, item.combo != item.default_combo);
             assert!(
                 matches!(
                     item.category.as_str(),
@@ -3924,7 +4020,13 @@ mod tests {
                 "unexpected hotkey category: {}",
                 item.category
             );
+            if item.disabled {
+                assert!(!item.conflicted);
+                assert!(item.customized);
+                assert!(item.suggestion.is_empty());
+            }
             if item.conflicted {
+                assert!(!item.disabled);
                 assert!(
                     !item.suggestion.is_empty(),
                     "conflicted item {} must include a non-empty suggestion",
@@ -3939,25 +4041,202 @@ mod tests {
             }
         }
 
+        let fs = dto
+            .items
+            .iter()
+            .find(|i| i.id == "toggle_fullscreen")
+            .expect("toggle_fullscreen present");
+        assert_eq!(fs.default_combo, "Alt+Enter");
+        assert_eq!(fs.combo, "Alt+Enter");
+
         // Strict camelCase JSON wire contract check (zero snake_case leakage!)
         let val = serde_json::to_value(&dto).expect("serialize HotkeyConflictReportDto");
         let obj = val.as_object().expect("top-level JSON object");
-        assert!(obj.contains_key("checkedAt"));
-        assert!(obj.contains_key("totalCount"));
-        assert!(obj.contains_key("conflictCount"));
-        assert!(obj.contains_key("items"));
-        assert!(!obj.contains_key("checked_at"));
-        assert!(!obj.contains_key("total_count"));
-        assert!(!obj.contains_key("conflict_count"));
+        assert_eq!(obj.len(), 5);
+        for key in [
+            "checkedAt",
+            "totalCount",
+            "conflictCount",
+            "customizedCount",
+            "items",
+        ] {
+            assert!(obj.contains_key(key), "missing top-level key: {key}");
+        }
+        for bad in [
+            "checked_at",
+            "total_count",
+            "conflict_count",
+            "customized_count",
+        ] {
+            assert!(!obj.contains_key(bad), "unexpected snake_case key: {bad}");
+        }
 
         let first = obj["items"]
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_object())
             .expect("items[0] JSON object");
-        for key in ["id", "combo", "action", "category", "conflicted", "suggestion"] {
+        assert_eq!(first.len(), 9);
+        for key in [
+            "id",
+            "combo",
+            "defaultCombo",
+            "action",
+            "category",
+            "conflicted",
+            "customized",
+            "disabled",
+            "suggestion",
+        ] {
             assert!(first.contains_key(key), "missing item key: {key}");
         }
+        assert!(
+            !first.contains_key("default_combo"),
+            "unexpected snake_case item key: default_combo"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_ipc_02_hotkey_override_save_disable_reject_and_reset_isolated() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw5_tauri_hk_ipc02_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create isolated temp dir");
+        let iso_path = dir.join("hotkeys.json");
+
+        // 1. Baseline check without creating file
+        let base = probe_hotkey_conflicts_dto_at(&iso_path);
+        assert_eq!(base.total_count, 19);
+        assert_eq!(base.customized_count, 0);
+        assert!(!iso_path.exists());
+
+        #[cfg(windows)]
+        {
+            // 2. Save custom override (case/order normalized)
+            let after_custom = save_hotkey_override_dto_at(
+                &iso_path,
+                "toggle_passthrough",
+                "shift+alt+ctrl+p",
+            )
+            .expect("save custom hotkey must succeed");
+            assert_eq!(after_custom.total_count, 19);
+            assert_eq!(after_custom.customized_count, 1);
+            let pt = after_custom
+                .items
+                .iter()
+                .find(|i| i.id == "toggle_passthrough")
+                .unwrap();
+            assert_eq!(pt.combo, "Ctrl+Alt+Shift+P");
+            assert_eq!(pt.default_combo, "Ctrl+Alt+P");
+            assert!(pt.customized);
+            assert!(!pt.disabled);
+            assert!(iso_path.exists());
+
+            // 3. Disable another hotkey with empty string ""
+            let after_disable =
+                save_hotkey_override_dto_at(&iso_path, "switch_next_monitor", "")
+                    .expect("disable hotkey with empty string must succeed");
+            assert_eq!(after_disable.customized_count, 2);
+            let sw = after_disable
+                .items
+                .iter()
+                .find(|i| i.id == "switch_next_monitor")
+                .unwrap();
+            assert_eq!(sw.combo, "");
+            assert_eq!(sw.default_combo, "Ctrl+Alt+S");
+            assert!(sw.disabled);
+            assert!(sw.customized);
+            assert!(!sw.conflicted);
+            assert!(sw.suggestion.is_empty());
+
+            // 4. Reject invalid combos (bare key, Win, F12, OS reserved, duplicate) WITHOUT touching disk!
+            let snapshot_before = std::fs::read_to_string(&iso_path).expect("read snapshot");
+            for (id, bad_combo) in [
+                ("toggle_hud", "F5"),
+                ("toggle_hud", "Win+P"),
+                ("toggle_hud", "Ctrl+Alt+F12"),
+                ("toggle_hud", "Ctrl+Alt+Delete"),
+                ("toggle_hud", "Alt+F4"),
+                ("toggle_hud", "Ctrl+Alt+R"), // duplicate with cycle_resolution
+                ("toggle_fullscreen_alt_enter", "Ctrl+Alt+F"), // deprecated unknown id
+            ] {
+                assert!(
+                    save_hotkey_override_dto_at(&iso_path, id, bad_combo).is_err(),
+                    "save_hotkey_override_dto_at({id}, {bad_combo}) must be rejected"
+                );
+            }
+            let snapshot_after = std::fs::read_to_string(&iso_path).expect("read snapshot after");
+            assert_eq!(
+                snapshot_before, snapshot_after,
+                "rejected saves must NEVER modify hotkeys.json on disk"
+            );
+
+            // Re-probing from disk reflects both persisted overrides identically
+            let reprobed = probe_hotkey_conflicts_dto_at(&iso_path);
+            assert_eq!(reprobed.customized_count, 2);
+            assert_eq!(
+                reprobed
+                    .items
+                    .iter()
+                    .find(|i| i.id == "toggle_passthrough")
+                    .unwrap()
+                    .combo,
+                "Ctrl+Alt+Shift+P"
+            );
+            assert!(
+                reprobed
+                    .items
+                    .iter()
+                    .find(|i| i.id == "switch_next_monitor")
+                    .unwrap()
+                    .disabled
+            );
+
+            // 5. Single-item reset restores only toggle_passthrough
+            let after_single =
+                reset_hotkey_overrides_dto_at(&iso_path, Some("toggle_passthrough"))
+                    .expect("single reset must succeed");
+            assert_eq!(after_single.customized_count, 1);
+            let pt_reset = after_single
+                .items
+                .iter()
+                .find(|i| i.id == "toggle_passthrough")
+                .unwrap();
+            assert_eq!(pt_reset.combo, "Ctrl+Alt+P");
+            assert!(!pt_reset.customized);
+            assert!(!pt_reset.disabled);
+            assert!(
+                after_single
+                    .items
+                    .iter()
+                    .find(|i| i.id == "switch_next_monitor")
+                    .unwrap()
+                    .disabled
+            );
+
+            // 6. Full reset restores all 19 items and writes clean `{version:1, overrides:{}}`
+            let after_full = reset_hotkey_overrides_dto_at(&iso_path, None)
+                .expect("full reset must succeed");
+            assert_eq!(after_full.total_count, 19);
+            assert_eq!(after_full.customized_count, 0);
+            assert!(after_full.items.iter().all(|i| !i.customized && !i.disabled));
+            let persisted: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&iso_path).unwrap()).unwrap();
+            assert_eq!(persisted["version"], 1);
+            assert_eq!(persisted["overrides"], serde_json::json!({}));
+        }
+
+        #[cfg(not(windows))]
+        {
+            assert!(save_hotkey_override_dto_at(&iso_path, "toggle_hud", "Ctrl+Alt+H").is_err());
+            assert!(reset_hotkey_overrides_dto_at(&iso_path, None).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

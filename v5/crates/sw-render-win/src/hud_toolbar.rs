@@ -50,11 +50,37 @@ mod win_hud {
     };
 
     const PILL_W: i32 = 248;
+    const PILL_W_WIDE: i32 = 288;
     const PILL_H: i32 = 26;
     const BAR_W: i32 = 816;
     const BAR_H: i32 = 44;
     const BAR_WITH_SHORTCUTS_H: i32 = 198;
     const BAR_WITH_SHORTCUTS_CONFLICT_H: i32 = 222;
+
+    /// Dynamic user-configured shortcut labels displayed across the floating HUD pill,
+    /// drawer buttons, and bottom hint row (`None` = shortcut disabled -> toolbar-only hint).
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct HudHotkeyHints {
+        pub toggle_passthrough: Option<String>,
+        pub cycle_resolution: Option<String>,
+        pub toggle_fullscreen: Option<String>,
+    }
+
+    impl HudHotkeyHints {
+        pub fn from_resolved(resolved: &crate::hotkeys::ResolvedHotkeys) -> Self {
+            Self {
+                toggle_passthrough: resolved.combo_for("toggle_passthrough").map(str::to_string),
+                cycle_resolution: resolved.combo_for("cycle_resolution").map(str::to_string),
+                toggle_fullscreen: resolved.combo_for("toggle_fullscreen").map(str::to_string),
+            }
+        }
+    }
+
+    impl Default for HudHotkeyHints {
+        fn default() -> Self {
+            Self::from_resolved(&crate::hotkeys::ResolvedHotkeys::defaults())
+        }
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HudAction {
@@ -149,6 +175,7 @@ mod win_hud {
         toast_text: Option<String>,
         toast_until: Option<Instant>,
         hotkey_conflict_summary: Option<String>,
+        hotkey_hints: HudHotkeyHints,
         dpi_scale: f32,
         font_regular: HFONT,
         font_small: HFONT,
@@ -157,6 +184,80 @@ mod win_hud {
     #[inline]
     fn dp(scale: f32, px: i32) -> i32 {
         ((px as f32) * scale).round() as i32
+    }
+
+    pub(crate) fn collapsed_pill_width(passthrough_active: bool, hints: &HudHotkeyHints) -> i32 {
+        if passthrough_active
+            && hints
+                .toggle_passthrough
+                .as_deref()
+                .is_some_and(|c| c.len() > 14)
+        {
+            PILL_W_WIDE
+        } else {
+            PILL_W
+        }
+    }
+
+    pub(crate) fn format_collapsed_passthrough_pill(hints: &HudHotkeyHints) -> String {
+        match hints.toggle_passthrough.as_deref() {
+            Some(combo) if !combo.trim().is_empty() && combo.len() <= 14 => {
+                format!("⚡ 透传中 · {combo} 退出 ▾")
+            }
+            Some(combo) if !combo.trim().is_empty() => {
+                format!("⚡ 透传 · {combo} ▾")
+            }
+            _ => "⚡ 透传中 · 点此展开退出 ▾".to_string(),
+        }
+    }
+
+    pub(crate) fn format_drawer_passthrough_button(
+        passthrough_active: bool,
+        hints: &HudHotkeyHints,
+    ) -> String {
+        if passthrough_active {
+            "⚡ 透传中 · 点此退出".to_string()
+        } else if let Some(combo) = hints
+            .toggle_passthrough
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            format!("⌨ 全键透传 ({})", truncate_hud_label(combo, 18))
+        } else {
+            "⌨ 全键透传 (仅工具条)".to_string()
+        }
+    }
+
+    pub(crate) fn format_drawer_hint_line(
+        stream_w: u16,
+        stream_h: u16,
+        hints: &HudHotkeyHints,
+    ) -> String {
+        let res_part = match hints
+            .cycle_resolution
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(c) => format!("{c} 切分辨率"),
+            None => "工具条切分辨率".to_string(),
+        };
+        let pt_part = match hints
+            .toggle_passthrough
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(c) => format!("{c} 全键透传"),
+            None => "工具条切透传".to_string(),
+        };
+        if stream_w > 0 && stream_h > 0 {
+            format!("当前 {stream_w}×{stream_h} · {res_part} · {pt_part} · 裸 F5-F9 已透传远端")
+        } else {
+            format!("{res_part} · {pt_part} · 裸 F5-F9 已透传远端")
+        }
+    }
+
+    pub(crate) fn format_drawer_conflict_line(summary: &str) -> String {
+        format!("⚠ 冲突键：{summary}（已被本机其他软件占用，可在控制台修改或用工具条）")
     }
 
     /// Truncates a UTF-8 device label by visual width units (CJK = 2, ASCII = 1) so it fits cleanly inside HUD buttons.
@@ -239,11 +340,12 @@ mod win_hud {
         st.buttons.clear();
         let sc = st.dpi_scale;
         if !st.expanded {
+            let pill_w = collapsed_pill_width(st.telemetry.passthrough_active, &st.hotkey_hints);
             st.buttons.push(HudButton {
                 rect: RECT {
                     left: 0,
                     top: 0,
-                    right: dp(sc, PILL_W),
+                    right: dp(sc, pill_w),
                     bottom: dp(sc, PILL_H),
                 },
                 label: String::new(),
@@ -537,11 +639,10 @@ mod win_hud {
                     right: pt_left + pt_w,
                     bottom: row3_bottom,
                 },
-                label: if st.telemetry.passthrough_active {
-                    "⚡ 透传中 · 点此退出".into()
-                } else {
-                    "⌨ 全键透传 (Ctrl+Alt+P)".into()
-                },
+                label: format_drawer_passthrough_button(
+                    st.telemetry.passthrough_active,
+                    &st.hotkey_hints,
+                ),
                 action: HudAction::TogglePassthrough,
                 accent: if st.telemetry.passthrough_active {
                     ButtonAccent::Warning
@@ -663,7 +764,7 @@ mod win_hud {
                 let pill_txt = if let Some(msg) = toast {
                     msg.to_string()
                 } else if st.telemetry.passthrough_active {
-                    "⚡ 透传中 · Ctrl+Alt+P 退出 ▾".to_string()
+                    format_collapsed_passthrough_pill(&st.hotkey_hints)
                 } else if st.telemetry.ars_scale_pct < 100 {
                     if st.telemetry.is_fullscreen {
                         format!(
@@ -830,14 +931,11 @@ mod win_hud {
             if st.shortcuts_open {
                 SelectObject(mem_dc, st.font_small);
                 SetTextColor(mem_dc, rgb(148, 163, 184));
-                let hint = if st.telemetry.stream_width > 0 && st.telemetry.stream_height > 0 {
-                    format!(
-                        "当前 {}×{} · Ctrl+Alt+R 切分辨率 · Ctrl+Alt+P 全键透传 · 裸 F5-F9 已透传远端",
-                        st.telemetry.stream_width, st.telemetry.stream_height
-                    )
-                } else {
-                    "Ctrl+Alt+R 切分辨率 · Ctrl+Alt+P 全键透传 · 裸 F5-F9 已透传远端".to_string()
-                };
+                let hint = format_drawer_hint_line(
+                    st.telemetry.stream_width,
+                    st.telemetry.stream_height,
+                    &st.hotkey_hints,
+                );
                 let mut hw: Vec<u16> = HSTRING::from(&hint).as_wide().to_vec();
                 let hint_bottom = if st.hotkey_conflict_summary.is_some() {
                     dp(sc, 190)
@@ -854,9 +952,7 @@ mod win_hud {
 
                 if let Some(summary) = st.hotkey_conflict_summary.as_deref() {
                     SetTextColor(mem_dc, rgb(251, 191, 36));
-                    let warn_line = format!(
-                        "⚠ 冲突键：{summary}（已被本机其他软件占用，请使用上方工具条）"
-                    );
+                    let warn_line = format_drawer_conflict_line(summary);
                     let mut ww: Vec<u16> = HSTRING::from(&warn_line).as_wide().to_vec();
                     let mut wrc = RECT {
                         left: dp(sc, 12),
@@ -1175,6 +1271,7 @@ mod win_hud {
                     toast_text: None,
                     toast_until: None,
                     hotkey_conflict_summary: None,
+                    hotkey_hints: HudHotkeyHints::default(),
                     dpi_scale,
                     font_regular,
                     font_small,
@@ -1255,6 +1352,19 @@ mod win_hud {
             HUD_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.hotkey_conflict_summary = summary.filter(|s| !s.trim().is_empty());
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            self.sync_to_owner(true);
+        }
+
+        pub fn set_hotkey_hints(&mut self, hints: HudHotkeyHints) {
+            HUD_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.hotkey_hints = hints;
+                    rebuild_buttons(st);
                 }
             });
             unsafe {
@@ -1398,8 +1508,12 @@ mod win_hud {
                     let sc = st.dpi_scale;
                     let margin = dp(sc, 8);
                     if !st.expanded {
+                        let pill_w = collapsed_pill_width(
+                            st.telemetry.passthrough_active,
+                            &st.hotkey_hints,
+                        );
                         (
-                            dp(sc, PILL_W),
+                            dp(sc, pill_w),
                             dp(sc, PILL_H),
                             if st.telemetry.is_fullscreen { 0 } else { dp(sc, 6) },
                             margin,
@@ -1786,8 +1900,99 @@ mod win_hud {
             assert_eq!(BAR_WITH_SHORTCUTS_H, 198);
             assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 222);
         }
+
+        #[test]
+        fn t_rn_02_hud_hotkey_hints_dynamic_labels_and_pill_width() {
+            use crate::hotkeys::{HotkeyOverrides, ResolvedHotkeys};
+
+            // 1. Default hints
+            let def = HudHotkeyHints::default();
+            assert_eq!(collapsed_pill_width(false, &def), PILL_W);
+            assert_eq!(collapsed_pill_width(true, &def), PILL_W);
+            assert_eq!(
+                format_collapsed_passthrough_pill(&def),
+                "⚡ 透传中 · Ctrl+Alt+P 退出 ▾"
+            );
+            assert_eq!(
+                format_drawer_passthrough_button(false, &def),
+                "⌨ 全键透传 (Ctrl+Alt+P)"
+            );
+            assert_eq!(
+                format_drawer_passthrough_button(true, &def),
+                "⚡ 透传中 · 点此退出"
+            );
+            assert_eq!(
+                format_drawer_hint_line(2560, 1440, &def),
+                "当前 2560×1440 · Ctrl+Alt+R 切分辨率 · Ctrl+Alt+P 全键透传 · 裸 F5-F9 已透传远端"
+            );
+            assert_eq!(
+                format_drawer_hint_line(0, 0, &def),
+                "Ctrl+Alt+R 切分辨率 · Ctrl+Alt+P 全键透传 · 裸 F5-F9 已透传远端"
+            );
+            assert_eq!(
+                format_drawer_conflict_line("Ctrl+Alt+P"),
+                "⚠ 冲突键：Ctrl+Alt+P（已被本机其他软件占用，可在控制台修改或用工具条）"
+            );
+
+            // 2. Custom long combos -> collapsed pill widens to PILL_W_WIDE (288dp) cleanly
+            let mut ov_custom = HotkeyOverrides::default();
+            ov_custom
+                .overrides
+                .insert("toggle_passthrough".to_string(), "Ctrl+Alt+Shift+P".to_string());
+            ov_custom
+                .overrides
+                .insert("cycle_resolution".to_string(), "Ctrl+Alt+Shift+R".to_string());
+            let custom = HudHotkeyHints::from_resolved(&ResolvedHotkeys::from_overrides(&ov_custom));
+            assert_eq!(collapsed_pill_width(false, &custom), PILL_W);
+            assert_eq!(collapsed_pill_width(true, &custom), PILL_W_WIDE);
+            assert_eq!(
+                format_collapsed_passthrough_pill(&custom),
+                "⚡ 透传 · Ctrl+Alt+Shift+P ▾"
+            );
+            assert_eq!(
+                format_drawer_passthrough_button(false, &custom),
+                "⌨ 全键透传 (Ctrl+Alt+Shift+P)"
+            );
+            assert_eq!(
+                format_drawer_hint_line(1920, 1080, &custom),
+                "当前 1920×1080 · Ctrl+Alt+Shift+R 切分辨率 · Ctrl+Alt+Shift+P 全键透传 · 裸 F5-F9 已透传远端"
+            );
+
+            // 3. Disabled shortcuts -> explicit toolbar-only prompts (zero lock-out)
+            let mut ov_dis = HotkeyOverrides::default();
+            ov_dis
+                .overrides
+                .insert("toggle_passthrough".to_string(), String::new());
+            ov_dis
+                .overrides
+                .insert("cycle_resolution".to_string(), String::new());
+            let dis = HudHotkeyHints::from_resolved(&ResolvedHotkeys::from_overrides(&ov_dis));
+            assert_eq!(collapsed_pill_width(true, &dis), PILL_W);
+            assert_eq!(
+                format_collapsed_passthrough_pill(&dis),
+                "⚡ 透传中 · 点此展开退出 ▾"
+            );
+            assert_eq!(
+                format_drawer_passthrough_button(false, &dis),
+                "⌨ 全键透传 (仅工具条)"
+            );
+            assert_eq!(
+                format_drawer_hint_line(1920, 1080, &dis),
+                "当前 1920×1080 · 工具条切分辨率 · 工具条切透传 · 裸 F5-F9 已透传远端"
+            );
+
+            // 4. Extra-long combo truncates cleanly inside 258dp button without overflow
+            let very_long = HudHotkeyHints {
+                toggle_passthrough: Some("Ctrl+Alt+Shift+Backspace".to_string()),
+                cycle_resolution: Some("Ctrl+Alt+R".to_string()),
+                toggle_fullscreen: Some("Alt+Enter".to_string()),
+            };
+            let btn = format_drawer_passthrough_button(false, &very_long);
+            assert!(btn.starts_with("⌨ 全键透传 ("));
+            assert!(btn.contains('…'));
+        }
     }
 }
 
 #[cfg(windows)]
-pub use win_hud::{FloatingHudToolbar, HudAction, HudTelemetry};
+pub use win_hud::{FloatingHudToolbar, HudAction, HudHotkeyHints, HudTelemetry};

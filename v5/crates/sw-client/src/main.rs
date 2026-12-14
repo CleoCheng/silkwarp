@@ -28,7 +28,10 @@ use sw_proto::{
     PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
 use sw_render_win::{
-    hotkeys::{format_conflict_summary, probe_hotkey_conflicts},
+    hotkeys::{
+        format_conflict_summary, load_hotkey_overrides, probe_hotkey_conflicts_with_overrides,
+        HotkeyOverrides, ResolvedHotkeys,
+    },
     HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent,
 };
 use sw_transport::{
@@ -334,6 +337,42 @@ fn remote_action_toast(act: RemoteSystemAction) -> &'static str {
     }
 }
 
+/// Formats the viewer titlebar shortcut hint dynamically from user-configured `ResolvedHotkeys`.
+fn format_title_hotkey_hint(hotkeys: &ResolvedHotkeys) -> String {
+    match (
+        hotkeys.combo_for("toggle_fullscreen"),
+        hotkeys.combo_for("toggle_hud"),
+    ) {
+        (Some(fs), Some(hud)) => format!("{fs} 全屏 · {hud} 工具条"),
+        (Some(fs), None) => format!("{fs} 全屏 · 顶部胶囊展开工具条"),
+        (None, Some(hud)) => format!("{hud} 工具条"),
+        (None, None) => "点击顶部悬浮工具条操作".to_string(),
+    }
+}
+
+/// Formats the fullscreen enter confirmation toast (with toolbar exit guidance when disabled).
+fn format_fullscreen_enter_toast(hotkeys: &ResolvedHotkeys) -> String {
+    match hotkeys.combo_for("toggle_fullscreen") {
+        Some(fs) => format!("✓ 已进入全屏 · {fs} 退出"),
+        None => "✓ 已进入全屏 · 请点击顶部悬浮工具条「退出全屏」".to_string(),
+    }
+}
+
+/// Formats the full-key passthrough enter confirmation toast and display duration
+/// (4000ms lock-out-proof toolbar reminder when `toggle_passthrough` is disabled).
+fn format_passthrough_enter_toast(hotkeys: &ResolvedHotkeys) -> (String, Duration) {
+    match hotkeys.combo_for("toggle_passthrough") {
+        Some(pt) => (
+            format!("⚡ 已开启全键透传（除 {pt} 外全部透传远端）"),
+            Duration::from_millis(2200),
+        ),
+        None => (
+            "⚡ 已开启全键透传（热键已禁用，请点击顶部悬浮工具条退出）".to_string(),
+            Duration::from_millis(4000),
+        ),
+    }
+}
+
 #[cfg(windows)]
 struct HighResTimerGuard;
 
@@ -493,6 +532,14 @@ async fn main() -> Result<()> {
             }
         });
 
+    let hk_overrides = if args.bench_seconds == 0 {
+        load_hotkey_overrides()
+    } else {
+        HotkeyOverrides::default()
+    };
+    let resolved_hotkeys = ResolvedHotkeys::from_overrides(&hk_overrides);
+    let title_hotkey_hint = format_title_hotkey_hint(&resolved_hotkeys);
+
     let mut startup_hotkey_conflict = false;
     let mut viewer = if args.bench_seconds == 0 {
         // Preserve remote display aspect ratio while fitting cleanly inside 1600x900 initially
@@ -501,16 +548,18 @@ async fn main() -> Result<()> {
         let scale = (1600.0 / src_w).min(900.0 / src_h).min(1.0);
         let init_w = ((src_w * scale).round() as u32).max(640);
         let init_h = ((src_h * scale).round() as u32).max(400);
-        let mut win = NativeViewerWindow::new(
+        let mut win = NativeViewerWindow::new_with_hotkeys(
             &format!(
-                "SilkWarp v5 | {} {}x{} {} | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
+                "SilkWarp v5 | {} {}x{} {} | {}",
                 route_cn,
                 neg.max_width,
                 neg.max_height,
-                neg.preferred_codec.name()
+                neg.preferred_codec.name(),
+                title_hotkey_hint
             ),
             init_w,
             init_h,
+            resolved_hotkeys.clone(),
         )?;
         win.update_hud_telemetry(HudTelemetry {
             route_label: route_cn.to_string(),
@@ -527,7 +576,7 @@ async fn main() -> Result<()> {
             passthrough_active: false,
             resolution_overridden: false,
         });
-        let hk_report = probe_hotkey_conflicts();
+        let hk_report = probe_hotkey_conflicts_with_overrides(&hk_overrides);
         if hk_report.conflict_count > 0 {
             if let Some(short_list) = format_conflict_summary(&hk_report, 3) {
                 tracing::warn!(
@@ -538,7 +587,7 @@ async fn main() -> Result<()> {
                 win.set_hotkey_conflicts(Some(short_list.clone()));
                 win.show_hud_toast_for(
                     &format!(
-                        "⚠ {} 个快捷键被本机其他软件占用（{}），请用工具条",
+                        "⚠ {} 个快捷键被本机其他软件占用（{}），可在控制台修改或用工具条",
                         hk_report.conflict_count, short_list
                     ),
                     Duration::from_millis(5000),
@@ -743,11 +792,11 @@ async fn main() -> Result<()> {
                 match hact {
                     HudAction::ToggleFullscreen => {
                         let fs = v.toggle_fullscreen();
-                        v.show_hud_toast(if fs {
-                            "✓ 已进入全屏 · Alt+Enter 退出"
+                        if fs {
+                            v.show_hud_toast(&format_fullscreen_enter_toast(&resolved_hotkeys));
                         } else {
-                            "✓ 已退出全屏"
-                        });
+                            v.show_hud_toast("✓ 已退出全屏");
+                        }
                         hud_needs_refresh = true;
                     }
                     HudAction::CycleBitrate => {
@@ -949,11 +998,12 @@ async fn main() -> Result<()> {
                     HudAction::TogglePassthrough => {
                         passthrough_mode = !passthrough_mode;
                         v.set_passthrough_mode(passthrough_mode);
-                        v.show_hud_toast(if passthrough_mode {
-                            "⚡ 已开启全键透传（除 Ctrl+Alt+P 外全部透传远端）"
+                        if passthrough_mode {
+                            let (msg, dur) = format_passthrough_enter_toast(&resolved_hotkeys);
+                            v.show_hud_toast_for(&msg, dur);
                         } else {
-                            "✓ 已退出全键透传，恢复本地快捷键"
-                        });
+                            v.show_hud_toast("✓ 已退出全键透传，恢复本地快捷键");
+                        }
                         hud_needs_refresh = true;
                     }
                     HudAction::SendClipboard => {
@@ -1125,20 +1175,21 @@ async fn main() -> Result<()> {
                     ViewerEvent::TogglePassthrough => {
                         passthrough_mode = !passthrough_mode;
                         v.set_passthrough_mode(passthrough_mode);
-                        v.show_hud_toast(if passthrough_mode {
-                            "⚡ 已开启全键透传（除 Ctrl+Alt+P 外全部透传远端）"
+                        if passthrough_mode {
+                            let (msg, dur) = format_passthrough_enter_toast(&resolved_hotkeys);
+                            v.show_hud_toast_for(&msg, dur);
                         } else {
-                            "✓ 已退出全键透传，恢复本地快捷键"
-                        });
+                            v.show_hud_toast("✓ 已退出全键透传，恢复本地快捷键");
+                        }
                         hud_needs_refresh = true;
                     }
                     ViewerEvent::ToggleFullscreen => {
                         let fs = v.toggle_fullscreen();
-                        v.show_hud_toast(if fs {
-                            "✓ 已进入全屏 · Alt+Enter 退出"
+                        if fs {
+                            v.show_hud_toast(&format_fullscreen_enter_toast(&resolved_hotkeys));
                         } else {
-                            "✓ 已退出全屏"
-                        });
+                            v.show_hud_toast("✓ 已退出全屏");
+                        }
                         hud_needs_refresh = true;
                     }
                     ViewerEvent::ToggleHud => {
@@ -1576,14 +1627,15 @@ async fn main() -> Result<()> {
                     String::new()
                 };
                 v.set_title(&format!(
-                    "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | Alt+Enter 全屏 · Ctrl+Alt+T 工具条",
+                    "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
                     route_cn,
                     stream_w,
                     stream_h,
                     ars_tag,
                     fps_recent,
                     current_rx_kbps as f64 / 1000.0,
-                    rtt_ms
+                    rtt_ms,
+                    title_hotkey_hint
                 ));
                 v.update_hud_telemetry(HudTelemetry {
                     route_label: route_cn.to_string(),
@@ -2262,5 +2314,96 @@ mod tests {
             None,
             10
         ));
+    }
+
+    #[test]
+    fn t_cl_01_title_and_toast_hotkey_hints_adapt_to_custom_and_disabled() {
+        // 1. Default bindings
+        let defaults = ResolvedHotkeys::defaults();
+        assert_eq!(
+            format_title_hotkey_hint(&defaults),
+            "Alt+Enter 全屏 · Ctrl+Alt+T 工具条"
+        );
+        assert_eq!(
+            format_fullscreen_enter_toast(&defaults),
+            "✓ 已进入全屏 · Alt+Enter 退出"
+        );
+        let (pt_def_msg, pt_def_dur) = format_passthrough_enter_toast(&defaults);
+        assert_eq!(
+            pt_def_msg,
+            "⚡ 已开启全键透传（除 Ctrl+Alt+P 外全部透传远端）"
+        );
+        assert_eq!(pt_def_dur, Duration::from_millis(2200));
+
+        // 2. Custom bindings
+        let mut custom_ov = HotkeyOverrides::default();
+        custom_ov
+            .overrides
+            .insert("toggle_fullscreen".to_string(), "Ctrl+Alt+F".to_string());
+        custom_ov
+            .overrides
+            .insert("toggle_hud".to_string(), "Ctrl+Alt+Shift+T".to_string());
+        custom_ov
+            .overrides
+            .insert("toggle_passthrough".to_string(), "Ctrl+Alt+Shift+P".to_string());
+        let custom = ResolvedHotkeys::from_overrides(&custom_ov);
+        assert_eq!(
+            format_title_hotkey_hint(&custom),
+            "Ctrl+Alt+F 全屏 · Ctrl+Alt+Shift+T 工具条"
+        );
+        assert_eq!(
+            format_fullscreen_enter_toast(&custom),
+            "✓ 已进入全屏 · Ctrl+Alt+F 退出"
+        );
+        let (pt_custom_msg, pt_custom_dur) = format_passthrough_enter_toast(&custom);
+        assert_eq!(
+            pt_custom_msg,
+            "⚡ 已开启全键透传（除 Ctrl+Alt+Shift+P 外全部透传远端）"
+        );
+        assert_eq!(pt_custom_dur, Duration::from_millis(2200));
+
+        // 3. Single-disabled title states (fs-only & hud-only)
+        let mut hud_disabled_ov = HotkeyOverrides::default();
+        hud_disabled_ov
+            .overrides
+            .insert("toggle_hud".to_string(), String::new());
+        assert_eq!(
+            format_title_hotkey_hint(&ResolvedHotkeys::from_overrides(&hud_disabled_ov)),
+            "Alt+Enter 全屏 · 顶部胶囊展开工具条"
+        );
+
+        let mut fs_disabled_ov = HotkeyOverrides::default();
+        fs_disabled_ov
+            .overrides
+            .insert("toggle_fullscreen".to_string(), String::new());
+        let fs_dis = ResolvedHotkeys::from_overrides(&fs_disabled_ov);
+        assert_eq!(format_title_hotkey_hint(&fs_dis), "Ctrl+Alt+T 工具条");
+        assert_eq!(
+            format_fullscreen_enter_toast(&fs_dis),
+            "✓ 已进入全屏 · 请点击顶部悬浮工具条「退出全屏」"
+        );
+
+        // 4. Both disabled + passthrough disabled (lock-out-proof 4000ms toolbar reminder)
+        let mut all_dis_ov = HotkeyOverrides::default();
+        all_dis_ov
+            .overrides
+            .insert("toggle_fullscreen".to_string(), String::new());
+        all_dis_ov
+            .overrides
+            .insert("toggle_hud".to_string(), String::new());
+        all_dis_ov
+            .overrides
+            .insert("toggle_passthrough".to_string(), String::new());
+        let all_dis = ResolvedHotkeys::from_overrides(&all_dis_ov);
+        assert_eq!(
+            format_title_hotkey_hint(&all_dis),
+            "点击顶部悬浮工具条操作"
+        );
+        let (pt_dis_msg, pt_dis_dur) = format_passthrough_enter_toast(&all_dis);
+        assert_eq!(
+            pt_dis_msg,
+            "⚡ 已开启全键透传（热键已禁用，请点击顶部悬浮工具条退出）"
+        );
+        assert_eq!(pt_dis_dur, Duration::from_millis(4000));
     }
 }

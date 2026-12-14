@@ -13,18 +13,31 @@ export type HotkeyCategory = 'view' | 'display' | 'quality' | 'audio' | 'remote'
 
 export interface HotkeyConflictItem {
   id: string;
+  /** 当前生效组合键（规范化格式如 "Ctrl+Alt+Shift+P"）；禁用时为空字符串 "" */
   combo: string;
+  /** 注册表默认组合键（永不为空，如 "Ctrl+Alt+P"） */
+  defaultCombo: string;
   action: string;
   category: HotkeyCategory;
+  /** 本机全局热键冲突状态；disabled === true 时恒为 false */
   conflicted: boolean;
+  /** combo !== defaultCombo 时为 true（含改键与禁用） */
+  customized: boolean;
+  /** combo === "" 时为 true */
+  disabled: boolean;
+  /** conflicted === true 时非空；否则为 "" */
   suggestion: string;
 }
 
 export interface HotkeyConflictReport {
-  /** Unix 时间戳（毫秒），前端可用 new Date(checkedAt).toLocaleTimeString() 格式化 */
+  /** Unix 时间戳（毫秒 UTC） */
   checkedAt: number;
+  /** 恒为 19 */
   totalCount: number;
+  /** items 中 conflicted === true 的数量 */
   conflictCount: number;
+  /** items 中 customized === true 的数量 */
+  customizedCount: number;
   items: HotkeyConflictItem[];
 }
 
@@ -219,39 +232,346 @@ const MOCK_WEB_AUDIO_DEVICES: AudioOutputDevice[] = [
   },
 ];
 
-const WEB_PREVIEW_HOTKEYS: ReadonlyArray<Omit<HotkeyConflictItem, 'conflicted' | 'suggestion'>> = [
-  { id: 'toggle_fullscreen_alt_enter', combo: 'Alt+Enter', action: '切换无边框全屏', category: 'view' },
-  { id: 'toggle_fullscreen', combo: 'Ctrl+Alt+F', action: '切换无边框全屏', category: 'view' },
-  { id: 'toggle_hud', combo: 'Ctrl+Alt+T', action: '展开/收起顶部悬浮工具条', category: 'view' },
-  { id: 'toggle_passthrough', combo: 'Ctrl+Alt+P', action: '开启/退出全键透传模式', category: 'view' },
-  { id: 'cycle_resolution', combo: 'Ctrl+Alt+R', action: '切换远程屏幕分辨率', category: 'display' },
-  { id: 'switch_next_monitor', combo: 'Ctrl+Alt+S', action: '切换下一块远程显示器', category: 'display' },
-  { id: 'select_monitor_1', combo: 'Ctrl+Alt+F1', action: '直切远程显示器 1', category: 'display' },
-  { id: 'select_monitor_2', combo: 'Ctrl+Alt+F2', action: '直切远程显示器 2', category: 'display' },
-  { id: 'select_monitor_3', combo: 'Ctrl+Alt+F3', action: '直切远程显示器 3', category: 'display' },
-  { id: 'select_monitor_4', combo: 'Ctrl+Alt+F4', action: '直切远程显示器 4', category: 'display' },
-  { id: 'bitrate_5m', combo: 'Ctrl+Alt+1', action: '画质切至 5M 省流', category: 'quality' },
-  { id: 'bitrate_10m', combo: 'Ctrl+Alt+2', action: '画质切至 10M 流畅', category: 'quality' },
-  { id: 'bitrate_20m', combo: 'Ctrl+Alt+3', action: '画质切至 20M 高清', category: 'quality' },
-  { id: 'bitrate_35m', combo: 'Ctrl+Alt+4', action: '画质切至 35M 超清', category: 'quality' },
-  { id: 'toggle_host_mute', combo: 'Ctrl+Alt+M', action: '切换被控端防打扰静音', category: 'audio' },
-  { id: 'remote_show_desktop', combo: 'Ctrl+Alt+D', action: '发送远端显示桌面 (Win+D)', category: 'remote' },
-  { id: 'remote_lock_screen', combo: 'Ctrl+Alt+L', action: '锁定远程电脑', category: 'remote' },
-  { id: 'remote_task_manager', combo: 'Ctrl+Alt+End', action: '打开远端任务管理器', category: 'remote' },
-  { id: 'pull_clipboard_files', combo: 'Ctrl+Alt+Shift+V', action: '拉取远端剪贴板文件/文件夹', category: 'remote' },
-  { id: 'disconnect_session', combo: 'Ctrl+Alt+Backspace', action: '断开当前远控会话', category: 'session' },
+interface DefaultHotkeySpec {
+  id: string;
+  defaultCombo: string;
+  action: string;
+  category: HotkeyCategory;
+}
+
+const WEB_PREVIEW_HOTKEYS: ReadonlyArray<DefaultHotkeySpec> = [
+  { id: 'toggle_fullscreen', defaultCombo: 'Alt+Enter', action: '切换无边框全屏', category: 'view' },
+  { id: 'toggle_hud', defaultCombo: 'Ctrl+Alt+T', action: '展开/收起顶部悬浮工具条', category: 'view' },
+  { id: 'toggle_passthrough', defaultCombo: 'Ctrl+Alt+P', action: '开启/退出全键透传模式', category: 'view' },
+  { id: 'cycle_resolution', defaultCombo: 'Ctrl+Alt+R', action: '切换远程屏幕分辨率', category: 'display' },
+  { id: 'switch_next_monitor', defaultCombo: 'Ctrl+Alt+S', action: '切换下一块远程显示器', category: 'display' },
+  { id: 'select_monitor_1', defaultCombo: 'Ctrl+Alt+F1', action: '直切远程显示器 1', category: 'display' },
+  { id: 'select_monitor_2', defaultCombo: 'Ctrl+Alt+F2', action: '直切远程显示器 2', category: 'display' },
+  { id: 'select_monitor_3', defaultCombo: 'Ctrl+Alt+F3', action: '直切远程显示器 3', category: 'display' },
+  { id: 'select_monitor_4', defaultCombo: 'Ctrl+Alt+F4', action: '直切远程显示器 4', category: 'display' },
+  { id: 'bitrate_5m', defaultCombo: 'Ctrl+Alt+1', action: '画质切至 5M 省流', category: 'quality' },
+  { id: 'bitrate_10m', defaultCombo: 'Ctrl+Alt+2', action: '画质切至 10M 流畅', category: 'quality' },
+  { id: 'bitrate_20m', defaultCombo: 'Ctrl+Alt+3', action: '画质切至 20M 高清', category: 'quality' },
+  { id: 'bitrate_35m', defaultCombo: 'Ctrl+Alt+4', action: '画质切至 35M 超清', category: 'quality' },
+  { id: 'toggle_host_mute', defaultCombo: 'Ctrl+Alt+M', action: '切换被控端防打扰静音', category: 'audio' },
+  { id: 'remote_show_desktop', defaultCombo: 'Ctrl+Alt+D', action: '发送远端显示桌面 (Win+D)', category: 'remote' },
+  { id: 'remote_lock_screen', defaultCombo: 'Ctrl+Alt+L', action: '锁定远程电脑', category: 'remote' },
+  { id: 'remote_task_manager', defaultCombo: 'Ctrl+Alt+End', action: '打开远端任务管理器', category: 'remote' },
+  { id: 'pull_clipboard_files', defaultCombo: 'Ctrl+Alt+Shift+V', action: '拉取远端剪贴板文件/文件夹', category: 'remote' },
+  { id: 'disconnect_session', defaultCombo: 'Ctrl+Alt+Backspace', action: '断开当前远控会话', category: 'session' },
 ];
 
-function buildWebPreviewHotkeyReport(): HotkeyConflictReport {
-  const items: HotkeyConflictItem[] = WEB_PREVIEW_HOTKEYS.map((item) => ({
-    ...item,
-    conflicted: false,
-    suggestion: '',
-  }));
+export function getDefaultHotkeyCombo(id: string): string {
+  return WEB_PREVIEW_HOTKEYS.find((item) => item.id === id)?.defaultCombo ?? '';
+}
+
+/**
+ * 与后端 sw-render-win::hotkeys::parse_hotkey_combo 100% 同构的 26 个命名与 OEM 主键映射表
+ * （不含 Numpad0..9，确保 KeyboardEvent.code 与 Win32 VK 一一对应）。
+ */
+export const CODE_TO_CANONICAL_KEY: Readonly<Record<string, string>> = {
+  Enter: 'Enter',
+  NumpadEnter: 'Enter',
+  Backspace: 'Backspace',
+  Tab: 'Tab',
+  Space: 'Space',
+  Insert: 'Insert',
+  Delete: 'Delete',
+  Home: 'Home',
+  End: 'End',
+  PageUp: 'PageUp',
+  PageDown: 'PageDown',
+  ArrowUp: 'Up',
+  ArrowDown: 'Down',
+  ArrowLeft: 'Left',
+  ArrowRight: 'Right',
+  BracketLeft: '[',
+  BracketRight: ']',
+  Minus: '-',
+  Equal: '=',
+  Semicolon: ';',
+  Quote: "'",
+  Comma: ',',
+  Period: '.',
+  Slash: '/',
+  Backslash: '\\',
+  Backquote: '`',
+};
+
+const KEY_ALIAS_TO_CANONICAL: Readonly<Record<string, string>> = {
+  enter: 'Enter',
+  return: 'Enter',
+  backspace: 'Backspace',
+  back: 'Backspace',
+  tab: 'Tab',
+  space: 'Space',
+  spacebar: 'Space',
+  insert: 'Insert',
+  ins: 'Insert',
+  delete: 'Delete',
+  del: 'Delete',
+  home: 'Home',
+  end: 'End',
+  pageup: 'PageUp',
+  pgup: 'PageUp',
+  pagedown: 'PageDown',
+  pgdn: 'PageDown',
+  pgdown: 'PageDown',
+  up: 'Up',
+  arrowup: 'Up',
+  down: 'Down',
+  arrowdown: 'Down',
+  left: 'Left',
+  arrowleft: 'Left',
+  right: 'Right',
+  arrowright: 'Right',
+  '[': '[',
+  bracketleft: '[',
+  lbracket: '[',
+  ']': ']',
+  bracketright: ']',
+  rbracket: ']',
+  '-': '-',
+  minus: '-',
+  '=': '=',
+  equal: '=',
+  equals: '=',
+  ';': ';',
+  semicolon: ';',
+  "'": "'",
+  quote: "'",
+  ',': ',',
+  comma: ',',
+  '.': '.',
+  period: '.',
+  '/': '/',
+  slash: '/',
+  '\\': '\\',
+  backslash: '\\',
+  '`': '`',
+  backquote: '`',
+  grave: '`',
+};
+
+const WEB_HOTKEY_OVERRIDES_KEY = 'sw5_web_hotkey_overrides';
+let webHotkeyOverridesMemory: Record<string, string> = {};
+
+function parseWebHotkeyCombo(raw: string): { ok: true; canonical: string } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: '快捷键组合不能为空' };
+  }
+  const rawParts = trimmed.split('+');
+  let hasCtrl = false;
+  let hasAlt = false;
+  let hasShift = false;
+  const mainTokens: string[] = [];
+
+  for (const part of rawParts) {
+    const token = part.trim();
+    if (!token) {
+      return { ok: false, error: '快捷键格式无效，请重新录制组合键' };
+    }
+    const lower = token.toLowerCase();
+    if (lower === 'ctrl' || lower === 'control') {
+      if (hasCtrl) return { ok: false, error: '快捷键包含重复的修饰键，请重新录制' };
+      hasCtrl = true;
+    } else if (lower === 'alt' || lower === 'menu') {
+      if (hasAlt) return { ok: false, error: '快捷键包含重复的修饰键，请重新录制' };
+      hasAlt = true;
+    } else if (lower === 'shift') {
+      if (hasShift) return { ok: false, error: '快捷键包含重复的修饰键，请重新录制' };
+      hasShift = true;
+    } else if (
+      lower === 'win' ||
+      lower === 'meta' ||
+      lower === 'super' ||
+      lower === 'cmd' ||
+      lower === 'command' ||
+      lower === 'lwin' ||
+      lower === 'rwin'
+    ) {
+      return { ok: false, error: '不支持使用 Win / Meta 系统键作为远控快捷键' };
+    } else {
+      mainTokens.push(token);
+    }
+  }
+
+  if (mainTokens.length === 0) {
+    return { ok: false, error: '缺少主键，请按下 Ctrl 或 Alt 搭配一个主键（如 Ctrl+Alt+P）' };
+  }
+  if (mainTokens.length > 1) {
+    return { ok: false, error: '组合键只能包含一个主键' };
+  }
+
+  const mainToken = mainTokens[0];
+  const mainLower = mainToken.toLowerCase();
+  if (mainLower === 'f12') {
+    return { ok: false, error: 'F12 为 Windows 系统调试保留键，不支持绑定' };
+  }
+
+  let canonicalKey: string | undefined;
+  if (/^[a-z]$/.test(mainLower)) {
+    canonicalKey = mainLower.toUpperCase();
+  } else if (/^[0-9]$/.test(mainLower)) {
+    canonicalKey = mainLower;
+  } else {
+    const fnMatch = /^f([1-9]|1[01])$/.exec(mainLower);
+    if (fnMatch) {
+      canonicalKey = `F${fnMatch[1]}`;
+    } else {
+      canonicalKey = KEY_ALIAS_TO_CANONICAL[mainLower];
+    }
+  }
+
+  if (!canonicalKey) {
+    return {
+      ok: false,
+      error: `不支持的主键「${mainToken}」，请使用主键盘字母/数字、F1–F11、方向/编辑键或常用符号键`,
+    };
+  }
+
+  if (!hasCtrl && !hasAlt) {
+    return {
+      ok: false,
+      error: '快捷键必须包含 Ctrl 或 Alt 修饰键，禁止裸单键或仅 Shift 组合以防误拦截远端输入',
+    };
+  }
+
+  if (hasCtrl && hasAlt && !hasShift && canonicalKey === 'Delete') {
+    return { ok: false, error: 'Ctrl+Alt+Delete 为 Windows 系统安全保留键，不支持绑定' };
+  }
+  if (!hasCtrl && hasAlt && canonicalKey === 'Tab') {
+    return { ok: false, error: 'Alt+Tab 为系统窗口切换保留键，不支持绑定' };
+  }
+  if (!hasCtrl && hasAlt && !hasShift && canonicalKey === 'F4') {
+    return { ok: false, error: 'Alt+F4 为系统关闭窗口保留键，不支持绑定' };
+  }
+
+  const parts: string[] = [];
+  if (hasCtrl) parts.push('Ctrl');
+  if (hasAlt) parts.push('Alt');
+  if (hasShift) parts.push('Shift');
+  parts.push(canonicalKey);
+  return { ok: true, canonical: parts.join('+') };
+}
+
+function sanitizeWebHotkeyOverrides(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const obj = raw as Record<string, unknown>;
+  let sourceMap: Record<string, unknown> | null = null;
+  if (
+    Object.prototype.hasOwnProperty.call(obj, 'overrides') &&
+    obj.overrides &&
+    typeof obj.overrides === 'object' &&
+    !Array.isArray(obj.overrides)
+  ) {
+    sourceMap = obj.overrides as Record<string, unknown>;
+  } else if (
+    !Object.prototype.hasOwnProperty.call(obj, 'overrides') &&
+    !Object.prototype.hasOwnProperty.call(obj, 'version')
+  ) {
+    sourceMap = obj;
+  }
+  if (!sourceMap) return {};
+
+  const cleaned: Record<string, string> = {};
+  for (const spec of WEB_PREVIEW_HOTKEYS) {
+    if (!Object.prototype.hasOwnProperty.call(sourceMap, spec.id)) continue;
+    const val = sourceMap[spec.id];
+    if (typeof val !== 'string') continue;
+    const trimmed = val.trim();
+    if (!trimmed) {
+      cleaned[spec.id] = '';
+      continue;
+    }
+    const parsed = parseWebHotkeyCombo(trimmed);
+    if (!parsed.ok) continue;
+    if (parsed.canonical !== spec.defaultCombo) {
+      cleaned[spec.id] = parsed.canonical;
+    }
+  }
+
+  for (let pass = 0; pass <= WEB_PREVIEW_HOTKEYS.length; pass += 1) {
+    const seen = new Map<string, string>();
+    let resolvedDuplicate = false;
+    for (const spec of WEB_PREVIEW_HOTKEYS) {
+      const hasOverride = Object.prototype.hasOwnProperty.call(cleaned, spec.id);
+      const effective = hasOverride ? cleaned[spec.id] : spec.defaultCombo;
+      if (!effective) continue;
+      const existingId = seen.get(effective);
+      if (existingId !== undefined) {
+        const existingOverridden = Object.prototype.hasOwnProperty.call(cleaned, existingId);
+        if (hasOverride && !existingOverridden) {
+          delete cleaned[spec.id];
+        } else if (!hasOverride && existingOverridden) {
+          delete cleaned[existingId];
+        } else {
+          delete cleaned[spec.id];
+        }
+        resolvedDuplicate = true;
+        break;
+      }
+      seen.set(effective, spec.id);
+    }
+    if (!resolvedDuplicate) {
+      return cleaned;
+    }
+  }
+  return {};
+}
+
+function readWebHotkeyOverrides(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(WEB_HOTKEY_OVERRIDES_KEY);
+    if (!raw) {
+      return { ...webHotkeyOverridesMemory };
+    }
+    const sanitized = sanitizeWebHotkeyOverrides(JSON.parse(raw));
+    webHotkeyOverridesMemory = { ...sanitized };
+    return sanitized;
+  } catch {
+    return { ...webHotkeyOverridesMemory };
+  }
+}
+
+function writeWebHotkeyOverrides(next: Record<string, string>): void {
+  webHotkeyOverridesMemory = { ...next };
+  try {
+    localStorage.setItem(
+      WEB_HOTKEY_OVERRIDES_KEY,
+      JSON.stringify({ version: 1, overrides: next }, null, 2)
+    );
+  } catch {
+    // ignore storage errors, keep in-memory fallback
+  }
+}
+
+function buildWebPreviewHotkeyReport(overrides: Record<string, string>): HotkeyConflictReport {
+  const items: HotkeyConflictItem[] = WEB_PREVIEW_HOTKEYS.map((spec) => {
+    const hasOverride = Object.prototype.hasOwnProperty.call(overrides, spec.id);
+    const combo = hasOverride ? overrides[spec.id] : spec.defaultCombo;
+    const disabled = combo === '';
+    const customized = combo !== spec.defaultCombo;
+    return {
+      id: spec.id,
+      combo,
+      defaultCombo: spec.defaultCombo,
+      action: spec.action,
+      category: spec.category,
+      conflicted: false,
+      customized,
+      disabled,
+      suggestion: '',
+    };
+  });
   return {
     checkedAt: Date.now(),
     totalCount: items.length,
     conflictCount: 0,
+    customizedCount: items.filter((item) => item.customized).length,
     items,
   };
 }
@@ -260,7 +580,81 @@ export async function checkHotkeyConflicts(): Promise<HotkeyConflictReport> {
   if (isTauriRuntime()) {
     return window.__TAURI_INTERNALS__!.invoke<HotkeyConflictReport>('check_hotkey_conflicts');
   }
-  return buildWebPreviewHotkeyReport();
+  return buildWebPreviewHotkeyReport(readWebHotkeyOverrides());
+}
+
+export async function saveHotkeyOverride(id: string, combo: string): Promise<HotkeyConflictReport> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<HotkeyConflictReport>('save_hotkey_override', {
+      id,
+      combo,
+    });
+  }
+  const spec = WEB_PREVIEW_HOTKEYS.find((item) => item.id === id);
+  if (!spec) {
+    throw new Error(`未知的快捷键功能 ID：${id}`);
+  }
+  const overrides = readWebHotkeyOverrides();
+  const trimmed = combo.trim();
+  if (!trimmed) {
+    overrides[spec.id] = '';
+    writeWebHotkeyOverrides(overrides);
+    return buildWebPreviewHotkeyReport(overrides);
+  }
+  const parsed = parseWebHotkeyCombo(trimmed);
+  if (!parsed.ok) {
+    throw new Error(parsed.error);
+  }
+  for (const other of WEB_PREVIEW_HOTKEYS) {
+    if (other.id === spec.id) continue;
+    const otherCombo = Object.prototype.hasOwnProperty.call(overrides, other.id)
+      ? overrides[other.id]
+      : other.defaultCombo;
+    if (otherCombo && otherCombo === parsed.canonical) {
+      throw new Error(
+        `快捷键 ${parsed.canonical} 已被「${other.action}」占用，请先修改或禁用该功能，或换用其他组合键`
+      );
+    }
+  }
+  if (parsed.canonical === spec.defaultCombo) {
+    delete overrides[spec.id];
+  } else {
+    overrides[spec.id] = parsed.canonical;
+  }
+  writeWebHotkeyOverrides(overrides);
+  return buildWebPreviewHotkeyReport(overrides);
+}
+
+export async function resetHotkeyOverrides(id?: string): Promise<HotkeyConflictReport> {
+  const normalizedId = id && id.trim().length > 0 ? id.trim() : null;
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<HotkeyConflictReport>('reset_hotkey_overrides', {
+      id: normalizedId,
+    });
+  }
+  if (normalizedId === null) {
+    writeWebHotkeyOverrides({});
+    return buildWebPreviewHotkeyReport({});
+  }
+  const spec = WEB_PREVIEW_HOTKEYS.find((item) => item.id === normalizedId);
+  if (!spec) {
+    throw new Error(`未知的快捷键功能 ID：${normalizedId}`);
+  }
+  const overrides = readWebHotkeyOverrides();
+  for (const other of WEB_PREVIEW_HOTKEYS) {
+    if (other.id === spec.id) continue;
+    const otherCombo = Object.prototype.hasOwnProperty.call(overrides, other.id)
+      ? overrides[other.id]
+      : other.defaultCombo;
+    if (otherCombo && otherCombo === spec.defaultCombo) {
+      throw new Error(
+        `无法恢复默认快捷键 ${spec.defaultCombo}，当前已被「${other.action}」占用，请先修改该功能或点击「恢复全部默认」`
+      );
+    }
+  }
+  delete overrides[spec.id];
+  writeWebHotkeyOverrides(overrides);
+  return buildWebPreviewHotkeyReport(overrides);
 }
 
 function clampAudioVolume(value: number): number {
@@ -332,7 +726,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.21',
+    appVersion: '5.0.0-beta.22',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -707,8 +1101,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.21',
-    latestVersion: '5.0.0-beta.21',
+    currentVersion: '5.0.0-beta.22',
+    latestVersion: '5.0.0-beta.22',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

@@ -8,7 +8,10 @@ pub mod native_cursor;
 
 #[cfg(windows)]
 mod win_impl {
-    use crate::hud_toolbar::{FloatingHudToolbar, HudAction, HudTelemetry};
+    use crate::hotkeys::{
+        HotkeyAction, ResolvedHotkeys, HK_MOD_ALT, HK_MOD_CONTROL, HK_MOD_SHIFT,
+    };
+    use crate::hud_toolbar::{FloatingHudToolbar, HudAction, HudHotkeyHints, HudTelemetry};
     use crate::native_cursor::NativeCursorManager;
     use anyhow::{anyhow, Context, Result};
     use std::cell::RefCell;
@@ -51,10 +54,7 @@ mod win_impl {
                     GetDpiForSystem, SetProcessDpiAwarenessContext,
                     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 },
-                Input::KeyboardAndMouse::{
-                    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F1, VK_F2, VK_F3,
-                    VK_F4, VK_MENU, VK_RETURN, VK_SHIFT,
-                },
+                Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT},
                 Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
                 WindowsAndMessaging::{
                     ChangeWindowMessageFilterEx, CreateIconFromResourceEx, CreateWindowExW,
@@ -96,7 +96,7 @@ mod win_impl {
         CycleResolutionPreset,
         /// Toggle full-key passthrough mode (Ctrl+Alt+P / HUD).
         TogglePassthrough,
-        /// Toggle UU-style borderless fullscreen (Alt+Enter / Ctrl+Alt+F / HUD).
+        /// Toggle UU-style borderless fullscreen (default Alt+Enter / HUD, customizable).
         ToggleFullscreen,
         /// Toggle floating HUD toolbar expansion (Ctrl+Alt+T).
         ToggleHud,
@@ -112,62 +112,71 @@ mod win_impl {
         cursor: NativeCursorManager,
         video_rect: Option<RECT>,
         passthrough_mode: bool,
+        hotkeys: ResolvedHotkeys,
     }
 
-    /// Pure local-hotkey classifier used by `wnd_proc` and unit tests:
-    /// 1. `Ctrl+Alt+P` ALWAYS intercepts locally (even in passthrough mode) so users can never get locked in.
+    fn hotkey_action_to_viewer_event(action: HotkeyAction) -> ViewerEvent {
+        match action {
+            HotkeyAction::ToggleFullscreen => ViewerEvent::ToggleFullscreen,
+            HotkeyAction::ToggleHud => ViewerEvent::ToggleHud,
+            HotkeyAction::TogglePassthrough => ViewerEvent::TogglePassthrough,
+            HotkeyAction::CycleResolutionPreset => ViewerEvent::CycleResolutionPreset,
+            HotkeyAction::SwitchNextMonitor => ViewerEvent::SwitchNextMonitor,
+            HotkeyAction::SelectMonitor(idx) => ViewerEvent::SelectMonitor(idx),
+            HotkeyAction::LiveBitrateKbps(kbps) => ViewerEvent::LiveBitrateKbps(kbps),
+            HotkeyAction::ToggleHostMute => ViewerEvent::ToggleHostMute,
+            HotkeyAction::RemoteShowDesktop => {
+                ViewerEvent::RemoteAction(RemoteSystemAction::ShowDesktop)
+            }
+            HotkeyAction::RemoteLockScreen => {
+                ViewerEvent::RemoteAction(RemoteSystemAction::LockScreen)
+            }
+            HotkeyAction::RemoteTaskManager => {
+                ViewerEvent::RemoteAction(RemoteSystemAction::TaskManager)
+            }
+            HotkeyAction::PullClipboardFiles => {
+                ViewerEvent::RemoteAction(RemoteSystemAction::PullClipboardFiles)
+            }
+            HotkeyAction::DisconnectSession => ViewerEvent::Closed,
+        }
+    }
+
+    /// Computes whether Alt is genuinely held for a Win32 keyboard message.
+    ///
+    /// Windows dispatches bare `F10` via `WM_SYSKEYDOWN`/`WM_SYSKEYUP` with `lParam` bit 29
+    /// (the Alt context code) set to `0`. Checking bit 29 prevents bare `F10` from being
+    /// misclassified as `Alt+F10` when a user binds a shortcut to `Alt+F10`.
+    pub(crate) fn effective_alt_down(vk_menu_down: bool, msg: u32, lparam: isize) -> bool {
+        let alt_context = ((lparam >> 29) & 1) != 0;
+        vk_menu_down || ((msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && alt_context)
+    }
+
+    /// Pure data-driven local-hotkey classifier backed by `ResolvedHotkeys`:
+    /// 1. The effective `toggle_passthrough` combo ALWAYS intercepts locally (even in passthrough mode)
+    ///    when enabled so users can exit passthrough seamlessly.
     /// 2. When `passthrough_mode == true`, every other key passes straight through to the remote host.
-    /// 3. Bare `F5`..`F9` are NEVER intercepted (always passed through to remote browsers/IDEs/games).
+    /// 3. Disabled shortcuts (`""`) and bare `F5`..`F9` pass straight through to the remote host.
     pub(crate) fn classify_local_hotkey(
+        hotkeys: &ResolvedHotkeys,
         vk: u16,
         ctrl_down: bool,
         alt_down: bool,
         shift_down: bool,
         passthrough_mode: bool,
     ) -> Option<ViewerEvent> {
-        // Highest priority: Ctrl+Alt+P toggles passthrough mode in BOTH normal and passthrough states.
-        if ctrl_down && alt_down && !shift_down && vk == 0x50 {
-            return Some(ViewerEvent::TogglePassthrough);
+        let mut mods = 0u32;
+        if ctrl_down {
+            mods |= HK_MOD_CONTROL;
         }
-        if passthrough_mode {
-            return None;
+        if alt_down {
+            mods |= HK_MOD_ALT;
         }
-        if alt_down && !ctrl_down && !shift_down && vk == VK_RETURN.0 {
-            return Some(ViewerEvent::ToggleFullscreen);
+        if shift_down {
+            mods |= HK_MOD_SHIFT;
         }
-        if ctrl_down && alt_down {
-            if shift_down {
-                if vk == 0x56 {
-                    return Some(ViewerEvent::RemoteAction(
-                        RemoteSystemAction::PullClipboardFiles,
-                    ));
-                }
-                return None;
-            }
-            return match vk {
-                0x46 => Some(ViewerEvent::ToggleFullscreen),
-                0x54 => Some(ViewerEvent::ToggleHud),
-                0x52 => Some(ViewerEvent::CycleResolutionPreset),
-                0x4D => Some(ViewerEvent::ToggleHostMute),
-                0x53 => Some(ViewerEvent::SwitchNextMonitor),
-                x if x == VK_F1.0 => Some(ViewerEvent::SelectMonitor(0)),
-                x if x == VK_F2.0 => Some(ViewerEvent::SelectMonitor(1)),
-                x if x == VK_F3.0 => Some(ViewerEvent::SelectMonitor(2)),
-                x if x == VK_F4.0 => Some(ViewerEvent::SelectMonitor(3)),
-                0x31 => Some(ViewerEvent::LiveBitrateKbps(5_000)),
-                0x32 => Some(ViewerEvent::LiveBitrateKbps(10_000)),
-                0x33 => Some(ViewerEvent::LiveBitrateKbps(20_000)),
-                0x34 => Some(ViewerEvent::LiveBitrateKbps(35_000)),
-                0x44 => Some(ViewerEvent::RemoteAction(RemoteSystemAction::ShowDesktop)),
-                0x4C => Some(ViewerEvent::RemoteAction(RemoteSystemAction::LockScreen)),
-                x if x == VK_END.0 => {
-                    Some(ViewerEvent::RemoteAction(RemoteSystemAction::TaskManager))
-                }
-                x if x == VK_BACK.0 => Some(ViewerEvent::Closed),
-                _ => None,
-            };
-        }
-        None
+        hotkeys
+            .lookup(mods, vk, passthrough_mode)
+            .map(hotkey_action_to_viewer_event)
     }
 
     /// Computes an aspect-ratio-preserving centered destination rect (letterbox/pillarbox) inside `(dst_w, dst_h)`.
@@ -303,19 +312,26 @@ mod win_impl {
                 let is_repeat = down && ((lparam.0 >> 30) & 1) != 0;
                 let vk = wparam.0 as u16;
                 let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
-                    || msg == WM_SYSKEYDOWN
-                    || msg == WM_SYSKEYUP;
+                let alt_down = effective_alt_down(
+                    (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+                    msg,
+                    lparam.0,
+                );
                 let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-                let passthrough_mode = ACTIVE_STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .is_some_and(|st| st.passthrough_mode)
+                let matched = ACTIVE_STATE.with(|cell| {
+                    cell.borrow().as_ref().and_then(|st| {
+                        classify_local_hotkey(
+                            &st.hotkeys,
+                            vk,
+                            ctrl_down,
+                            alt_down,
+                            shift_down,
+                            st.passthrough_mode,
+                        )
+                    })
                 });
 
-                if let Some(ev) =
-                    classify_local_hotkey(vk, ctrl_down, alt_down, shift_down, passthrough_mode)
-                {
+                if let Some(ev) = matched {
                     if down && !is_repeat {
                         emit_event(ev);
                     }
@@ -460,11 +476,21 @@ mod win_impl {
 
     impl NativeViewerWindow {
         pub fn new(title: &str, width: u32, height: u32) -> Result<Self> {
+            Self::new_with_hotkeys(title, width, height, ResolvedHotkeys::defaults())
+        }
+
+        pub fn new_with_hotkeys(
+            title: &str,
+            width: u32,
+            height: u32,
+            hotkeys: ResolvedHotkeys,
+        ) -> Result<Self> {
             // Enable Per-Monitor V2 DPI awareness so 4K/HiDPI displays render crisp physical pixels
             // and GetCursorPos / WindowFromPoint / GetClientRect coordinates stay 100% unified!
             unsafe {
                 let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
+            let hud_hints = HudHotkeyHints::from_resolved(&hotkeys);
             let (tx, rx) = mpsc::channel();
             ACTIVE_STATE.with(|cell| {
                 *cell.borrow_mut() = Some(WindowState {
@@ -472,6 +498,7 @@ mod win_impl {
                     cursor: NativeCursorManager::new(),
                     video_rect: None,
                     passthrough_mode: false,
+                    hotkeys,
                 });
             });
 
@@ -605,7 +632,10 @@ mod win_impl {
             };
 
             let (hud_tx, hud_rx) = mpsc::channel::<HudAction>();
-            let hud = FloatingHudToolbar::new(hwnd, hud_tx, HudTelemetry::default()).ok();
+            let mut hud = FloatingHudToolbar::new(hwnd, hud_tx, HudTelemetry::default()).ok();
+            if let Some(h) = hud.as_mut() {
+                h.set_hotkey_hints(hud_hints);
+            }
 
             Ok(Self {
                 hwnd,
@@ -715,6 +745,18 @@ mod win_impl {
         pub fn set_hotkey_conflicts(&mut self, summary: Option<String>) {
             if let Some(hud) = self.hud.as_mut() {
                 hud.set_hotkey_conflicts(summary);
+            }
+        }
+
+        pub fn set_hotkeys(&mut self, hotkeys: ResolvedHotkeys) {
+            let hints = HudHotkeyHints::from_resolved(&hotkeys);
+            ACTIVE_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.hotkeys = hotkeys;
+                }
+            });
+            if let Some(hud) = self.hud.as_mut() {
+                hud.set_hotkey_hints(hints);
             }
         }
 
@@ -1111,51 +1153,111 @@ mod win_impl {
         }
 
         #[test]
-        fn bare_f5_to_f9_pass_through_and_full_passthrough_mode_only_intercepts_ctrl_alt_p() {
-            // Bare F5..F9 (0x74..=0x78) must NEVER be intercepted in normal mode (passed to remote!)
+        fn t_rn_01_dynamic_classify_local_hotkey_custom_disabled_passthrough_and_f10_context() {
+            use crate::hotkeys::HotkeyOverrides;
+
+            // 1. Default table: Alt+Enter hits fullscreen, Ctrl+Alt+F returns None (deduplicated!),
+            //    bare F5..F9 pass through, passthrough mode ONLY intercepts Ctrl+Alt+P.
+            let defaults = ResolvedHotkeys::defaults();
             for vk in 0x74u16..=0x78 {
                 assert!(
-                    classify_local_hotkey(vk, false, false, false, false).is_none(),
+                    classify_local_hotkey(&defaults, vk, false, false, false, false).is_none(),
                     "bare F-key 0x{vk:02X} must pass straight through to remote"
                 );
             }
-
-            // Normal mode intercepts Ctrl+Alt+R, Ctrl+Alt+P, Ctrl+Alt+S, Alt+Enter, Ctrl+Alt+Shift+V
             assert!(matches!(
-                classify_local_hotkey(0x52, true, true, false, false),
+                classify_local_hotkey(&defaults, 0x0D, false, true, false, false),
+                Some(ViewerEvent::ToggleFullscreen)
+            ));
+            assert!(
+                classify_local_hotkey(&defaults, 0x46, true, true, false, false).is_none(),
+                "default Ctrl+Alt+F must NOT be intercepted after deduplication"
+            );
+            assert!(matches!(
+                classify_local_hotkey(&defaults, 0x52, true, true, false, false),
                 Some(ViewerEvent::CycleResolutionPreset)
             ));
             assert!(matches!(
-                classify_local_hotkey(0x50, true, true, false, false),
+                classify_local_hotkey(&defaults, 0x50, true, true, false, false),
                 Some(ViewerEvent::TogglePassthrough)
             ));
             assert!(matches!(
-                classify_local_hotkey(0x53, true, true, false, false),
+                classify_local_hotkey(&defaults, 0x53, true, true, false, false),
                 Some(ViewerEvent::SwitchNextMonitor)
             ));
             assert!(matches!(
-                classify_local_hotkey(VK_RETURN.0, false, true, false, false),
-                Some(ViewerEvent::ToggleFullscreen)
+                classify_local_hotkey(&defaults, 0x56, true, true, true, false),
+                Some(ViewerEvent::RemoteAction(
+                    RemoteSystemAction::PullClipboardFiles
+                ))
             ));
-            assert!(matches!(
-                classify_local_hotkey(0x56, true, true, true, false),
-                Some(ViewerEvent::RemoteAction(RemoteSystemAction::PullClipboardFiles))
-            ));
-            // Ctrl+Alt+V without Shift must NOT be intercepted
-            assert!(classify_local_hotkey(0x56, true, true, false, false).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x56, true, true, false, false).is_none());
 
-            // Full-key passthrough mode: ONLY Ctrl+Alt+P is intercepted; Alt+Enter & all other Ctrl+Alt+* pass through!
+            // Passthrough mode with defaults: ONLY Ctrl+Alt+P is intercepted.
             assert!(matches!(
-                classify_local_hotkey(0x50, true, true, false, true),
+                classify_local_hotkey(&defaults, 0x50, true, true, false, true),
                 Some(ViewerEvent::TogglePassthrough)
             ));
-            assert!(classify_local_hotkey(VK_RETURN.0, false, true, false, true).is_none());
-            assert!(classify_local_hotkey(0x52, true, true, false, true).is_none());
-            assert!(classify_local_hotkey(0x53, true, true, false, true).is_none());
-            assert!(classify_local_hotkey(0x46, true, true, false, true).is_none());
-            assert!(classify_local_hotkey(0x54, true, true, false, true).is_none());
-            assert!(classify_local_hotkey(VK_BACK.0, true, true, false, true).is_none());
-            assert!(classify_local_hotkey(0x56, true, true, true, true).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x0D, false, true, false, true).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x52, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x53, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x54, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x08, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(&defaults, 0x56, true, true, true, true).is_none());
+
+            // 2. Custom toggle_passthrough = Ctrl+Alt+Shift+P:
+            //    New key works in BOTH normal & passthrough modes; old Ctrl+Alt+P passes through!
+            let mut ov_pt = HotkeyOverrides::default();
+            ov_pt
+                .overrides
+                .insert("toggle_passthrough".to_string(), "Ctrl+Alt+Shift+P".to_string());
+            let hk_pt = ResolvedHotkeys::from_overrides(&ov_pt);
+            assert!(matches!(
+                classify_local_hotkey(&hk_pt, 0x50, true, true, true, false),
+                Some(ViewerEvent::TogglePassthrough)
+            ));
+            assert!(matches!(
+                classify_local_hotkey(&hk_pt, 0x50, true, true, true, true),
+                Some(ViewerEvent::TogglePassthrough)
+            ));
+            assert!(classify_local_hotkey(&hk_pt, 0x50, true, true, false, false).is_none());
+            assert!(classify_local_hotkey(&hk_pt, 0x50, true, true, false, true).is_none());
+
+            // 3. Custom toggle_fullscreen = Ctrl+Alt+F + disabled switch_next_monitor = "":
+            let mut ov_custom = HotkeyOverrides::default();
+            ov_custom
+                .overrides
+                .insert("toggle_fullscreen".to_string(), "Ctrl+Alt+F".to_string());
+            ov_custom
+                .overrides
+                .insert("switch_next_monitor".to_string(), String::new());
+            let hk_custom = ResolvedHotkeys::from_overrides(&ov_custom);
+            assert!(matches!(
+                classify_local_hotkey(&hk_custom, 0x46, true, true, false, false),
+                Some(ViewerEvent::ToggleFullscreen)
+            ));
+            assert!(classify_local_hotkey(&hk_custom, 0x0D, false, true, false, false).is_none());
+            assert!(classify_local_hotkey(&hk_custom, 0x53, true, true, false, false).is_none());
+
+            // 4. Disabled toggle_passthrough = "": in passthrough mode, ALL keyboard combos pass through
+            //    (exit relies on independent non-blocked FloatingHudToolbar mouse click).
+            let mut ov_pt_dis = HotkeyOverrides::default();
+            ov_pt_dis
+                .overrides
+                .insert("toggle_passthrough".to_string(), String::new());
+            let hk_pt_dis = ResolvedHotkeys::from_overrides(&ov_pt_dis);
+            assert!(classify_local_hotkey(&hk_pt_dis, 0x50, true, true, false, false).is_none());
+            assert!(classify_local_hotkey(&hk_pt_dis, 0x50, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(&hk_pt_dis, 0x50, true, true, true, true).is_none());
+            assert!(classify_local_hotkey(&hk_pt_dis, 0x0D, false, true, false, true).is_none());
+            assert!(classify_local_hotkey(&hk_pt_dis, 0x54, true, true, false, true).is_none());
+
+            // 5. Bare F10 WM_SYSKEYDOWN (bit 29 == 0) must NOT set alt_down = true!
+            assert!(!effective_alt_down(false, WM_SYSKEYDOWN, 0));
+            assert!(!effective_alt_down(false, WM_SYSKEYUP, 0));
+            assert!(effective_alt_down(false, WM_SYSKEYDOWN, 1isize << 29));
+            assert!(effective_alt_down(false, WM_SYSKEYUP, 1isize << 29));
+            assert!(effective_alt_down(true, WM_KEYDOWN, 0));
         }
     }
 }
@@ -1163,4 +1265,4 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{NativeViewerWindow, ViewerEvent};
 #[cfg(windows)]
-pub use hud_toolbar::{HudAction, HudTelemetry};
+pub use hud_toolbar::{HudAction, HudHotkeyHints, HudTelemetry};

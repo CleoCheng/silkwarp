@@ -43,6 +43,7 @@ import {
   deleteControlPlaneDevice,
   downloadAndInstallUpdate,
   fetchControlPlaneDevices,
+  getDefaultHotkeyCombo,
   getHostServiceStatus,
   getRuntimeInfo,
   HotkeyConflictReport,
@@ -54,8 +55,10 @@ import {
   loginControlPlane,
   logoutControlPlane,
   NativeRuntimeInfo,
+  resetHotkeyOverrides,
   restartElevatedHost,
   saveAudioPrefs,
+  saveHotkeyOverride,
   sendControlPlaneHeartbeat,
   setAutoUpdateEnabled,
   startNativeHost,
@@ -207,9 +210,10 @@ export default function App() {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
 
-  // Local viewer hotkey conflict detection state
+  // Local viewer hotkey conflict detection & customization state
   const [hotkeyReport, setHotkeyReport] = useState<HotkeyConflictReport | null>(null);
   const [hotkeyChecking, setHotkeyChecking] = useState(false);
+  const [hotkeyMutatingId, setHotkeyMutatingId] = useState<string | null>(null);
   const [hotkeyError, setHotkeyError] = useState('');
   const [hotkeyBannerDismissed, setHotkeyBannerDismissed] = useState(false);
   const hotkeyAutoCheckedRef = useRef(false);
@@ -222,12 +226,15 @@ export default function App() {
   const runHotkeyConflictCheck = useCallback(async (isManual = false) => {
     const seq = ++hotkeyCheckSeqRef.current;
     setHotkeyChecking(true);
+    setHotkeyMutatingId(null);
     setHotkeyError('');
     try {
       const report = await checkHotkeyConflicts();
       if (seq !== hotkeyCheckSeqRef.current) return;
       setHotkeyReport(report);
       if (isManual && report.conflictCount > 0) {
+        setHotkeyBannerDismissed(false);
+      } else if (report.conflictCount === 0) {
         setHotkeyBannerDismissed(false);
       }
     } catch (err) {
@@ -236,6 +243,45 @@ export default function App() {
     } finally {
       if (seq === hotkeyCheckSeqRef.current) {
         setHotkeyChecking(false);
+      }
+    }
+  }, []);
+
+  const handleSaveHotkeyOverride = useCallback(async (id: string, combo: string) => {
+    const seq = ++hotkeyCheckSeqRef.current;
+    setHotkeyChecking(false);
+    setHotkeyMutatingId(id);
+    setHotkeyError('');
+    try {
+      const nextReport = await saveHotkeyOverride(id, combo);
+      if (seq !== hotkeyCheckSeqRef.current) return;
+      setHotkeyReport(nextReport);
+      if (nextReport.conflictCount === 0) {
+        setHotkeyBannerDismissed(false);
+      }
+    } finally {
+      if (seq === hotkeyCheckSeqRef.current) {
+        setHotkeyMutatingId(null);
+      }
+    }
+  }, []);
+
+  const handleResetHotkeyOverrides = useCallback(async (id?: string) => {
+    const seq = ++hotkeyCheckSeqRef.current;
+    const normalizedId = id && id.trim().length > 0 ? id.trim() : undefined;
+    setHotkeyChecking(false);
+    setHotkeyMutatingId(normalizedId ?? '__all__');
+    setHotkeyError('');
+    try {
+      const nextReport = await resetHotkeyOverrides(normalizedId);
+      if (seq !== hotkeyCheckSeqRef.current) return;
+      setHotkeyReport(nextReport);
+      if (nextReport.conflictCount === 0) {
+        setHotkeyBannerDismissed(false);
+      }
+    } finally {
+      if (seq === hotkeyCheckSeqRef.current) {
+        setHotkeyMutatingId(null);
       }
     }
   }, []);
@@ -1374,7 +1420,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.21'}
+                v{runtime?.appVersion || '5.0.0-beta.22'}
               </span>
               <button
                 type="button"
@@ -1427,6 +1473,18 @@ export default function App() {
   }
 
   const sess = runtime?.session;
+  const resolveEffectiveHotkey = (id: string): string | null => {
+    const matched = hotkeyReport?.items.find((item) => item.id === id);
+    if (matched) {
+      return matched.disabled || !matched.combo ? null : matched.combo;
+    }
+    const def = getDefaultHotkeyCombo(id);
+    return def || null;
+  };
+  const pullFilesCombo = resolveEffectiveHotkey('pull_clipboard_files');
+  const switchMonitorCombo = resolveEffectiveHotkey('switch_next_monitor');
+  const cycleResCombo = resolveEffectiveHotkey('cycle_resolution');
+  const passthroughCombo = resolveEffectiveHotkey('toggle_passthrough');
 
   return (
     <div className="sw-shell">
@@ -1508,7 +1566,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.21'}
+                v{runtime?.appVersion || '5.0.0-beta.22'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1767,17 +1825,48 @@ export default function App() {
               </span>
               <span className="sw-tip-item">
                 <Download size={13} color="#38bdf8" />
-                <kbd className="sw-kbd">Ctrl+Alt+Shift+V</kbd>
-                或悬浮条拉取远端剪贴板文件
+                {pullFilesCombo ? (
+                  <>
+                    <kbd className="sw-kbd">{pullFilesCombo}</kbd>
+                    或悬浮条拉取远端剪贴板文件
+                  </>
+                ) : (
+                  '悬浮工具条拉取远端剪贴板文件'
+                )}
               </span>
               <span className="sw-tip-item">
                 <Monitor size={13} color="#38bdf8" />
-                <kbd className="sw-kbd">Ctrl+Alt+S / F1..F4</kbd>
-                切屏 · <kbd className="sw-kbd">Ctrl+Alt+R</kbd> 切分辨率
+                {switchMonitorCombo ? (
+                  <>
+                    <kbd className="sw-kbd">{switchMonitorCombo}</kbd>
+                    切屏
+                  </>
+                ) : (
+                  '悬浮工具条切屏'
+                )}
+                {' · '}
+                {cycleResCombo ? (
+                  <>
+                    <kbd className="sw-kbd">{cycleResCombo}</kbd>
+                    切分辨率
+                  </>
+                ) : (
+                  '悬浮工具条切分辨率'
+                )}
               </span>
               <span className="sw-tip-item">
                 <Zap size={13} color="#38bdf8" />
-                <kbd className="sw-kbd">Ctrl+Alt+P</kbd> 全键透传 · 裸 <kbd className="sw-kbd">F5–F9</kbd> 默认透传远端
+                {passthroughCombo ? (
+                  <>
+                    <kbd className="sw-kbd">{passthroughCombo}</kbd>
+                    全键透传
+                  </>
+                ) : (
+                  '悬浮工具条全键透传'
+                )}
+                {' · 裸 '}
+                <kbd className="sw-kbd">F5–F9</kbd>
+                默认透传远端
               </span>
             </div>
 
@@ -2497,9 +2586,12 @@ export default function App() {
             <HotkeyConflictPanel
               report={hotkeyReport}
               checking={hotkeyChecking}
+              mutatingId={hotkeyMutatingId}
               error={hotkeyError}
               isDesktopTauri={isTauriRuntime()}
               onRecheck={() => runHotkeyConflictCheck(true)}
+              onSaveOverride={handleSaveHotkeyOverride}
+              onResetOverrides={handleResetHotkeyOverrides}
             />
           </>
         )}
