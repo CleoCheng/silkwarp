@@ -2,6 +2,7 @@
 //! 0ms hardware `HCURSOR`, live no-restart bitrate hotkeys, and zero-overhead
 //! D3D11 VideoProcessor NV12 -> BGRA presentation.
 
+pub mod hotkeys;
 pub mod hud_toolbar;
 pub mod native_cursor;
 
@@ -15,6 +16,7 @@ mod win_impl {
     use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
     use std::sync::mpsc::{self, Receiver, Sender};
+    use std::time::Duration;
     use sw_codec_win::{
         create_gpu_texture, upload_nv12_to_texture_cached, DecodedNv12Frame, GpuColorConverter,
     };
@@ -51,7 +53,7 @@ mod win_impl {
                 },
                 Input::KeyboardAndMouse::{
                     GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_END, VK_F1, VK_F2, VK_F3,
-                    VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_MENU, VK_RETURN, VK_SHIFT,
+                    VK_F4, VK_MENU, VK_RETURN, VK_SHIFT,
                 },
                 Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
                 WindowsAndMessaging::{
@@ -82,14 +84,18 @@ mod win_impl {
     #[derive(Debug, Clone)]
     pub enum ViewerEvent {
         Input(InputEvent),
-        /// Live no-restart bitrate switch triggered by F6/F7/F8, Ctrl+Alt+1..4, or floating HUD.
+        /// Live no-restart bitrate switch triggered by Ctrl+Alt+1..4 or floating HUD.
         LiveBitrateKbps(u32),
-        /// Toggle host speaker mute (F5 / Ctrl+Alt+M / HUD).
+        /// Toggle host speaker mute (Ctrl+Alt+M / HUD).
         ToggleHostMute,
-        /// Switch next remote monitor (F9 / Ctrl+Alt+S / HUD).
+        /// Switch next remote monitor (Ctrl+Alt+S / HUD).
         SwitchNextMonitor,
         /// Switch directly to numbered remote monitor `0..=3` (Ctrl+Alt+F1..F4).
         SelectMonitor(u8),
+        /// Cycle remote display resolution presets (Ctrl+Alt+R).
+        CycleResolutionPreset,
+        /// Toggle full-key passthrough mode (Ctrl+Alt+P / HUD).
+        TogglePassthrough,
         /// Toggle UU-style borderless fullscreen (Alt+Enter / Ctrl+Alt+F / HUD).
         ToggleFullscreen,
         /// Toggle floating HUD toolbar expansion (Ctrl+Alt+T).
@@ -105,6 +111,63 @@ mod win_impl {
         tx: Sender<ViewerEvent>,
         cursor: NativeCursorManager,
         video_rect: Option<RECT>,
+        passthrough_mode: bool,
+    }
+
+    /// Pure local-hotkey classifier used by `wnd_proc` and unit tests:
+    /// 1. `Ctrl+Alt+P` ALWAYS intercepts locally (even in passthrough mode) so users can never get locked in.
+    /// 2. When `passthrough_mode == true`, every other key passes straight through to the remote host.
+    /// 3. Bare `F5`..`F9` are NEVER intercepted (always passed through to remote browsers/IDEs/games).
+    pub(crate) fn classify_local_hotkey(
+        vk: u16,
+        ctrl_down: bool,
+        alt_down: bool,
+        shift_down: bool,
+        passthrough_mode: bool,
+    ) -> Option<ViewerEvent> {
+        // Highest priority: Ctrl+Alt+P toggles passthrough mode in BOTH normal and passthrough states.
+        if ctrl_down && alt_down && !shift_down && vk == 0x50 {
+            return Some(ViewerEvent::TogglePassthrough);
+        }
+        if passthrough_mode {
+            return None;
+        }
+        if alt_down && !ctrl_down && !shift_down && vk == VK_RETURN.0 {
+            return Some(ViewerEvent::ToggleFullscreen);
+        }
+        if ctrl_down && alt_down {
+            if shift_down {
+                if vk == 0x56 {
+                    return Some(ViewerEvent::RemoteAction(
+                        RemoteSystemAction::PullClipboardFiles,
+                    ));
+                }
+                return None;
+            }
+            return match vk {
+                0x46 => Some(ViewerEvent::ToggleFullscreen),
+                0x54 => Some(ViewerEvent::ToggleHud),
+                0x52 => Some(ViewerEvent::CycleResolutionPreset),
+                0x4D => Some(ViewerEvent::ToggleHostMute),
+                0x53 => Some(ViewerEvent::SwitchNextMonitor),
+                x if x == VK_F1.0 => Some(ViewerEvent::SelectMonitor(0)),
+                x if x == VK_F2.0 => Some(ViewerEvent::SelectMonitor(1)),
+                x if x == VK_F3.0 => Some(ViewerEvent::SelectMonitor(2)),
+                x if x == VK_F4.0 => Some(ViewerEvent::SelectMonitor(3)),
+                0x31 => Some(ViewerEvent::LiveBitrateKbps(5_000)),
+                0x32 => Some(ViewerEvent::LiveBitrateKbps(10_000)),
+                0x33 => Some(ViewerEvent::LiveBitrateKbps(20_000)),
+                0x34 => Some(ViewerEvent::LiveBitrateKbps(35_000)),
+                0x44 => Some(ViewerEvent::RemoteAction(RemoteSystemAction::ShowDesktop)),
+                0x4C => Some(ViewerEvent::RemoteAction(RemoteSystemAction::LockScreen)),
+                x if x == VK_END.0 => {
+                    Some(ViewerEvent::RemoteAction(RemoteSystemAction::TaskManager))
+                }
+                x if x == VK_BACK.0 => Some(ViewerEvent::Closed),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// Computes an aspect-ratio-preserving centered destination rect (letterbox/pillarbox) inside `(dst_w, dst_h)`.
@@ -237,168 +300,28 @@ mod win_impl {
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
                 let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+                let is_repeat = down && ((lparam.0 >> 30) & 1) != 0;
                 let vk = wparam.0 as u16;
                 let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
                 let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
                     || msg == WM_SYSKEYDOWN
                     || msg == WM_SYSKEYUP;
                 let shift_down = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let passthrough_mode = ACTIVE_STATE.with(|cell| {
+                    cell.borrow()
+                        .as_ref()
+                        .is_some_and(|st| st.passthrough_mode)
+                });
 
-                // Alt+Enter -> Borderless Fullscreen toggle (suppress beep on both down & up!)
-                if alt_down && vk == VK_RETURN.0 {
-                    if down {
-                        emit_event(ViewerEvent::ToggleFullscreen);
+                if let Some(ev) =
+                    classify_local_hotkey(vk, ctrl_down, alt_down, shift_down, passthrough_mode)
+                {
+                    if down && !is_repeat {
+                        emit_event(ev);
                     }
                     return LRESULT(0);
                 }
 
-                // In-screen Ctrl+Alt+* local anti-intercept shortcuts (work reliably even in fullscreen!)
-                if ctrl_down && alt_down {
-                    let handled = match vk {
-                        0x56 if shift_down => {
-                            // Ctrl+Alt+Shift+V: Pull remote clipboard files/folders to local Downloads\SilkWarp
-                            if down {
-                                emit_event(ViewerEvent::RemoteAction(
-                                    RemoteSystemAction::PullClipboardFiles,
-                                ));
-                            }
-                            true
-                        }
-                        0x46 => {
-                            // Ctrl+Alt+F: Toggle Fullscreen
-                            if down {
-                                emit_event(ViewerEvent::ToggleFullscreen);
-                            }
-                            true
-                        }
-                        0x54 => {
-                            // Ctrl+Alt+T: Expand/Collapse Floating HUD Toolbar
-                            if down {
-                                emit_event(ViewerEvent::ToggleHud);
-                            }
-                            true
-                        }
-                        0x4D => {
-                            // Ctrl+Alt+M: Toggle Remote Host Mute
-                            if down {
-                                emit_event(ViewerEvent::ToggleHostMute);
-                            }
-                            true
-                        }
-                        0x53 => {
-                            // Ctrl+Alt+S: Switch Remote Monitor
-                            if down {
-                                emit_event(ViewerEvent::SwitchNextMonitor);
-                            }
-                            true
-                        }
-                        x if x == VK_F1.0 => {
-                            // Ctrl+Alt+F1: Switch directly to Monitor 1
-                            if down {
-                                emit_event(ViewerEvent::SelectMonitor(0));
-                            }
-                            true
-                        }
-                        x if x == VK_F2.0 => {
-                            // Ctrl+Alt+F2: Switch directly to Monitor 2
-                            if down {
-                                emit_event(ViewerEvent::SelectMonitor(1));
-                            }
-                            true
-                        }
-                        x if x == VK_F3.0 => {
-                            // Ctrl+Alt+F3: Switch directly to Monitor 3
-                            if down {
-                                emit_event(ViewerEvent::SelectMonitor(2));
-                            }
-                            true
-                        }
-                        x if x == VK_F4.0 => {
-                            // Ctrl+Alt+F4: Switch directly to Monitor 4
-                            if down {
-                                emit_event(ViewerEvent::SelectMonitor(3));
-                            }
-                            true
-                        }
-                        0x31 => {
-                            if down {
-                                emit_event(ViewerEvent::LiveBitrateKbps(5_000));
-                            }
-                            true
-                        }
-                        0x32 => {
-                            if down {
-                                emit_event(ViewerEvent::LiveBitrateKbps(10_000));
-                            }
-                            true
-                        }
-                        0x33 => {
-                            if down {
-                                emit_event(ViewerEvent::LiveBitrateKbps(20_000));
-                            }
-                            true
-                        }
-                        0x34 => {
-                            if down {
-                                emit_event(ViewerEvent::LiveBitrateKbps(35_000));
-                            }
-                            true
-                        }
-                        0x44 => {
-                            // Ctrl+Alt+D: Remote Win+D Show Desktop
-                            if down {
-                                emit_event(ViewerEvent::RemoteAction(RemoteSystemAction::ShowDesktop));
-                            }
-                            true
-                        }
-                        0x4C => {
-                            // Ctrl+Alt+L: Lock Remote PC
-                            if down {
-                                emit_event(ViewerEvent::RemoteAction(RemoteSystemAction::LockScreen));
-                            }
-                            true
-                        }
-                        x if x == VK_END.0 => {
-                            // Ctrl+Alt+End: Open Remote Task Manager
-                            if down {
-                                emit_event(ViewerEvent::RemoteAction(RemoteSystemAction::TaskManager));
-                            }
-                            true
-                        }
-                        x if x == VK_BACK.0 => {
-                            // Ctrl+Alt+Backspace: Disconnect cleanly
-                            if down {
-                                emit_event(ViewerEvent::Closed);
-                            }
-                            true
-                        }
-                        _ => false,
-                    };
-                    if handled {
-                        return LRESULT(0);
-                    }
-                }
-
-                if down && vk == VK_F5.0 {
-                    emit_event(ViewerEvent::ToggleHostMute);
-                    return LRESULT(0);
-                }
-                if down && vk == VK_F6.0 {
-                    emit_event(ViewerEvent::LiveBitrateKbps(10_000));
-                    return LRESULT(0);
-                }
-                if down && vk == VK_F7.0 {
-                    emit_event(ViewerEvent::LiveBitrateKbps(20_000));
-                    return LRESULT(0);
-                }
-                if down && vk == VK_F8.0 {
-                    emit_event(ViewerEvent::LiveBitrateKbps(35_000));
-                    return LRESULT(0);
-                }
-                if down && vk == VK_F9.0 {
-                    emit_event(ViewerEvent::SwitchNextMonitor);
-                    return LRESULT(0);
-                }
                 let scancode = ((lparam.0 >> 16) & 0xFF) as u16;
                 let extended = ((lparam.0 >> 24) & 1) != 0;
                 emit_event(ViewerEvent::Input(InputEvent::Key {
@@ -487,6 +410,7 @@ mod win_impl {
         hud_rx: Receiver<HudAction>,
         hud: Option<FloatingHudToolbar>,
         is_fullscreen: bool,
+        passthrough_mode: bool,
         saved_style: i32,
         saved_placement: WINDOWPLACEMENT,
         closed: bool,
@@ -547,6 +471,7 @@ mod win_impl {
                     tx,
                     cursor: NativeCursorManager::new(),
                     video_rect: None,
+                    passthrough_mode: false,
                 });
             });
 
@@ -699,6 +624,7 @@ mod win_impl {
                 hud_rx,
                 hud,
                 is_fullscreen: false,
+                passthrough_mode: false,
                 saved_style: WS_OVERLAPPEDWINDOW.0 as i32,
                 saved_placement: WINDOWPLACEMENT {
                     length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
@@ -780,8 +706,54 @@ mod win_impl {
             }
         }
 
+        pub fn show_hud_toast_for(&mut self, msg: &str, duration: Duration) {
+            if let Some(hud) = self.hud.as_mut() {
+                hud.show_toast_for(msg, duration);
+            }
+        }
+
+        pub fn set_hotkey_conflicts(&mut self, summary: Option<String>) {
+            if let Some(hud) = self.hud.as_mut() {
+                hud.set_hotkey_conflicts(summary);
+            }
+        }
+
+        pub fn set_passthrough_mode(&mut self, enabled: bool) {
+            self.passthrough_mode = enabled;
+            ACTIVE_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.passthrough_mode = enabled;
+                }
+            });
+        }
+
+        pub fn is_passthrough_mode(&self) -> bool {
+            self.passthrough_mode
+        }
+
+        /// Returns the physical pixel `(width, height)` of the local monitor currently hosting the viewer window,
+        /// clamped cleanly to `640..=7680` x `480..=4320` for "Match Local Resolution".
+        pub fn local_monitor_resolution(&self) -> (u16, u16) {
+            unsafe {
+                let hmon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    let w = (mi.rcMonitor.right - mi.rcMonitor.left).clamp(640, 7680) as u16;
+                    let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).clamp(480, 4320) as u16;
+                    return (w, h);
+                }
+                let w = GetSystemMetrics(SM_CXSCREEN).clamp(640, 7680) as u16;
+                let h = GetSystemMetrics(SM_CYSCREEN).clamp(480, 4320) as u16;
+                (w, h)
+            }
+        }
+
         pub fn update_hud_telemetry(&mut self, mut telemetry: HudTelemetry) {
             telemetry.is_fullscreen = self.is_fullscreen;
+            telemetry.passthrough_active = self.passthrough_mode;
             if let Some(hud) = self.hud.as_mut() {
                 hud.update_telemetry(telemetry);
             }
@@ -1136,6 +1108,54 @@ mod win_impl {
                 let _ = DestroyIcon(sm);
                 let _ = DestroyIcon(big);
             }
+        }
+
+        #[test]
+        fn bare_f5_to_f9_pass_through_and_full_passthrough_mode_only_intercepts_ctrl_alt_p() {
+            // Bare F5..F9 (0x74..=0x78) must NEVER be intercepted in normal mode (passed to remote!)
+            for vk in 0x74u16..=0x78 {
+                assert!(
+                    classify_local_hotkey(vk, false, false, false, false).is_none(),
+                    "bare F-key 0x{vk:02X} must pass straight through to remote"
+                );
+            }
+
+            // Normal mode intercepts Ctrl+Alt+R, Ctrl+Alt+P, Ctrl+Alt+S, Alt+Enter, Ctrl+Alt+Shift+V
+            assert!(matches!(
+                classify_local_hotkey(0x52, true, true, false, false),
+                Some(ViewerEvent::CycleResolutionPreset)
+            ));
+            assert!(matches!(
+                classify_local_hotkey(0x50, true, true, false, false),
+                Some(ViewerEvent::TogglePassthrough)
+            ));
+            assert!(matches!(
+                classify_local_hotkey(0x53, true, true, false, false),
+                Some(ViewerEvent::SwitchNextMonitor)
+            ));
+            assert!(matches!(
+                classify_local_hotkey(VK_RETURN.0, false, true, false, false),
+                Some(ViewerEvent::ToggleFullscreen)
+            ));
+            assert!(matches!(
+                classify_local_hotkey(0x56, true, true, true, false),
+                Some(ViewerEvent::RemoteAction(RemoteSystemAction::PullClipboardFiles))
+            ));
+            // Ctrl+Alt+V without Shift must NOT be intercepted
+            assert!(classify_local_hotkey(0x56, true, true, false, false).is_none());
+
+            // Full-key passthrough mode: ONLY Ctrl+Alt+P is intercepted; Alt+Enter & all other Ctrl+Alt+* pass through!
+            assert!(matches!(
+                classify_local_hotkey(0x50, true, true, false, true),
+                Some(ViewerEvent::TogglePassthrough)
+            ));
+            assert!(classify_local_hotkey(VK_RETURN.0, false, true, false, true).is_none());
+            assert!(classify_local_hotkey(0x52, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(0x53, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(0x46, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(0x54, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(VK_BACK.0, true, true, false, true).is_none());
+            assert!(classify_local_hotkey(0x56, true, true, true, true).is_none());
         }
     }
 }

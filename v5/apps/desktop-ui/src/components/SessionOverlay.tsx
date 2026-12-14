@@ -10,6 +10,7 @@ import {
   MousePointer2,
   ShieldCheck,
   AlertTriangle,
+  Keyboard,
 } from 'lucide-react';
 
 export interface ActiveSessionTarget {
@@ -39,9 +40,11 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
   const [bitrateKbps, setBitrateKbps] = useState(target.bitrateKbps);
   const [monitorIdx, setMonitorIdx] = useState(0);
   const [hostMuted, setHostMuted] = useState(false);
+  const [resPreset, setResPreset] = useState<'orig' | '2560×1440' | '1920×1080' | '1600×900' | '1280×720'>('orig');
+  const [passthroughActive, setPassthroughActive] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [simulateWeakNet, setSimulateWeakNet] = useState(false);
-  const [lastActionNote, setLastActionNote] = useState<string>('0ms 独立原生光标已启用 · 无重启实时 ABR 待命');
+  const [lastActionNote, setLastActionNote] = useState<string>('0ms 独立原生光标已启用 · 裸 F5-F9 默认透传远端');
   const [dockOffsetX, setDockOffsetX] = useState(0);
 
   const draggingRef = useRef<{ active: boolean; startX: number; baseX: number }>({
@@ -81,6 +84,8 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
   const displayRtt = simulateWeakNet ? Math.max(88, target.rttMs + 84) : target.rttMs;
   const displayFec = simulateWeakNet ? '24% 条带 FEC 护航' : '8% 条带 FEC';
   const displayBitrate = simulateWeakNet ? Math.min(bitrateKbps, 8500) : bitrateKbps;
+  const activeResolution =
+    resPreset === 'orig' ? (monitorIdx === 0 ? target.resolution : '1920×1080') : resPreset;
 
   return (
     <div className="sw-overlay-backdrop" role="dialog" aria-label="SilkWarp v5 原生远程会话">
@@ -90,7 +95,7 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
           className="sw-float-dock"
           style={{ left: `calc(50% + ${dockOffsetX}px)`, transform: 'translateX(-50%)' }}
         >
-          <div className="sw-float-pill">
+          <div className={`sw-float-pill ${passthroughActive ? 'passthrough' : ''}`}>
             <span
               className="sw-drag-handle"
               title="按住拖动悬浮栏"
@@ -101,13 +106,19 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
               <GripVertical size={15} />
             </span>
 
-            <span className={`sw-dot ${simulateWeakNet ? 'warn' : 'ok'}`} />
+            <span className={`sw-dot ${passthroughActive || simulateWeakNet ? 'warn' : 'ok'}`} />
             <span className="sw-mono" style={{ fontWeight: 600 }}>
               {target.name}
             </span>
-            <span className="sw-mono" style={{ color: '#94a3b8' }}>
-              {displayRtt.toFixed(1)} ms · {target.codec.toUpperCase()} · {(displayBitrate / 1000).toFixed(1)}M · 60fps
-            </span>
+            {passthroughActive ? (
+              <span className="sw-mono" style={{ color: '#fbbf24', fontWeight: 600 }}>
+                ⚡ 透传中 · Ctrl+Alt+P 退出
+              </span>
+            ) : (
+              <span className="sw-mono" style={{ color: '#94a3b8' }}>
+                {displayRtt.toFixed(1)} ms · {target.codec.toUpperCase()} · {(displayBitrate / 1000).toFixed(1)}M · 60fps
+              </span>
+            )}
 
             <button
               type="button"
@@ -175,11 +186,12 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
                   onClick={() => {
                     const next = monitorIdx === 0 ? 1 : 0;
                     setMonitorIdx(next);
+                    setResPreset('orig');
                     setLastActionNote(`已热切换至显示器 #${next + 1} (${next === 0 ? target.resolution : '1920×1080'})`);
                   }}
                 >
                   <Monitor size={14} />
-                  屏幕 #{monitorIdx + 1} (F9)
+                  屏幕 #{monitorIdx + 1} (Ctrl+Alt+S)
                 </button>
 
                 <button
@@ -194,7 +206,62 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
                   }}
                 >
                   {hostMuted ? <VolumeX size={14} /> : <Volume2 size={14} />}
-                  {hostMuted ? '已静音被控端' : '被控端静音 (F5)'}
+                  {hostMuted ? '已静音被控端' : '被控端静音 (Ctrl+Alt+M)'}
+                </button>
+              </div>
+
+              <div>
+                <div className="sw-popover-sec-title">
+                  <span>远程分辨率（Ctrl+Alt+R · 断开自动恢复原屏）</span>
+                  <span className="sw-mono" style={{ color: '#38bdf8' }}>
+                    {activeResolution}
+                  </span>
+                </div>
+                <div className="sw-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)' }}>
+                  {(
+                    [
+                      { id: 'orig', label: '原屏' },
+                      { id: '2560×1440', label: '2K' },
+                      { id: '1920×1080', label: '1080P' },
+                      { id: '1600×900', label: '900P' },
+                      { id: '1280×720', label: '720P' },
+                    ] as const
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`sw-seg-btn ${resPreset === item.id ? 'active' : ''}`}
+                      onClick={() => {
+                        setResPreset(item.id);
+                        setLastActionNote(
+                          item.id === 'orig'
+                            ? `✓ 已恢复远端原始分辨率 ${monitorIdx === 0 ? target.resolution : '1920×1080'}`
+                            : `✓ 远程分辨率已切换至 ${item.id}（会话临时模式，断开自动恢复）`
+                        );
+                      }}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  className={`sw-btn-ghost ${passthroughActive ? 'warn-chip' : ''}`}
+                  style={{ width: '100%', marginTop: 8, padding: '6px 10px', fontSize: 12 }}
+                  onClick={() => {
+                    setPassthroughActive((prev) => {
+                      const next = !prev;
+                      setLastActionNote(
+                        next
+                          ? '⚡ 已开启全键透传（除 Ctrl+Alt+P 外全部组合键透传远端）'
+                          : '✓ 已退出全键透传，恢复本地快捷键（裸 F5-F9 仍默认透传远端）'
+                      );
+                      return next;
+                    });
+                  }}
+                >
+                  <Keyboard size={13} />
+                  {passthroughActive ? '⚡ 全键透传中 · 点此退出 (Ctrl+Alt+P)' : '开启全键透传模式 (Ctrl+Alt+P)'}
                 </button>
               </div>
 
@@ -256,7 +323,7 @@ export const SessionOverlay: React.FC<SessionOverlayProps> = ({ target, onClose 
               </span>
             </div>
             <span className="sw-mono" style={{ fontSize: 12, color: '#94a3b8' }}>
-              {target.address}:{target.port} · {monitorIdx === 0 ? target.resolution : '1920×1080'} · 48kHz 立体声
+              {target.address}:{target.port} · {activeResolution} · 48kHz 立体声
             </span>
           </div>
 

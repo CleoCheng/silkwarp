@@ -17,7 +17,7 @@ use crate::crypto::{EphemeralKeypair, Role, SessionCipher};
 use anyhow::{anyhow, Context, Result};
 use rand_core::{OsRng, RngCore};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -292,6 +292,14 @@ impl EncryptedUdpSession {
         match self.active_route() {
             PeerRoute::Direct(addr) => addr,
             PeerRoute::Relayed { relay_addr, .. } => relay_addr,
+        }
+    }
+
+    /// Returns the active public `sw-relay` address when this session is routed via relay, or `None` for direct/P2P.
+    pub fn active_relay_addr(&self) -> Option<SocketAddr> {
+        match self.active_route() {
+            PeerRoute::Relayed { relay_addr, .. } => Some(relay_addr),
+            PeerRoute::Direct(_) => None,
         }
     }
 
@@ -774,11 +782,41 @@ impl EncryptedUdpSession {
     }
 }
 
+pub(crate) const HANDSHAKE_RETRANSMIT_SCHEDULE_MS: [u64; 3] = [260, 380, 520];
+
+/// Deterministic exponential-like handshake retransmission delay schedule: `260ms -> 380ms -> 520ms`.
+pub(crate) fn handshake_retransmit_delay(attempt: usize) -> Duration {
+    let idx = attempt.min(HANDSHAKE_RETRANSMIT_SCHEDULE_MS.len() - 1);
+    Duration::from_millis(HANDSHAKE_RETRANSMIT_SCHEDULE_MS[idx])
+}
+
+/// Reorders public relay candidates with order-preserving deduplication, demoting `demoted`
+/// to the tail when multiple relays exist (never dropping the sole relay).
+pub fn prioritize_relays(relays: &[SocketAddr], demoted: Option<SocketAddr>) -> Vec<SocketAddr> {
+    let mut ordered = Vec::with_capacity(relays.len());
+    for &addr in relays {
+        if !ordered.contains(&addr) {
+            ordered.push(addr);
+        }
+    }
+    if let Some(bad) = demoted {
+        if ordered.len() > 1 {
+            if let Some(pos) = ordered.iter().position(|&a| a == bad) {
+                let item = ordered.remove(pos);
+                ordered.push(item);
+            }
+        }
+    }
+    ordered
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn perform_client_handshake_on_route(
+async fn perform_client_handshake_with_identity(
     socket: Arc<UdpSocket>,
     route: PeerRoute,
     route_mode: RouteMode,
+    kp: Arc<EphemeralKeypair>,
+    client_nonce: [u8; 16],
     preferred_codec: VideoCodec,
     max_width: u16,
     max_height: u16,
@@ -786,10 +824,6 @@ async fn perform_client_handshake_on_route(
     target_bitrate_kbps: u32,
     timeout: Duration,
 ) -> Result<EncryptedUdpSession> {
-    let kp = EphemeralKeypair::generate();
-    let mut client_nonce = [0u8; 16];
-    OsRng.fill_bytes(&mut client_nonce);
-
     let hello = HandshakePayload {
         ephemeral_pubkey: kp.public,
         session_nonce: client_nonce,
@@ -816,8 +850,13 @@ async fn perform_client_handshake_on_route(
     let handshake_started = Instant::now();
     let deadline = handshake_started + timeout;
     let mut rx_buf = vec![0u8; 2048];
+    let mut attempt: usize = 0;
 
     loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(anyhow!("handshake timed out over {:?}", route_mode));
+        }
         match route {
             PeerRoute::Direct(addr) => {
                 socket.send_to(&hello_pkt, addr).await?;
@@ -831,56 +870,88 @@ async fn perform_client_handshake_on_route(
             }
         }
 
-        let remain = deadline.saturating_duration_since(Instant::now());
-        if remain.is_zero() {
-            return Err(anyhow!("handshake timed out over {:?}", route_mode));
-        }
-        let step = remain.min(Duration::from_millis(220));
-        match tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
-            Ok(Ok((n, from))) => {
-                let raw = &rx_buf[..n];
-                let inner = match route {
-                    PeerRoute::Direct(addr) if from == addr => raw,
-                    PeerRoute::Relayed {
-                        relay_addr,
-                        route_token,
-                    } if from == relay_addr => match parse_relay_forward(raw) {
-                        Some((tok, payload)) if tok == route_token => payload,
+        let step_deadline = (Instant::now() + handshake_retransmit_delay(attempt)).min(deadline);
+        while Instant::now() < step_deadline {
+            let wait = step_deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(wait, socket.recv_from(&mut rx_buf)).await {
+                Ok(Ok((n, from))) => {
+                    let raw = &rx_buf[..n];
+                    let inner = match route {
+                        PeerRoute::Direct(addr) if from == addr => raw,
+                        PeerRoute::Relayed {
+                            relay_addr,
+                            route_token,
+                        } if from == relay_addr => match parse_relay_forward(raw) {
+                            Some((tok, payload)) if tok == route_token => payload,
+                            _ => continue,
+                        },
                         _ => continue,
-                    },
-                    _ => continue,
-                };
-                if let Ok((hdr, body)) = WireHeader::decode(inner) {
-                    if hdr.kind == PacketKind::HandshakeAck {
-                        if let Ok(ack) = HandshakePayload::decode(body) {
-                            let rtt_us = (handshake_started.elapsed().as_micros() as u32)
-                                .clamp(1_000, 1_500_000);
-                            let cipher = Arc::new(kp.derive_cipher(
-                                Role::Client,
-                                ack.ephemeral_pubkey,
-                                client_nonce,
-                                ack.session_nonce,
-                            ));
-                            return Ok(EncryptedUdpSession {
-                                socket,
-                                route: RwLock::new(route),
-                                route_mode,
-                                cipher,
-                                tx_seq: AtomicU32::new(1),
-                                estimated_rtt_ms: AtomicU32::new((rtt_us / 1000).max(4)),
-                                initial_rtt_us: rtt_us,
-                                peer_hello_id: None,
-                                cached_ack_wire: None,
-                                shard_cache: Mutex::new(FrameShardCache::new(48)),
-                                negotiated: ack,
-                            });
+                    };
+                    if let Ok((hdr, body)) = WireHeader::decode(inner) {
+                        if hdr.kind == PacketKind::HandshakeAck {
+                            if let Ok(ack) = HandshakePayload::decode(body) {
+                                let rtt_us = (handshake_started.elapsed().as_micros() as u32)
+                                    .clamp(1_000, 1_500_000);
+                                let cipher = Arc::new(kp.derive_cipher(
+                                    Role::Client,
+                                    ack.ephemeral_pubkey,
+                                    client_nonce,
+                                    ack.session_nonce,
+                                ));
+                                return Ok(EncryptedUdpSession {
+                                    socket,
+                                    route: RwLock::new(route),
+                                    route_mode,
+                                    cipher,
+                                    tx_seq: AtomicU32::new(1),
+                                    estimated_rtt_ms: AtomicU32::new((rtt_us / 1000).max(4)),
+                                    initial_rtt_us: rtt_us,
+                                    peer_hello_id: None,
+                                    cached_ack_wire: None,
+                                    shard_cache: Mutex::new(FrameShardCache::new(48)),
+                                    negotiated: ack,
+                                });
+                            }
                         }
                     }
                 }
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                _ => break,
             }
-            _ => continue,
         }
+        attempt = attempt.saturating_add(1);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_client_handshake_on_route(
+    socket: Arc<UdpSocket>,
+    route: PeerRoute,
+    route_mode: RouteMode,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    timeout: Duration,
+) -> Result<EncryptedUdpSession> {
+    let kp = Arc::new(EphemeralKeypair::generate());
+    let mut client_nonce = [0u8; 16];
+    OsRng.fill_bytes(&mut client_nonce);
+    perform_client_handshake_with_identity(
+        socket,
+        route,
+        route_mode,
+        kp,
+        client_nonce,
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        timeout,
+    )
+    .await
 }
 
 /// Performs a 1-RTT X25519 handshake from client to host directly over UDP.
@@ -990,10 +1061,37 @@ pub async fn discover_lan_host(
     None
 }
 
+/// Computes the per-relay RelayForward handshake budget so a single blackhole relay in a
+/// multi-node healthy batch (`remaining_in_batch >= 1`) cannot consume the entire batch quota
+/// and cause premature fallback to a demoted relay batch.
+fn compute_relay_handshake_budget(
+    batch_rem: Duration,
+    overall_rem: Duration,
+    remaining_in_batch: usize,
+    has_next_batch: bool,
+) -> Duration {
+    if remaining_in_batch > 0 {
+        let slots = (remaining_in_batch + 1) as u32;
+        let fair_share = batch_rem / slots;
+        fair_share
+            .max(batch_rem.min(Duration::from_millis(450)))
+            .min(Duration::from_millis(1100))
+            .min(batch_rem)
+            .min(overall_rem)
+    } else if has_next_batch {
+        batch_rem
+            .min(Duration::from_millis(1600))
+            .min(overall_rem)
+    } else {
+        overall_rem
+    }
+}
+
 /// Smart 3-path public-internet connector:
-/// 1. Zero-config LAN UDP Broadcast Discovery + Direct LAN / EasyTier Mesh candidates (<2ms fast path!)
+/// 1. Concurrent Happy-Eyeballs LAN UDP Broadcast Discovery + Direct LAN / EasyTier Mesh race (<2ms fast path,
+///    sharing one ephemeral identity so late-arriving secondary paths never self-preempt the winner!)
 /// 2. Public-Internet UDP NAT Hole-Punching via `sw-relay` (zero-hop direct P2P)
-/// 3. Zero-Knowledge Encrypted Relay through `sw-relay` (100% reachable behind symmetric/4G/5G NAT!)
+/// 3. Zero-Knowledge Encrypted Relay through `sw-relay` with automatic multi-relay failover & demotion rotation.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_client_smart(
     direct_addrs: &[SocketAddr],
@@ -1008,46 +1106,161 @@ pub async fn connect_client_smart(
     target_bitrate_kbps: u32,
     timeout: Duration,
 ) -> Result<EncryptedUdpSession> {
-    // 1. Try zero-config same-LAN broadcast discovery (~1ms when on same Wi-Fi/LAN) + direct candidates!
+    connect_client_smart_with_relay_hint(
+        direct_addrs,
+        relay_addrs,
+        host_id,
+        secret,
+        force_relay_only,
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        timeout,
+        None,
+    )
+    .await
+}
+
+/// Smart 3-path connector with optional `demoted_relay` hint: healthy backup relays are dialed in an
+/// isolated priority batch before falling back to a recently failed/stalled relay node.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_client_smart_with_relay_hint(
+    direct_addrs: &[SocketAddr],
+    relay_addrs: &[SocketAddr],
+    host_id: &str,
+    secret: &str,
+    force_relay_only: bool,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    timeout: Duration,
+    demoted_relay: Option<SocketAddr>,
+) -> Result<EncryptedUdpSession> {
+    // Anchor the entire smart-connect budget at function entry so total elapsed time never
+    // silently expands beyond `timeout` across Phase 1 + Phase 2-4.
+    let overall_deadline = Instant::now() + timeout;
+
+    // Phase 1: Concurrent Happy-Eyeballs race (LAN discovery + deduplicated direct candidates)
+    // sharing ONE (EphemeralKeypair, client_nonce) so a slower path arriving at the same host
+    // is idempotently absorbed by `peer_hello_id` and NEVER self-preempts the winning session!
     if !force_relay_only {
-        let mut candidates: Vec<SocketAddr> = Vec::with_capacity(direct_addrs.len() + 1);
-        if !host_id.trim().is_empty() {
-            let probe_port = direct_addrs
-                .first()
-                .map(|a| a.port())
-                .filter(|&p| p > 0)
-                .unwrap_or(DEFAULT_HOST_UDP_PORT);
-            if let Some(lan_addr) =
-                discover_lan_host(host_id, secret, probe_port, Duration::from_millis(120)).await
-            {
-                candidates.push(lan_addr);
-            }
-        }
+        let mut unique_direct: Vec<SocketAddr> = Vec::with_capacity(direct_addrs.len());
+        let mut known_direct: HashSet<SocketAddr> = HashSet::with_capacity(direct_addrs.len());
         for &a in direct_addrs {
-            if !candidates.contains(&a) {
-                candidates.push(a);
+            if known_direct.insert(a) {
+                unique_direct.push(a);
             }
         }
-        if !candidates.is_empty() {
-            // Allow up to 650ms for direct/Mesh VPN handshakes (e.g. 200-350ms high-RTT EasyTier
-            // or cross-ISP tunnels) before falling back to public sw-relay!
+        let has_lan_task = !host_id.trim().is_empty();
+        let phase1_rem = overall_deadline.saturating_duration_since(Instant::now());
+        if (has_lan_task || !unique_direct.is_empty()) && !phase1_rem.is_zero() {
             let direct_budget = if relay_addrs.is_empty() {
-                timeout
+                phase1_rem
             } else {
-                timeout.min(Duration::from_millis(650))
+                phase1_rem.min(Duration::from_millis(700))
             };
-            for addr in candidates {
-                if let Ok(sess) = connect_client(
-                    addr,
-                    preferred_codec,
-                    max_width,
-                    max_height,
-                    target_fps,
-                    target_bitrate_kbps,
-                    direct_budget,
-                )
-                .await
-                {
+            let phase1_deadline = Instant::now() + direct_budget;
+            let shared_kp = Arc::new(EphemeralKeypair::generate());
+            let mut shared_nonce = [0u8; 16];
+            OsRng.fill_bytes(&mut shared_nonce);
+
+            let mut join_set: tokio::task::JoinSet<Result<EncryptedUdpSession>> =
+                tokio::task::JoinSet::new();
+
+            if has_lan_task {
+                let probe_port = unique_direct
+                    .first()
+                    .map(|a| a.port())
+                    .filter(|&p| p > 0)
+                    .unwrap_or(DEFAULT_HOST_UDP_PORT);
+                let host_id_owned = host_id.to_string();
+                let secret_owned = secret.to_string();
+                let known_clone = known_direct.clone();
+                let kp_lan = shared_kp.clone();
+                join_set.spawn(async move {
+                    let disc_budget = direct_budget.min(Duration::from_millis(150));
+                    let Some(lan_addr) =
+                        discover_lan_host(&host_id_owned, &secret_owned, probe_port, disc_budget)
+                            .await
+                    else {
+                        return Err(anyhow!("LAN broadcast discovery found no host"));
+                    };
+                    if known_clone.contains(&lan_addr) {
+                        return Err(anyhow!("LAN discovered address already racing directly"));
+                    }
+                    let rem = phase1_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(anyhow!("Phase 1 direct budget expired"));
+                    }
+                    let bind_addr: SocketAddr = if lan_addr.is_ipv6() {
+                        "[::]:0".parse().unwrap()
+                    } else {
+                        "0.0.0.0:0".parse().unwrap()
+                    };
+                    let sock = bind_udp_socket(bind_addr).await?;
+                    perform_client_handshake_with_identity(
+                        sock,
+                        PeerRoute::Direct(lan_addr),
+                        classify_direct_addr(lan_addr),
+                        kp_lan,
+                        shared_nonce,
+                        preferred_codec,
+                        max_width,
+                        max_height,
+                        target_fps,
+                        target_bitrate_kbps,
+                        rem,
+                    )
+                    .await
+                });
+            }
+
+            for addr in unique_direct {
+                let kp_direct = shared_kp.clone();
+                // RFC 8305 style 25ms LAN head-start for non-loopback addresses when LAN discovery runs
+                let head_start = if has_lan_task && !addr.ip().is_loopback() {
+                    Some(Duration::from_millis(25))
+                } else {
+                    None
+                };
+                join_set.spawn(async move {
+                    if let Some(delay) = head_start {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let rem = phase1_deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(anyhow!("Phase 1 direct budget expired"));
+                    }
+                    let bind_addr: SocketAddr = if addr.is_ipv6() {
+                        "[::]:0".parse().unwrap()
+                    } else {
+                        "0.0.0.0:0".parse().unwrap()
+                    };
+                    let sock = bind_udp_socket(bind_addr).await?;
+                    perform_client_handshake_with_identity(
+                        sock,
+                        PeerRoute::Direct(addr),
+                        classify_direct_addr(addr),
+                        kp_direct,
+                        shared_nonce,
+                        preferred_codec,
+                        max_width,
+                        max_height,
+                        target_fps,
+                        target_bitrate_kbps,
+                        rem,
+                    )
+                    .await
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                if let Ok(Ok(sess)) = joined {
+                    join_set.abort_all();
                     return Ok(sess);
                 }
             }
@@ -1055,137 +1268,260 @@ pub async fn connect_client_smart(
     }
 
     if relay_addrs.is_empty() || host_id.trim().is_empty() {
-        return Err(anyhow!("Direct connection failed and no public sw-relay configured"));
+        return Err(anyhow!(
+            "Direct connection failed and no public sw-relay configured"
+        ));
     }
 
-    // 2. Dial public sw-relay(s) to discover Host's public endpoint + allocate zero-knowledge relay route
-    let socket = bind_udp_socket("0.0.0.0:0".parse().unwrap())
-        .await
-        .context("bind smart UDP socket")?;
+    // Phase 2-4: Multi-relay prioritized batch dialing + P2P punch + RelayForward failover.
+    // Every Phase 2-4 handshake generates a brand-new EphemeralKeypair + client_nonce (never reuses Phase 1 keys).
+    let ordered = prioritize_relays(relay_addrs, demoted_relay);
+    let mut batches: Vec<Vec<SocketAddr>> = Vec::with_capacity(2);
+    if demoted_relay.is_some() && ordered.len() > 1 && ordered.last().copied() == demoted_relay {
+        batches.push(ordered[..ordered.len() - 1].to_vec());
+        batches.push(ordered[ordered.len() - 1..].to_vec());
+    } else {
+        batches.push(ordered);
+    }
+
     let host_id_hash = hash_host_id(host_id);
     let auth_hash = hash_auth_secret(secret);
-    let client_nonce = OsRng.next_u64();
+    let mut last_err = anyhow!(
+        "Target host '{host_id}' is currently offline on public sw-relay"
+    );
 
-    let mut dial_buf = Vec::with_capacity(48);
-    RelayMessage::ClientDial {
-        host_id_hash,
-        auth_hash,
-        client_nonce,
-    }
-    .encode(&mut dial_buf);
-
-    let dial_deadline = Instant::now() + timeout.min(Duration::from_secs(3));
-    let mut rx_buf = vec![0u8; 2048];
-    let mut selected: Option<(SocketAddr, u64, SocketAddr)> = None;
-
-    while Instant::now() < dial_deadline && selected.is_none() {
-        for &r_addr in relay_addrs {
-            let _ = socket.send_to(&dial_buf, r_addr).await;
+    for (batch_idx, batch) in batches.iter().enumerate() {
+        let has_next_batch = batch_idx + 1 < batches.len();
+        let overall_rem = overall_deadline.saturating_duration_since(Instant::now());
+        if overall_rem.is_zero() {
+            break;
         }
-        let step = dial_deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(300));
-        if let Ok(Ok((n, from))) = tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
-            if let Ok(RelayMessage::DialResponse {
-                status,
-                route_token,
-                peer_ip,
-                peer_port,
-            }) = RelayMessage::decode(&rx_buf[..n])
-            {
-                match status {
-                    DialStatus::Ok if route_token != 0 => {
-                        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(peer_ip)), peer_port);
-                        selected = Some((from, route_token, peer_addr));
+        let batch_budget = if has_next_batch {
+            let cap_ms = if batch.len() >= 2 { 2200 } else { 1800 };
+            let reserved_for_next = (overall_rem / 3).min(Duration::from_millis(1200));
+            overall_rem
+                .saturating_sub(reserved_for_next)
+                .min(Duration::from_millis(cap_ms))
+                .max(overall_rem.min(Duration::from_millis(900)))
+        } else {
+            overall_rem
+        };
+        let batch_deadline = Instant::now() + batch_budget;
+        let mut remaining_relays = batch.clone();
+
+        while !remaining_relays.is_empty() && Instant::now() < batch_deadline {
+            let socket = bind_udp_socket("0.0.0.0:0".parse().unwrap())
+                .await
+                .context("bind smart UDP socket")?;
+            let dial_nonce = OsRng.next_u64();
+            let mut dial_buf = Vec::with_capacity(48);
+            RelayMessage::ClientDial {
+                host_id_hash,
+                auth_hash,
+                client_nonce: dial_nonce,
+            }
+            .encode(&mut dial_buf);
+
+            let dial_rem = batch_deadline.saturating_duration_since(Instant::now());
+            if dial_rem.is_zero() {
+                break;
+            }
+            let dial_cap = if remaining_relays.len() > 1 || has_next_batch {
+                Duration::from_millis(900)
+            } else {
+                Duration::from_secs(3)
+            };
+            let dial_deadline = Instant::now() + dial_rem.min(dial_cap);
+            let mut rx_buf = vec![0u8; 2048];
+            let mut selected: Option<(SocketAddr, u64, SocketAddr)> = None;
+
+            while Instant::now() < dial_deadline && selected.is_none() {
+                for &r_addr in &remaining_relays {
+                    let _ = socket.send_to(&dial_buf, r_addr).await;
+                }
+                let step_deadline = (Instant::now() + Duration::from_millis(300)).min(dial_deadline);
+                while Instant::now() < step_deadline {
+                    let wait = step_deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(wait, socket.recv_from(&mut rx_buf)).await {
+                        Ok(Ok((n, from))) => {
+                            if !remaining_relays.contains(&from) {
+                                continue;
+                            }
+                            if let Ok(RelayMessage::DialResponse {
+                                status,
+                                route_token,
+                                peer_ip,
+                                peer_port,
+                            }) = RelayMessage::decode(&rx_buf[..n])
+                            {
+                                match status {
+                                    DialStatus::Ok if route_token != 0 => {
+                                        let peer_addr = SocketAddr::new(
+                                            IpAddr::V4(Ipv4Addr::from(peer_ip)),
+                                            peer_port,
+                                        );
+                                        selected = Some((from, route_token, peer_addr));
+                                        break;
+                                    }
+                                    DialStatus::Unauthorized => {
+                                        return Err(anyhow!(
+                                            "Relay rejected connection: network secret mismatch"
+                                        ));
+                                    }
+                                    DialStatus::HostOffline => {
+                                        // Keep waiting briefly in case another relay node has the host registered
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                            continue;
+                        }
+                        _ => break,
                     }
-                    DialStatus::Unauthorized => {
-                        return Err(anyhow!("Relay rejected connection: network secret mismatch"));
-                    }
-                    DialStatus::HostOffline => {
-                        // Keep waiting briefly in case another relay node has the host registered
-                    }
-                    _ => {}
                 }
             }
-        }
-    }
 
-    let Some((relay_addr, route_token, host_pub_addr)) = selected else {
-        return Err(anyhow!(
-            "Target host '{host_id}' is currently offline on public sw-relay"
-        ));
-    };
+            let Some((relay_addr, route_token, host_pub_addr)) = selected else {
+                break;
+            };
+            remaining_relays.retain(|&a| a != relay_addr);
+            let has_more_relays = !remaining_relays.is_empty() || has_next_batch;
 
-    // 3. Simultaneous UDP NAT Hole-Punching attempt (350ms race) unless forced relay
-    let mut p2p_punched = false;
-    if !force_relay_only && host_pub_addr.port() != 0 && !host_pub_addr.ip().is_unspecified() {
-        let mut probe_buf = Vec::with_capacity(16);
-        RelayMessage::PunchProbe { route_token }.encode(&mut probe_buf);
+            // Phase 3: Simultaneous UDP NAT Hole-Punching attempt (380ms race) unless forced relay
+            let mut p2p_punched = false;
+            if !force_relay_only
+                && host_pub_addr.port() != 0
+                && !host_pub_addr.ip().is_unspecified()
+            {
+                let mut probe_buf = Vec::with_capacity(16);
+                RelayMessage::PunchProbe { route_token }.encode(&mut probe_buf);
 
-        let punch_deadline = Instant::now() + Duration::from_millis(380);
-        for _ in 0..3 {
-            let _ = socket.send_to(&probe_buf, host_pub_addr).await;
-        }
-        while Instant::now() < punch_deadline {
-            let step = punch_deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(120));
-            match tokio::time::timeout(step, socket.recv_from(&mut rx_buf)).await {
-                Ok(Ok((n, from))) if from == host_pub_addr => {
-                    if let Ok(RelayMessage::PunchAck { route_token: tok })
-                    | Ok(RelayMessage::PunchProbe { route_token: tok }) =
-                        RelayMessage::decode(&rx_buf[..n])
-                    {
-                        if tok == route_token {
-                            let mut ack_buf = Vec::with_capacity(16);
-                            RelayMessage::PunchAck { route_token }.encode(&mut ack_buf);
-                            let _ = socket.send_to(&ack_buf, host_pub_addr).await;
-                            p2p_punched = true;
-                            break;
-                        }
-                    }
-                }
-                _ => {
+                let punch_deadline = (Instant::now() + Duration::from_millis(380))
+                    .min(batch_deadline)
+                    .min(overall_deadline);
+                for _ in 0..3 {
                     let _ = socket.send_to(&probe_buf, host_pub_addr).await;
                 }
+                while Instant::now() < punch_deadline {
+                    let step_deadline =
+                        (Instant::now() + Duration::from_millis(120)).min(punch_deadline);
+                    let mut got_timeout = false;
+                    while Instant::now() < step_deadline {
+                        let wait = step_deadline.saturating_duration_since(Instant::now());
+                        match tokio::time::timeout(wait, socket.recv_from(&mut rx_buf)).await {
+                            Ok(Ok((n, from))) if from == host_pub_addr => {
+                                if let Ok(RelayMessage::PunchAck { route_token: tok })
+                                | Ok(RelayMessage::PunchProbe { route_token: tok }) =
+                                    RelayMessage::decode(&rx_buf[..n])
+                                {
+                                    if tok == route_token {
+                                        let mut ack_buf = Vec::with_capacity(16);
+                                        RelayMessage::PunchAck { route_token }
+                                            .encode(&mut ack_buf);
+                                        let _ = socket.send_to(&ack_buf, host_pub_addr).await;
+                                        p2p_punched = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(err))
+                                if err.kind() == std::io::ErrorKind::ConnectionReset =>
+                            {
+                                continue;
+                            }
+                            _ => {
+                                got_timeout = true;
+                                break;
+                            }
+                        }
+                    }
+                    if p2p_punched {
+                        break;
+                    }
+                    if got_timeout {
+                        let _ = socket.send_to(&probe_buf, host_pub_addr).await;
+                    }
+                }
+            }
+
+            if p2p_punched {
+                let p2p_rem = if has_more_relays {
+                    batch_deadline.saturating_duration_since(Instant::now())
+                } else {
+                    overall_deadline.saturating_duration_since(Instant::now())
+                };
+                if !p2p_rem.is_zero() {
+                    if let Ok(sess) = perform_client_handshake_on_route(
+                        socket.clone(),
+                        PeerRoute::Direct(host_pub_addr),
+                        RouteMode::PublicP2P,
+                        preferred_codec,
+                        max_width,
+                        max_height,
+                        target_fps,
+                        target_bitrate_kbps,
+                        p2p_rem.min(Duration::from_millis(1200)),
+                    )
+                    .await
+                    {
+                        return Ok(sess);
+                    }
+                }
+            }
+
+            // Phase 4: Zero-knowledge encrypted relay fallback; if this relay fails handshake,
+            // automatically fail over to remaining healthy relays instead of aborting early!
+            let batch_rem = batch_deadline.saturating_duration_since(Instant::now());
+            let overall_rem_now = overall_deadline.saturating_duration_since(Instant::now());
+            let hs_rem = compute_relay_handshake_budget(
+                batch_rem,
+                overall_rem_now,
+                remaining_relays.len(),
+                has_next_batch,
+            );
+            if hs_rem.is_zero() {
+                break;
+            }
+            match perform_client_handshake_on_route(
+                socket,
+                PeerRoute::Relayed {
+                    relay_addr,
+                    route_token,
+                },
+                RouteMode::PublicRelay,
+                preferred_codec,
+                max_width,
+                max_height,
+                target_fps,
+                target_bitrate_kbps,
+                hs_rem,
+            )
+            .await
+            {
+                Ok(sess) => return Ok(sess),
+                Err(err) => {
+                    tracing::warn!(
+                        %relay_addr,
+                        %err,
+                        remaining_in_batch = remaining_relays.len(),
+                        has_next_batch,
+                        "RelayForward handshake failed; failing over to next healthy relay candidate"
+                    );
+                    last_err = err;
+                    if batch_deadline.saturating_duration_since(Instant::now())
+                        < Duration::from_millis(400)
+                    {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    if p2p_punched {
-        if let Ok(sess) = perform_client_handshake_on_route(
-            socket.clone(),
-            PeerRoute::Direct(host_pub_addr),
-            RouteMode::PublicP2P,
-            preferred_codec,
-            max_width,
-            max_height,
-            target_fps,
-            target_bitrate_kbps,
-            Duration::from_millis(1200),
-        )
-        .await
-        {
-            return Ok(sess);
-        }
-    }
-
-    // 4. Seamless zero-knowledge encrypted relay fallback (100% reachable across symmetric NAT / 4G/5G!)
-    perform_client_handshake_on_route(
-        socket,
-        PeerRoute::Relayed {
-            relay_addr,
-            route_token,
-        },
-        RouteMode::PublicRelay,
-        preferred_codec,
-        max_width,
-        max_height,
-        target_fps,
-        target_bitrate_kbps,
-        timeout,
-    )
-    .await
+    Err(last_err)
 }
 
 /// Accepts one client handshake on a bound host UDP socket (direct LAN/Mesh only).
@@ -2436,5 +2772,434 @@ mod tests {
         assert_eq!(pbody, b"migrated-ok");
 
         host_task.await.unwrap();
+    }
+
+    #[test]
+    fn handshake_retransmit_backoff_follows_260_380_520_schedule() {
+        assert_eq!(handshake_retransmit_delay(0), Duration::from_millis(260));
+        assert_eq!(handshake_retransmit_delay(1), Duration::from_millis(380));
+        assert_eq!(handshake_retransmit_delay(2), Duration::from_millis(520));
+        assert_eq!(handshake_retransmit_delay(3), Duration::from_millis(520));
+        assert_eq!(handshake_retransmit_delay(5), Duration::from_millis(520));
+    }
+
+    #[test]
+    fn prioritize_relays_demotes_failed_relay_to_tail_and_preserves_single() {
+        let r1: SocketAddr = "127.0.0.1:19851".parse().unwrap();
+        let r2: SocketAddr = "127.0.0.1:19852".parse().unwrap();
+        let r3: SocketAddr = "127.0.0.1:19853".parse().unwrap();
+
+        // Deduplicates & preserves order when no demoted hint
+        assert_eq!(prioritize_relays(&[r1, r2, r1, r3], None), vec![r1, r2, r3]);
+        // Moves demoted relay strictly to tail while preserving healthy order
+        assert_eq!(
+            prioritize_relays(&[r1, r2, r3, r1], Some(r1)),
+            vec![r2, r3, r1]
+        );
+        assert_eq!(prioritize_relays(&[r1, r2], Some(r1)), vec![r2, r1]);
+        // Single relay is preserved and NEVER dropped
+        assert_eq!(prioritize_relays(&[r1], Some(r1)), vec![r1]);
+        // Unknown demoted address leaves list untouched
+        assert_eq!(prioritize_relays(&[r1, r2], Some(r3)), vec![r1, r2]);
+        assert!(prioritize_relays(&[], Some(r1)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_races_dead_and_live_direct_addrs_under_250ms() {
+        // 3 silent blackhole UDP sockets (receive nothing, send nothing) + 1 live local host
+        let dead1 = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let dead2 = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let dead3 = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let host_task = tokio::spawn(async move {
+            let sess = accept_client(host_sock, VideoCodec::Hevc, 1920, 1080, 60, 20_000)
+                .await
+                .unwrap();
+            let mut rx = vec![0u8; 2048];
+            match tokio::time::timeout(
+                Duration::from_secs(1),
+                sess.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            {
+                HostRecvEvent::Packet(hdr, body) => {
+                    assert_eq!(hdr.kind, PacketKind::Ping);
+                    assert_eq!(body, b"happy-ok");
+                    sess.send_packet(PacketKind::Pong, 0, b"happy-pong")
+                        .await
+                        .unwrap();
+                }
+                HostRecvEvent::NewHandshake(_) => {
+                    panic!("Happy-Eyeballs shared identity must never self-preempt!")
+                }
+            }
+        });
+
+        let addrs = [
+            dead1.local_addr().unwrap(),
+            dead2.local_addr().unwrap(),
+            dead3.local_addr().unwrap(),
+            host_addr,
+        ];
+        let t0 = Instant::now();
+        let client_sess = connect_client_smart(
+            &addrs,
+            &[],
+            "",
+            "",
+            false,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("Happy-Eyeballs race must succeed on the live 4th candidate");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "Happy-Eyeballs must beat serial 3x650ms dead timeout (<250ms, got {:?})",
+            elapsed
+        );
+        assert!(client_sess.active_relay_addr().is_none());
+
+        client_sess
+            .send_packet(PacketKind::Ping, 0, b"happy-ok")
+            .await
+            .unwrap();
+        let mut rx = vec![0u8; 2048];
+        let (hdr, body) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client_sess.recv_packet(&mut rx),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(hdr.kind, PacketKind::Pong);
+        assert_eq!(body, b"happy-pong");
+        host_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn multi_relay_connect_skips_demoted_or_blackhole_relay_to_healthy_backup() {
+        /// Minimal in-process UDP relay test harness (`blackhole_data == true` answers ClientDial OK
+        /// immediately to simulate a control-plane-alive / data-plane-dead relay!).
+        async fn spawn_mock_relay(
+            blackhole_data: bool,
+            dial_delay: Duration,
+        ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+            let sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let addr = sock.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let mut host_map: HashMap<u64, SocketAddr> = HashMap::new();
+                let mut routes: HashMap<u64, (SocketAddr, SocketAddr)> = HashMap::new();
+                let mut next_tok: u64 = 100;
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    let Ok((n, from)) = sock.recv_from(&mut buf).await else {
+                        break;
+                    };
+                    let raw = &buf[..n];
+                    if let Some((tok, payload)) = parse_relay_forward(raw) {
+                        if blackhole_data {
+                            continue;
+                        }
+                        if let Some(&(h_addr, c_addr)) = routes.get(&tok) {
+                            let target = if from == h_addr { c_addr } else { h_addr };
+                            let mut out = Vec::with_capacity(payload.len() + 16);
+                            wrap_relay_forward(tok, payload, &mut out);
+                            let _ = sock.send_to(&out, target).await;
+                        }
+                        continue;
+                    }
+                    if let Ok(msg) = RelayMessage::decode(raw) {
+                        match msg {
+                            RelayMessage::HostRegister { host_id_hash, .. } => {
+                                host_map.insert(host_id_hash, from);
+                                let mut ack = Vec::new();
+                                RelayMessage::HostRegisterAck {
+                                    observed_ip: [127, 0, 0, 1],
+                                    observed_port: from.port(),
+                                }
+                                .encode(&mut ack);
+                                let _ = sock.send_to(&ack, from).await;
+                            }
+                            RelayMessage::ClientDial { host_id_hash, .. } => {
+                                if !dial_delay.is_zero() {
+                                    tokio::time::sleep(dial_delay).await;
+                                }
+                                let mut resp = Vec::new();
+                                if let Some(&h_addr) = host_map.get(&host_id_hash) {
+                                    let tok = next_tok;
+                                    next_tok += 1;
+                                    routes.insert(tok, (h_addr, from));
+                                    RelayMessage::DialResponse {
+                                        status: DialStatus::Ok,
+                                        route_token: tok,
+                                        peer_ip: [0, 0, 0, 0],
+                                        peer_port: 0,
+                                    }
+                                    .encode(&mut resp);
+                                } else {
+                                    RelayMessage::DialResponse {
+                                        status: DialStatus::HostOffline,
+                                        route_token: 0,
+                                        peer_ip: [0, 0, 0, 0],
+                                        peer_port: 0,
+                                    }
+                                    .encode(&mut resp);
+                                }
+                                let _ = sock.send_to(&resp, from).await;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            (addr, handle)
+        }
+
+        let (bad_relay, bad_h) = spawn_mock_relay(true, Duration::ZERO).await;
+        let (good_relay, good_h) = spawn_mock_relay(false, Duration::ZERO).await;
+        let host_id = "test-multi-relay-host";
+        let secret = "test-secret";
+
+        // Case 1: `bad_relay` is demoted -> healthy backup `good_relay` is dialed exclusively first!
+        {
+            let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let relay_cfg = HostRelayConfig {
+                relay_addrs: vec![bad_relay, good_relay],
+                relay_hostnames: vec![],
+                host_id: host_id.to_string(),
+                secret: secret.to_string(),
+            };
+            let host_task = tokio::spawn(async move {
+                accept_client_with_relay(
+                    host_sock,
+                    Some(&relay_cfg),
+                    VideoCodec::Hevc,
+                    1920,
+                    1080,
+                    60,
+                    20_000,
+                )
+                .await
+                .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            let t0 = Instant::now();
+            let client = connect_client_smart_with_relay_hint(
+                &[],
+                &[bad_relay, good_relay],
+                host_id,
+                secret,
+                true,
+                VideoCodec::Hevc,
+                1920,
+                1080,
+                60,
+                20_000,
+                Duration::from_secs(4),
+                Some(bad_relay),
+            )
+            .await
+            .expect("demoted bad_relay must allow instant connect via healthy backup");
+            assert_eq!(client.active_relay_addr(), Some(good_relay));
+            assert!(
+                t0.elapsed() < Duration::from_millis(800),
+                "healthy priority batch must skip demoted relay immediately (got {:?})",
+                t0.elapsed()
+            );
+            let _host_sess = host_task.await.unwrap();
+        }
+
+        // Case 2: No demoted hint — even if `bad_relay` answers ClientDial first and blackholes data,
+        // client automatically fails over to `good_relay`!
+        {
+            let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let relay_cfg = HostRelayConfig {
+                relay_addrs: vec![bad_relay, good_relay],
+                relay_hostnames: vec![],
+                host_id: host_id.to_string(),
+                secret: secret.to_string(),
+            };
+            let host_task = tokio::spawn(async move {
+                accept_client_with_relay(
+                    host_sock,
+                    Some(&relay_cfg),
+                    VideoCodec::Hevc,
+                    1920,
+                    1080,
+                    60,
+                    20_000,
+                )
+                .await
+                .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            let client = connect_client_smart_with_relay_hint(
+                &[],
+                &[bad_relay, good_relay],
+                host_id,
+                secret,
+                true,
+                VideoCodec::Hevc,
+                1920,
+                1080,
+                60,
+                20_000,
+                Duration::from_secs(5),
+                None,
+            )
+            .await
+            .expect("blackhole relay handshake timeout must fail over to healthy backup relay");
+            assert_eq!(client.active_relay_addr(), Some(good_relay));
+            let _host_sess = host_task.await.unwrap();
+        }
+
+        // Case 3: 3 relays with 1 demoted (`demoted_healthy`) and 2 healthy (`bad_relay` blackhole + `good_sibling`):
+        // Force `bad_relay` to answer ClientDial first (good_sibling delays 40ms) and blackhole data;
+        // per-node budget tightening MUST leave sufficient batch quota to reach sibling `good_sibling`
+        // instead of skipping it and falling back to `demoted_healthy`!
+        {
+            let (demoted_healthy, demoted_h) = spawn_mock_relay(false, Duration::ZERO).await;
+            let (good_sibling, good_sib_h) =
+                spawn_mock_relay(false, Duration::from_millis(40)).await;
+            let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+            let relay_cfg = HostRelayConfig {
+                relay_addrs: vec![demoted_healthy, bad_relay, good_sibling],
+                relay_hostnames: vec![],
+                host_id: host_id.to_string(),
+                secret: secret.to_string(),
+            };
+            let host_task = tokio::spawn(async move {
+                accept_client_with_relay(
+                    host_sock,
+                    Some(&relay_cfg),
+                    VideoCodec::Hevc,
+                    1920,
+                    1080,
+                    60,
+                    20_000,
+                )
+                .await
+                .unwrap()
+            });
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            let client = connect_client_smart_with_relay_hint(
+                &[],
+                &[demoted_healthy, bad_relay, good_sibling],
+                host_id,
+                secret,
+                true,
+                VideoCodec::Hevc,
+                1920,
+                1080,
+                60,
+                20_000,
+                Duration::from_secs(5),
+                Some(demoted_healthy),
+            )
+            .await
+            .expect("blackhole sibling in healthy batch must fail over to healthy sibling, not demoted relay");
+            assert_eq!(
+                client.active_relay_addr(),
+                Some(good_sibling),
+                "must select healthy sibling good_sibling rather than skipping to demoted_healthy"
+            );
+            let _host_sess = host_task.await.unwrap();
+            demoted_h.abort();
+            good_sib_h.abort();
+        }
+
+        bad_h.abort();
+        good_h.abort();
+    }
+
+    #[tokio::test]
+    async fn smart_connect_overall_deadline_and_multi_relay_budget_split() {
+        // 1. Verify multi-node handshake budget caps at 1100ms and splits fairly across siblings
+        assert_eq!(
+            compute_relay_handshake_budget(
+                Duration::from_millis(2200),
+                Duration::from_millis(4500),
+                1,
+                true
+            ),
+            Duration::from_millis(1100)
+        );
+        assert_eq!(
+            compute_relay_handshake_budget(
+                Duration::from_millis(1800),
+                Duration::from_millis(4000),
+                1,
+                true
+            ),
+            Duration::from_millis(900)
+        );
+        assert_eq!(
+            compute_relay_handshake_budget(
+                Duration::from_millis(1800),
+                Duration::from_millis(4000),
+                2,
+                true
+            ),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            compute_relay_handshake_budget(
+                Duration::from_millis(900),
+                Duration::from_millis(3000),
+                0,
+                true
+            ),
+            Duration::from_millis(900)
+        );
+        assert_eq!(
+            compute_relay_handshake_budget(
+                Duration::from_millis(3000),
+                Duration::from_millis(3000),
+                0,
+                false
+            ),
+            Duration::from_millis(3000)
+        );
+
+        // 2. Verify overall_deadline is anchored at entry (Phase 1 + Phase 2-4 do NOT exceed timeout + small jitter)
+        let dead_direct = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let dead_relay = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let timeout = Duration::from_millis(1100);
+        let t0 = Instant::now();
+        let res = connect_client_smart_with_relay_hint(
+            &[dead_direct.local_addr().unwrap()],
+            &[dead_relay.local_addr().unwrap()],
+            "nonexistent-host",
+            "secret",
+            false,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            timeout,
+            None,
+        )
+        .await;
+        assert!(res.is_err());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "overall_deadline anchored at entry must keep Phase 1 + Phase 2-4 within ~1100ms (got {:?})",
+            elapsed
+        );
     }
 }

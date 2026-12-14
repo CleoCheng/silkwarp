@@ -12,15 +12,29 @@
 //! so the Media Foundation hardware encoder pipeline keeps working uninterrupted.
 
 pub mod desktop;
+pub mod display_mode;
 pub mod virtual_display;
 pub mod wgc;
 
+pub use display_mode::{
+    rank_display_mode_candidates, select_best_display_mode, DisplayModeCandidate, ModeMatchTier,
+    ResolutionSwitchOutcome, SelectedDisplayMode,
+};
 pub use virtual_display::{
     detect_virtual_display_driver, is_sudovda_installed, VirtualDisplayDriverStatus,
 };
 
 #[cfg(windows)]
 mod win_impl {
+    use crate::display_mode::{
+        rank_display_mode_candidates,
+        win_mode::{
+            apply_temporary_display_mode, enumerate_supported_modes, preflight_display_mode,
+            query_current_devmode, resolve_device_name_from_point, restore_saved_display_mode,
+            SavedDisplayMode,
+        },
+        DisplayModeCandidate, ResolutionSwitchOutcome,
+    };
     use crate::virtual_display::VirtualDisplayGuard;
     use crate::wgc::win_wgc::WgcMonitorCapture;
     use anyhow::{anyhow, Context, Result};
@@ -189,7 +203,29 @@ mod win_impl {
         last_reprobe_at: Instant,
         last_known_desktop_name: Option<String>,
         virtual_display: Option<VirtualDisplayGuard>,
+        active_device_name: Option<String>,
+        saved_original_mode: Option<SavedDisplayMode>,
+        pending_resolution_restore: bool,
+        last_restore_retry_at: Option<Instant>,
         pub backend_name: &'static str,
+    }
+
+    impl Drop for DxgiCapture {
+        fn drop(&mut self) {
+            self.restore_display_resolution(false);
+        }
+    }
+
+    struct OpenedDxgiOutput {
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        duplication: IDXGIOutputDuplication,
+        width: u32,
+        height: u32,
+        left: i32,
+        top: i32,
+        device_name: String,
+        desc_label: String,
     }
 
     thread_local! {
@@ -332,31 +368,31 @@ mod win_impl {
 
             // Try multi-adapter DXGI Desktop Duplication first (with Primary display sorted to index 0).
             match Self::try_open_dxgi(output_index, false) {
-                Ok((device, context, duplication, width, height, left, top, desc_label)) => {
+                Ok(opened) => {
                     tracing::info!(
-                        width,
-                        height,
-                        left,
-                        top,
+                        width = opened.width,
+                        height = opened.height,
+                        left = opened.left,
+                        top = opened.top,
                         output_index,
-                        display = %desc_label,
+                        display = %opened.desc_label,
                         backend = "dxgi_duplication",
                         "Desktop capture initialized"
                     );
                     return Ok(Self {
-                        device,
-                        context,
+                        device: opened.device,
+                        context: opened.context,
                         backend: CaptureBackend::Dxgi {
-                            duplication: Some(duplication),
+                            duplication: Some(opened.duplication),
                             output_index,
                             pointer_buf: Vec::with_capacity(64 * 1024),
                         },
-                        width,
-                        height,
-                        monitor_left: left,
-                        monitor_top: top,
-                        monitor_phys_w: width,
-                        monitor_phys_h: height,
+                        width: opened.width,
+                        height: opened.height,
+                        monitor_left: opened.left,
+                        monitor_top: opened.top,
+                        monitor_phys_w: opened.width,
+                        monitor_phys_h: opened.height,
                         target_output_index: output_index,
                         device_generation: 1,
                         copy_tex: None,
@@ -386,6 +422,10 @@ mod win_impl {
                         last_reprobe_at: Instant::now(),
                         last_known_desktop_name: initial_desktop,
                         virtual_display: None,
+                        active_device_name: Some(opened.device_name),
+                        saved_original_mode: None,
+                        pending_resolution_restore: false,
+                        last_restore_retry_at: None,
                         backend_name: "dxgi_duplication",
                     });
                 }
@@ -402,6 +442,7 @@ mod win_impl {
             let width = unsafe { GetSystemMetrics(SM_CXSCREEN).max(640) as u32 };
             let height = unsafe { GetSystemMetrics(SM_CYSCREEN).max(480) as u32 };
             let (hdc_mem, hbm, bits_ptr) = create_gdi_dib_section(width, height)?;
+            let fallback_dev_name = resolve_device_name_from_point(0, 0);
             let mut cap = Self {
                 device,
                 context,
@@ -446,6 +487,10 @@ mod win_impl {
                 last_reprobe_at: Instant::now(),
                 last_known_desktop_name: initial_desktop,
                 virtual_display: None,
+                active_device_name: fallback_dev_name,
+                saved_original_mode: None,
+                pending_resolution_restore: false,
+                last_restore_retry_at: None,
                 backend_name: "gdi_gpu_fallback",
             };
             cap.ensure_copy_texture_dims(width, height)?;
@@ -616,20 +661,10 @@ mod win_impl {
             false
         }
 
-        #[allow(clippy::type_complexity)]
         fn try_open_dxgi(
             target_output_index: u32,
             prefer_legacy_v1: bool,
-        ) -> Result<(
-            ID3D11Device,
-            ID3D11DeviceContext,
-            IDXGIOutputDuplication,
-            u32,
-            u32,
-            i32,
-            i32,
-            String,
-        )> {
+        ) -> Result<OpenedDxgiOutput> {
             let mut outputs = Self::collect_dxgi_outputs()?;
             if outputs.is_empty() {
                 tracing::warn!("0 attached desktop DXGI outputs detected; requesting Windows CCD to restore display topology");
@@ -682,16 +717,17 @@ mod win_impl {
                             "{} [{}] {}x{} primary={}",
                             cand.device_name, cand.adapter_name, cand.width, cand.height, cand.is_primary
                         );
-                        return Ok((
+                        return Ok(OpenedDxgiOutput {
                             device,
                             context,
-                            dupl,
-                            cand.width,
-                            cand.height,
-                            cand.left,
-                            cand.top,
-                            label,
-                        ));
+                            duplication: dupl,
+                            width: cand.width,
+                            height: cand.height,
+                            left: cand.left,
+                            top: cand.top,
+                            device_name: cand.device_name.clone(),
+                            desc_label: label,
+                        });
                     }
                     Err(e) => {
                         tracing::debug!(
@@ -967,10 +1003,14 @@ mod win_impl {
                 self.last_known_desktop_name = cur_name.clone();
             }
 
+            let on_secure = cur_name
+                .as_deref()
+                .is_some_and(crate::desktop::is_secure_desktop_name);
+            let on_default_desktop = cur_name
+                .as_deref()
+                .is_some_and(|n| !crate::desktop::is_secure_desktop_name(n));
+
             if global_changed {
-                let on_secure = cur_name
-                    .as_deref()
-                    .is_some_and(crate::desktop::is_secure_desktop_name);
                 // Reset 3-strike circuit breaker on genuine desktop transitions (`Default` <-> `Winlogon`).
                 self.dxgi_reinit_no_frame = 0;
                 self.dxgi_cooldown_until = None;
@@ -981,12 +1021,40 @@ mod win_impl {
                     backend = self.backend_name,
                     "Detected Windows input desktop switch; resetting DXGI breaker and rebinding capture"
                 );
-                if allow_reinit {
+                let mut reinit_done = false;
+                if on_default_desktop
+                    && self.pending_resolution_restore
+                    && self.saved_original_mode.is_some()
+                {
+                    tracing::info!(
+                        desktop = ?cur_name,
+                        "Returned to Default desktop with pending display resolution restore; retrying automatically"
+                    );
+                    let restored = self.restore_display_resolution(allow_reinit);
+                    reinit_done = restored && allow_reinit;
+                }
+                if allow_reinit && !reinit_done {
                     // Rebind cleanly on desktop transition (also drops WGC when entering Winlogon/UAC,
                     // since switch_to_wgc_or_gdi_fallback bypasses WGC on secure desktops).
                     let _ = self.reinitialize(self.target_output_index);
                 }
                 return true;
+            }
+            if on_default_desktop
+                && self.pending_resolution_restore
+                && self.saved_original_mode.is_some()
+                && self
+                    .last_restore_retry_at
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                tracing::info!(
+                    desktop = ?cur_name,
+                    "Retrying pending display resolution restore on Default desktop"
+                );
+                let restored = self.restore_display_resolution(allow_reinit);
+                if restored {
+                    return true;
+                }
             }
             thread_switched
         }
@@ -1046,22 +1114,21 @@ mod win_impl {
                 .unwrap_or(false);
 
             if !in_cooldown {
-                if let Ok((device, context, duplication, width, height, left, top, desc_label)) =
-                    Self::try_open_dxgi(output_index, self.dxgi_prefer_legacy_v1)
-                {
-                    self.device = device;
-                    self.context = context;
+                if let Ok(opened) = Self::try_open_dxgi(output_index, self.dxgi_prefer_legacy_v1) {
+                    self.device = opened.device;
+                    self.context = opened.context;
                     self.backend = CaptureBackend::Dxgi {
-                        duplication: Some(duplication),
+                        duplication: Some(opened.duplication),
                         output_index,
                         pointer_buf: Vec::with_capacity(64 * 1024),
                     };
-                    self.width = width;
-                    self.height = height;
-                    self.monitor_left = left;
-                    self.monitor_top = top;
-                    self.monitor_phys_w = width;
-                    self.monitor_phys_h = height;
+                    self.width = opened.width;
+                    self.height = opened.height;
+                    self.monitor_left = opened.left;
+                    self.monitor_top = opened.top;
+                    self.monitor_phys_w = opened.width;
+                    self.monitor_phys_h = opened.height;
+                    self.active_device_name = Some(opened.device_name);
                     self.copy_tex = None;
                     self.device_generation = self.device_generation.wrapping_add(1);
                     self.consecutive_black_frames = 0;
@@ -1077,9 +1144,9 @@ mod win_impl {
                     self.gdi_probe_buf = None;
                     self.backend_name = "dxgi_duplication";
                     tracing::info!(
-                        width,
-                        height,
-                        display = %desc_label,
+                        width = opened.width,
+                        height = opened.height,
+                        display = %opened.desc_label,
                         legacy_v1 = self.dxgi_prefer_legacy_v1,
                         gen = self.device_generation,
                         "Reinitialized DXGI capture across live display topology"
@@ -1333,27 +1400,265 @@ mod win_impl {
             displays
         }
 
+        /// Resolves the Win32 GDI device name (`\\.\DISPLAY1`, etc.) of the currently captured display.
+        pub fn active_display_device_name(&self) -> Option<String> {
+            self.active_device_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| resolve_device_name_from_point(self.monitor_left, self.monitor_top))
+        }
+
+        /// Enumerates all supported graphics modes for the active display (read-only, zero screen mutation).
+        pub fn list_supported_modes_for_active(&self) -> Vec<DisplayModeCandidate> {
+            let Some(dev_name) = self.active_display_device_name() else {
+                return Vec::new();
+            };
+            enumerate_supported_modes(&dev_name)
+        }
+
+        /// Returns `true` if a temporary session resolution override is currently active and pending restore.
+        pub fn has_modified_resolution(&self) -> bool {
+            self.saved_original_mode.is_some()
+        }
+
+        /// Temporarily switches the active display's OS resolution for the current remote session.
+        ///
+        /// Safety invariants:
+        /// - Refuses to modify display settings while on a Windows secure desktop (`Winlogon`/UAC/lock screen).
+        /// - Runs `ChangeDisplaySettingsExW(..., CDS_TEST, None)` preflight before applying any candidate.
+        /// - Preserves the FIRST pre-session `DEVMODEW` across repeated switches (`2K -> 1080P -> 720P`).
+        /// - Strictly applies `CDS_TYPE(0)` (never `CDS_UPDATEREGISTRY`), so the Windows registry is never polluted.
+        pub fn set_display_resolution(
+            &mut self,
+            target_w: u32,
+            target_h: u32,
+        ) -> ResolutionSwitchOutcome {
+            if crate::desktop::current_input_desktop_name()
+                .as_deref()
+                .is_some_and(crate::desktop::is_secure_desktop_name)
+            {
+                tracing::warn!(
+                    target_w,
+                    target_h,
+                    "Refusing OS display resolution change while on Windows secure desktop"
+                );
+                return ResolutionSwitchOutcome::RejectedSecureDesktop;
+            }
+            let Some(device_name) = self.active_display_device_name() else {
+                return ResolutionSwitchOutcome::UnsupportedOrFailed {
+                    disp_change_code: -1,
+                };
+            };
+            let Some((cur_dm, cur_cand)) = query_current_devmode(&device_name) else {
+                return ResolutionSwitchOutcome::UnsupportedOrFailed {
+                    disp_change_code: -1,
+                };
+            };
+            if cur_dm.dmPelsWidth == target_w && cur_dm.dmPelsHeight == target_h {
+                return ResolutionSwitchOutcome::AlreadyAtTarget {
+                    width: target_w,
+                    height: target_h,
+                };
+            }
+
+            let supported = enumerate_supported_modes(&device_name);
+            let ranked = rank_display_mode_candidates(&supported, cur_cand, target_w, target_h);
+            if ranked.is_empty() {
+                return ResolutionSwitchOutcome::UnsupportedOrFailed {
+                    disp_change_code: -2,
+                };
+            }
+
+            let mut last_code: i32 = -2;
+            let mut dropped_duplication = false;
+            for sel in ranked {
+                let next_dm = match preflight_display_mode(&device_name, &cur_dm, sel.mode) {
+                    Ok(dm) => dm,
+                    Err(code) => {
+                        last_code = code;
+                        continue;
+                    }
+                };
+
+                // If another display still holds an unrestored override, restore it before saving this display.
+                // If restoring the previous display fails, refuse to overwrite its snapshot and abort cleanly.
+                let prev_other_device = self
+                    .saved_original_mode
+                    .as_ref()
+                    .filter(|prev| !prev.device_name.eq_ignore_ascii_case(&device_name))
+                    .map(|prev| prev.device_name.clone());
+                if let Some(prev_device) = prev_other_device {
+                    if !self.restore_display_resolution(false) {
+                        tracing::warn!(
+                            prev_device = %prev_device,
+                            new_device = %device_name,
+                            "Failed to restore previous monitor resolution; refusing to overwrite saved snapshot"
+                        );
+                        last_code = -1;
+                        break;
+                    }
+                }
+
+                // Save pre-session DEVMODEW ONLY once per device (never overwrite across chained switches!).
+                let newly_saved = if self.saved_original_mode.is_none() {
+                    self.saved_original_mode = Some(SavedDisplayMode {
+                        device_name: device_name.clone(),
+                        devmode: cur_dm,
+                    });
+                    true
+                } else {
+                    false
+                };
+
+                // Drop existing DXGI duplication before changing the OS display mode.
+                if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                    if duplication.take().is_some() {
+                        dropped_duplication = true;
+                    }
+                }
+
+                match apply_temporary_display_mode(&device_name, &next_dm, sel.tier) {
+                    Ok(()) => {
+                        self.pending_resolution_restore = false;
+                        std::thread::sleep(Duration::from_millis(120));
+                        self.active_device_name = Some(device_name);
+                        self.monitor_phys_w = sel.mode.width;
+                        self.monitor_phys_h = sel.mode.height;
+                        let _ = self.reinitialize(self.target_output_index);
+                        return ResolutionSwitchOutcome::AppliedOsMode {
+                            width: sel.mode.width,
+                            height: sel.mode.height,
+                            refresh_hz: sel.mode.refresh_hz,
+                            tier: sel.tier,
+                        };
+                    }
+                    Err(code) => {
+                        last_code = code;
+                        if newly_saved {
+                            self.saved_original_mode = None;
+                        }
+                    }
+                }
+            }
+
+            // Guarantee DXGI duplication is NEVER left as `None` when resolution switching fails.
+            if dropped_duplication
+                || matches!(
+                    self.backend,
+                    CaptureBackend::Dxgi {
+                        duplication: None,
+                        ..
+                    }
+                )
+            {
+                let _ = self.reinitialize(self.target_output_index);
+            }
+
+            ResolutionSwitchOutcome::UnsupportedOrFailed {
+                disp_change_code: last_code,
+            }
+        }
+
+        /// Restores the saved pre-session display resolution (if any). Returns `true` only when
+        /// Win32 actually restored the saved mode; on failure, preserves `saved_original_mode` for retry.
+        pub fn restore_display_resolution(&mut self, reinit_capture: bool) -> bool {
+            self.restore_display_resolution_with(reinit_capture, restore_saved_display_mode)
+        }
+
+        fn restore_display_resolution_with<F>(
+            &mut self,
+            reinit_capture: bool,
+            restore_fn: F,
+        ) -> bool
+        where
+            F: FnOnce(&SavedDisplayMode) -> bool,
+        {
+            let Some(saved) = self.saved_original_mode.take() else {
+                self.pending_resolution_restore = false;
+                return false;
+            };
+            if let Ok((_, Some(cur_name))) = crate::desktop::sync_thread_to_input_desktop_with_name()
+            {
+                self.last_known_desktop_name = Some(cur_name);
+            } else {
+                let _ = crate::desktop::sync_thread_to_input_desktop();
+            }
+            let mut dropped_duplication = false;
+            if reinit_capture {
+                if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
+                    if duplication.take().is_some() {
+                        dropped_duplication = true;
+                    }
+                }
+            }
+            let restored_ok = restore_fn(&saved);
+            if !restored_ok {
+                tracing::warn!(
+                    device = %saved.device_name,
+                    width = saved.devmode.dmPelsWidth,
+                    height = saved.devmode.dmPelsHeight,
+                    reinit_capture,
+                    "Display resolution restore failed; preserving saved original mode snapshot for later retry"
+                );
+                self.saved_original_mode = Some(saved);
+                self.pending_resolution_restore = true;
+                self.last_restore_retry_at = Some(Instant::now());
+                if reinit_capture
+                    && (dropped_duplication
+                        || matches!(
+                            self.backend,
+                            CaptureBackend::Dxgi {
+                                duplication: None,
+                                ..
+                            }
+                        ))
+                {
+                    let _ = self.reinitialize(self.target_output_index);
+                }
+                return false;
+            }
+            self.pending_resolution_restore = false;
+            self.last_restore_retry_at = None;
+            if reinit_capture {
+                std::thread::sleep(Duration::from_millis(120));
+                if self
+                    .active_device_name
+                    .as_deref()
+                    .is_none_or(|n| n.eq_ignore_ascii_case(&saved.device_name))
+                {
+                    self.monitor_phys_w = saved.devmode.dmPelsWidth.max(640);
+                    self.monitor_phys_h = saved.devmode.dmPelsHeight.max(480);
+                }
+                let _ = self.reinitialize(self.target_output_index);
+            }
+            true
+        }
+
         /// Switches active DXGI monitor output live (falls back gracefully if unavailable).
+        /// Always restores any temporary resolution override on the previous monitor first.
         pub fn switch_monitor(&mut self, target_index: u32) -> Result<bool> {
+            let restored_prev = self.restore_display_resolution(false);
+            if restored_prev {
+                std::thread::sleep(Duration::from_millis(80));
+            }
             if let CaptureBackend::Dxgi { duplication, .. } = &mut self.backend {
                 duplication.take();
             }
-            if let Ok((device, context, duplication, width, height, left, top, desc_label)) =
-                Self::try_open_dxgi(target_index, self.dxgi_prefer_legacy_v1)
-            {
-                self.device = device;
-                self.context = context;
+            if let Ok(opened) = Self::try_open_dxgi(target_index, self.dxgi_prefer_legacy_v1) {
+                self.device = opened.device;
+                self.context = opened.context;
                 self.backend = CaptureBackend::Dxgi {
-                    duplication: Some(duplication),
+                    duplication: Some(opened.duplication),
                     output_index: target_index,
                     pointer_buf: Vec::with_capacity(64 * 1024),
                 };
-                self.width = width;
-                self.height = height;
-                self.monitor_left = left;
-                self.monitor_top = top;
-                self.monitor_phys_w = width;
-                self.monitor_phys_h = height;
+                self.width = opened.width;
+                self.height = opened.height;
+                self.monitor_left = opened.left;
+                self.monitor_top = opened.top;
+                self.monitor_phys_w = opened.width;
+                self.monitor_phys_h = opened.height;
+                self.active_device_name = Some(opened.device_name);
                 self.target_output_index = target_index;
                 self.copy_tex = None;
                 self.device_generation = self.device_generation.wrapping_add(1);
@@ -1370,9 +1675,15 @@ mod win_impl {
                 self.input_events_since_dxgi_frame = 0;
                 self.gdi_probe_buf = None;
                 self.backend_name = "dxgi_duplication";
-                tracing::info!(monitor = target_index, display = %desc_label, "Switched active DXGI monitor");
+                tracing::info!(
+                    monitor = target_index,
+                    display = %opened.desc_label,
+                    "Switched active DXGI monitor"
+                );
                 return Ok(true);
             }
+            // Always reinitialize after dropping duplication above (even when `restored_prev == false`).
+            let _ = self.reinitialize(self.target_output_index);
             Ok(false)
         }
 
@@ -1835,13 +2146,25 @@ mod win_impl {
                 else {
                     unreachable!();
                 };
-                let Some(dupl) = duplication.as_ref() else {
-                    return Ok(None);
-                };
-                (
-                    *output_index,
-                    unsafe { dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource) },
-                )
+                let out_idx = *output_index;
+                match duplication.as_ref() {
+                    Some(dupl) => (
+                        out_idx,
+                        Some(unsafe {
+                            dupl.AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+                        }),
+                    ),
+                    None => (out_idx, None),
+                }
+            };
+
+            let Some(acquire_res) = acquire_res else {
+                tracing::warn!(
+                    out_idx,
+                    "DXGI duplication handle was None in capture_next_dxgi; triggering guarded self-heal"
+                );
+                self.handle_dxgi_failure(out_idx, 0x887A_0026);
+                return Ok(None);
             };
 
             if let Err(err) = acquire_res {
@@ -2354,6 +2677,128 @@ mod win_impl {
         }
         shape
     }
+
+    #[cfg(test)]
+    mod internal_tests {
+        use super::*;
+        use windows::Win32::Graphics::Gdi::DEVMODEW;
+
+        #[test]
+        fn dxgi_capture_recovers_when_duplication_is_none() {
+            let mut cap = DxgiCapture::new(0).expect("capture must initialize");
+            if let CaptureBackend::Dxgi { duplication, .. } = &mut cap.backend {
+                // Simulate a dropped duplication handle left behind by a failed mode switch
+                duplication.take();
+                assert!(matches!(
+                    cap.backend,
+                    CaptureBackend::Dxgi {
+                        duplication: None,
+                        ..
+                    }
+                ));
+                let prev_gen = cap.device_generation();
+                let res = cap.capture_next_dxgi(16).expect("capture_next_dxgi must not error");
+                assert!(res.is_none());
+                assert_eq!(
+                    cap.last_dxgi_hresult, 0x887A_0026,
+                    "duplication=None must route through handle_dxgi_failure(ACCESS_LOST) instead of silent spin"
+                );
+                assert!(
+                    !matches!(
+                        cap.backend,
+                        CaptureBackend::Dxgi {
+                            duplication: None,
+                            ..
+                        }
+                    ),
+                    "capture_next_dxgi self-heal must restore DXGI duplication or transition cleanly to WGC/GDI"
+                );
+                if matches!(cap.backend, CaptureBackend::Dxgi { .. }) {
+                    assert!(
+                        cap.device_generation() > prev_gen,
+                        "reinitialized DXGI device must advance device_generation"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn restore_display_resolution_preserves_snapshot_on_failure_and_clears_on_retry_success() {
+            let mut cap = DxgiCapture::new(0).expect("capture must initialize");
+            let orig_phys_w = cap.monitor_phys_w;
+            let orig_phys_h = cap.monitor_phys_h;
+            let dev_name = cap
+                .active_display_device_name()
+                .unwrap_or_else(|| r"\\.\DISPLAY1".to_string());
+
+            // Inject a synthetic pre-session snapshot without ever mutating the real host display.
+            let fake_dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                dmPelsWidth: 3840,
+                dmPelsHeight: 2160,
+                dmBitsPerPel: 32,
+                dmDisplayFrequency: 60,
+                ..Default::default()
+            };
+            cap.saved_original_mode = Some(SavedDisplayMode {
+                device_name: dev_name.clone(),
+                devmode: fake_dm,
+            });
+            assert!(cap.has_modified_resolution());
+
+            // 1. Failure with reinit_capture = false must preserve snapshot and leave monitor_phys_w/h intact
+            let ok1 = cap.restore_display_resolution_with(false, |_| false);
+            assert!(!ok1);
+            assert!(
+                cap.has_modified_resolution(),
+                "failed restore must preserve saved_original_mode"
+            );
+            assert!(
+                cap.pending_resolution_restore,
+                "failed restore must mark pending_resolution_restore for Default-desktop retry"
+            );
+            assert_eq!(cap.monitor_phys_w, orig_phys_w);
+            assert_eq!(cap.monitor_phys_h, orig_phys_h);
+
+            // 2. Failure with reinit_capture = true must still preserve snapshot, not overwrite monitor_phys_w/h
+            //    with unapplied saved dims, and must reinitialize DXGI duplication instead of leaving None.
+            let ok2 = cap.restore_display_resolution_with(true, |_| false);
+            assert!(!ok2);
+            assert!(cap.has_modified_resolution());
+            assert!(cap.pending_resolution_restore);
+            assert_eq!(cap.monitor_phys_w, orig_phys_w);
+            assert_eq!(cap.monitor_phys_h, orig_phys_h);
+            assert!(
+                !matches!(
+                    cap.backend,
+                    CaptureBackend::Dxgi {
+                        duplication: None,
+                        ..
+                    }
+                ),
+                "failed restore with reinit_capture=true must not leave DXGI duplication as None"
+            );
+
+            // 3. Subsequent retry succeeding must clear saved_original_mode and pending_resolution_restore
+            let mut saw_expected_snapshot = false;
+            let ok3 = cap.restore_display_resolution_with(false, |saved| {
+                saw_expected_snapshot = saved.device_name == dev_name
+                    && saved.devmode.dmPelsWidth == 3840
+                    && saved.devmode.dmPelsHeight == 2160;
+                true
+            });
+            assert!(ok3);
+            assert!(saw_expected_snapshot);
+            assert!(
+                !cap.has_modified_resolution(),
+                "successful retry must consume saved_original_mode"
+            );
+            assert!(!cap.pending_resolution_restore);
+
+            // 4. Subsequent call is an idempotent no-op returning false
+            assert!(!cap.restore_display_resolution_with(false, |_| true));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2406,5 +2851,33 @@ mod tests {
         buf[br_idx + 1] = 240;
         let h3 = unsafe { win_impl::hash_dib_sparse(buf.as_ptr(), w, h) };
         assert_ne!(h2, h3, "taskbar clock change must alter sparse liveness hash");
+    }
+
+    #[test]
+    fn display_resolution_guard_noop_restore_when_unmodified() {
+        let mut cap = DxgiCapture::new(0).expect("capture must initialize");
+        assert!(!cap.has_modified_resolution());
+        // Read-only restore when no override happened must be a strict no-op (false)
+        assert!(!cap.restore_display_resolution(false));
+        assert!(!cap.has_modified_resolution());
+
+        // Read-only enumeration of active display modes must be non-empty and include current dims
+        let (cur_w, cur_h) = cap.dimensions();
+        let (_, _, phys_w, phys_h) = cap.active_monitor_rect();
+        let modes = cap.list_supported_modes_for_active();
+        assert!(
+            !modes.is_empty(),
+            "active display must enumerate at least one supported graphics mode"
+        );
+        assert!(
+            modes
+                .iter()
+                .any(|m| m.bits_per_pel == 32 && m.width == phys_w && m.height == phys_h),
+            "enumerated modes must include current physical mode {}x{} (capture {}x{})",
+            phys_w,
+            phys_h,
+            cur_w,
+            cur_h
+        );
     }
 }

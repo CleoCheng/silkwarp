@@ -6,7 +6,7 @@
 //!   - Video: AEAD UDP -> Striped FEC recovery -> MF Hardware Decoder -> D3D11 Flip-Model Waitable SwapChain
 //!   - Audio: 48kHz stereo IMA-ADPCM -> WASAPI low-latency playback
 //!   - Cursor: True 0ms zero-ghosting native Win32 `HCURSOR`
-//!   - Live Controls: `F5` host mute, `F6/F7/F8` live 10M/20M/35M bitrate (zero restart!), `F9` switch remote monitor
+//!   - Live Controls: `Ctrl+Alt+M` host mute, `Ctrl+Alt+1..4` live 5M/10M/20M/35M bitrate, `Ctrl+Alt+S` switch monitor, `Ctrl+Alt+R` switch resolution, `Ctrl+Alt+P` full-key passthrough (bare `F5..F9` pass through to remote)
 
 mod file_sender;
 
@@ -27,10 +27,13 @@ use sw_proto::{
     frame_flags, ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, InputEvent,
     PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
 };
-use sw_render_win::{HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent};
+use sw_render_win::{
+    hotkeys::{format_conflict_summary, probe_hotkey_conflicts},
+    HudAction, HudTelemetry, NativeViewerWindow, ViewerEvent,
+};
 use sw_transport::{
-    clipboard::ClipboardSync, connect_client_smart, now_us, resolve_ipv4_endpoints,
-    EncryptedUdpSession, ReceiverTelemetry,
+    clipboard::ClipboardSync, connect_client_smart, connect_client_smart_with_relay_hint, now_us,
+    resolve_ipv4_endpoints, EncryptedUdpSession, ReceiverTelemetry,
 };
 use tokio::net::lookup_host;
 
@@ -124,6 +127,135 @@ fn rtt_scaled_video_reconnect_timeout(rtt_ms: u32) -> Duration {
     Duration::from_millis((5_500 + u64::from(rtt_ms) * 3).clamp(5_500, 7_000))
 }
 
+/// Gentle backoff between consecutive background auto-reconnect attempts (`1.2s -> 2.0s -> 3.0s -> 4.5s`).
+fn reconnect_retry_cooldown(attempts: u32) -> Duration {
+    match attempts {
+        0 | 1 => Duration::from_millis(1_200),
+        2 => Duration::from_millis(2_000),
+        3 => Duration::from_millis(3_000),
+        _ => Duration::from_millis(4_500),
+    }
+}
+
+/// Deterministic remote resolution cycle preset (`Ctrl+Alt+R`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionPreset {
+    RestoreOriginal,
+    MatchLocal(u16, u16),
+    Fixed(u16, u16),
+}
+
+/// Advances the `Ctrl+Alt+R` preset ring, skipping entries matching the current `(cur_w, cur_h)`
+/// and skipping `RestoreOriginal` unless the remote display resolution was previously modified.
+fn next_resolution_preset(
+    cycle_idx: &mut usize,
+    local_w: u16,
+    local_h: u16,
+    cur_w: u16,
+    cur_h: u16,
+    remote_res_modified: bool,
+) -> Option<ResolutionPreset> {
+    let ring = [
+        ResolutionPreset::MatchLocal(local_w, local_h),
+        ResolutionPreset::Fixed(2560, 1440),
+        ResolutionPreset::Fixed(1920, 1080),
+        ResolutionPreset::Fixed(1600, 900),
+        ResolutionPreset::Fixed(1280, 720),
+        ResolutionPreset::RestoreOriginal,
+    ];
+    for _ in 0..ring.len() {
+        let idx = *cycle_idx % ring.len();
+        *cycle_idx = (idx + 1) % ring.len();
+        match ring[idx] {
+            ResolutionPreset::RestoreOriginal => {
+                if remote_res_modified {
+                    return Some(ResolutionPreset::RestoreOriginal);
+                }
+            }
+            p @ (ResolutionPreset::MatchLocal(w, h) | ResolutionPreset::Fixed(w, h)) => {
+                if w >= ControlReconfig::MIN_TARGET_WIDTH
+                    && h >= ControlReconfig::MIN_TARGET_HEIGHT
+                    && (w != cur_w || h != cur_h)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+struct PendingResolutionChange {
+    target_w: u16,
+    target_h: u16,
+    is_restore: bool,
+    prev_native_w: u16,
+    prev_native_h: u16,
+    sent_at: Instant,
+    unchanged_display_list_at: Option<Instant>,
+}
+
+/// Minimum wait from request send before declaring an unchanged `DisplayList` as unsupported,
+/// scaled by `rtt_ms + 250ms` so high-RTT GPU-scale fallback IDRs arrive before settling.
+fn pending_resolution_settle_delay(rtt_ms: u32) -> Duration {
+    Duration::from_millis(u64::from(rtt_ms.min(2_000)).saturating_add(250))
+}
+
+fn should_settle_unchanged_resolution(
+    sent_elapsed: Duration,
+    unchanged_dl_elapsed: Option<Duration>,
+    rtt_ms: u32,
+) -> bool {
+    let Some(dl_elapsed) = unchanged_dl_elapsed else {
+        return false;
+    };
+    sent_elapsed >= pending_resolution_settle_delay(rtt_ms)
+        && dl_elapsed >= Duration::from_millis(250)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_resolution_request(
+    session: &EncryptedUdpSession,
+    viewer: &mut NativeViewerWindow,
+    pending_res: &mut Option<PendingResolutionChange>,
+    target_w: u16,
+    target_h: u16,
+    is_restore: bool,
+    label: &str,
+    stream_w: u16,
+    stream_h: u16,
+    native_w: u16,
+    native_h: u16,
+) {
+    let rc = ControlReconfig {
+        force_keyframe: true,
+        target_width: if is_restore { u16::MAX } else { target_w },
+        target_height: if is_restore { u16::MAX } else { target_h },
+        ..ControlReconfig::default()
+    };
+    let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+    rc.encode(&mut buf);
+    let _ = session
+        .send_packet(PacketKind::ControlReconfig, 0, &buf)
+        .await;
+    *pending_res = Some(PendingResolutionChange {
+        target_w,
+        target_h,
+        is_restore,
+        prev_native_w: native_w,
+        prev_native_h: native_h,
+        sent_at: Instant::now(),
+        unchanged_display_list_at: None,
+    });
+    if is_restore {
+        viewer.show_hud_toast("正在恢复远端原始分辨率...");
+    } else {
+        viewer.show_hud_toast(&format!(
+            "正在切换远程分辨率至 {label}（当前 {stream_w}×{stream_h}）..."
+        ));
+    }
+}
+
 async fn handle_select_monitor(
     session: &EncryptedUdpSession,
     viewer: &mut NativeViewerWindow,
@@ -141,12 +273,10 @@ async fn handle_select_monitor(
         viewer.show_hud_toast(&format!("当前已在 屏{}", usize::from(idx) + 1));
     } else {
         let rc = ControlReconfig {
-            target_bitrate_kbps: 0,
-            target_fps: 0,
             force_keyframe: true,
             request_cursor_shape: true,
             monitor_index: idx,
-            host_mute_mode: 0,
+            ..ControlReconfig::default()
         };
         let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
         rc.encode(&mut buf);
@@ -363,6 +493,7 @@ async fn main() -> Result<()> {
             }
         });
 
+    let mut startup_hotkey_conflict = false;
     let mut viewer = if args.bench_seconds == 0 {
         // Preserve remote display aspect ratio while fitting cleanly inside 1600x900 initially
         let src_w = f64::from(neg.max_width.max(640));
@@ -393,7 +524,28 @@ async fn main() -> Result<()> {
             stream_width: neg.max_width,
             stream_height: neg.max_height,
             ars_scale_pct: 100,
+            passthrough_active: false,
+            resolution_overridden: false,
         });
+        let hk_report = probe_hotkey_conflicts();
+        if hk_report.conflict_count > 0 {
+            if let Some(short_list) = format_conflict_summary(&hk_report, 3) {
+                tracing::warn!(
+                    conflicts = hk_report.conflict_count,
+                    summary = %short_list,
+                    "Local OS hotkey conflicts detected at viewer startup"
+                );
+                win.set_hotkey_conflicts(Some(short_list.clone()));
+                win.show_hud_toast_for(
+                    &format!(
+                        "⚠ {} 个快捷键被本机其他软件占用（{}），请用工具条",
+                        hk_report.conflict_count, short_list
+                    ),
+                    Duration::from_millis(5000),
+                );
+                startup_hotkey_conflict = true;
+            }
+        }
         Some(win)
     } else {
         None
@@ -450,6 +602,7 @@ async fn main() -> Result<()> {
     let mut display_list: Vec<DisplayInfo> = Vec::new();
     let mut active_display_index: u8 = 0;
     let mut native_w: u16 = neg.max_width;
+    let mut native_h: u16 = neg.max_height;
     let mut initial_display_count: usize = 0;
     if let Some(dl) = initial_display_list {
         initial_display_count = dl.displays.len();
@@ -462,6 +615,7 @@ async fn main() -> Result<()> {
         {
             if active_d.width >= 64 && active_d.height >= 64 {
                 native_w = active_d.width;
+                native_h = active_d.height;
             }
         }
         let uipi = display_list.iter().any(|d| d.name.contains("[UIPI]"));
@@ -473,19 +627,16 @@ async fn main() -> Result<()> {
         );
         if let Some(v) = viewer.as_mut() {
             v.set_displays(&display_list, active_display_index);
-            if uipi {
+            if uipi && !startup_hotkey_conflict {
                 v.show_hud_toast("⚠ 远端前景窗口为管理员权限，请在被控端开启「管理员权限受控」");
             }
         }
     }
     {
         let init_rc = ControlReconfig {
-            target_bitrate_kbps: 0,
-            target_fps: 0,
             force_keyframe: true,
             request_cursor_shape: true,
-            monitor_index: 0xFF,
-            host_mute_mode: 0,
+            ..ControlReconfig::default()
         };
         let mut init_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
         init_rc.encode(&mut init_buf);
@@ -523,9 +674,15 @@ async fn main() -> Result<()> {
     > = None;
     let mut last_reconnect_attempt: Option<Instant> = None;
     let mut consecutive_reconnect_attempts: u32 = 0;
+    let mut last_failed_relay: Option<SocketAddr> = None;
+    let mut frames_since_reconnect: u64 = 0;
     let mut active_bitrate_kbps = neg.target_bitrate_kbps;
     let mut stream_w: u16 = neg.max_width;
     let mut stream_h: u16 = neg.max_height;
+    let mut remote_res_modified = false;
+    let mut resolution_cycle_idx: usize = 0;
+    let mut pending_res: Option<PendingResolutionChange> = None;
+    let mut passthrough_mode = false;
     let mut wake_toast_shown = false;
     let mut host_muted = false;
     let mut window_frames_in_period: u64 = 0;
@@ -560,11 +717,9 @@ async fn main() -> Result<()> {
                 mid_bench_reconfig_sent = true;
                 let rc = ControlReconfig {
                     target_bitrate_kbps: (args.bitrate_kbps / 2).max(6_000),
-                    target_fps: 0,
                     force_keyframe: true,
                     request_cursor_shape: true,
-                    monitor_index: 0xFF,
-                    host_mute_mode: 0,
+                    ..ControlReconfig::default()
                 };
                 let mut buf = Vec::new();
                 rc.encode(&mut buf);
@@ -607,11 +762,7 @@ async fn main() -> Result<()> {
                         };
                         let rc = ControlReconfig {
                             target_bitrate_kbps: active_bitrate_kbps,
-                            target_fps: 0,
-                            force_keyframe: false,
-                            request_cursor_shape: false,
-                            monitor_index: 0xFF,
-                            host_mute_mode: 0,
+                            ..ControlReconfig::default()
                         };
                         let mut buf = Vec::new();
                         rc.encode(&mut buf);
@@ -620,6 +771,8 @@ async fn main() -> Result<()> {
                         hud_needs_refresh = true;
                     }
                     HudAction::SwitchNextMonitor => {
+                        remote_res_modified = false;
+                        pending_res = None;
                         let _ = session
                             .send_packet(
                                 PacketKind::SystemAction,
@@ -628,8 +781,14 @@ async fn main() -> Result<()> {
                             )
                             .await;
                         v.show_hud_toast("✓ 已切换远程显示器");
+                        hud_needs_refresh = true;
                     }
                     HudAction::SelectMonitor(idx) => {
+                        if idx != active_display_index {
+                            remote_res_modified = false;
+                            pending_res = None;
+                            hud_needs_refresh = true;
+                        }
                         handle_select_monitor(&session, v, &display_list, active_display_index, idx)
                             .await;
                     }
@@ -730,6 +889,73 @@ async fn main() -> Result<()> {
                             }
                         }
                     }
+                    HudAction::RestoreResolution => {
+                        if !remote_res_modified && stream_w == native_w && stream_h == native_h {
+                            v.show_hud_toast(&format!(
+                                "当前已是远端原始分辨率 {stream_w}×{stream_h}"
+                            ));
+                        } else {
+                            send_resolution_request(
+                                &session,
+                                v,
+                                &mut pending_res,
+                                0,
+                                0,
+                                true,
+                                "原屏",
+                                stream_w,
+                                stream_h,
+                                native_w,
+                                native_h,
+                            )
+                            .await;
+                        }
+                    }
+                    HudAction::MatchLocalResolution => {
+                        let (lw, lh) = v.local_monitor_resolution();
+                        let lbl = format!("本机 {lw}×{lh}");
+                        send_resolution_request(
+                            &session,
+                            v,
+                            &mut pending_res,
+                            lw,
+                            lh,
+                            false,
+                            &lbl,
+                            stream_w,
+                            stream_h,
+                            native_w,
+                            native_h,
+                        )
+                        .await;
+                    }
+                    HudAction::SetResolution(tw, th) => {
+                        let lbl = format!("{tw}×{th}");
+                        send_resolution_request(
+                            &session,
+                            v,
+                            &mut pending_res,
+                            tw,
+                            th,
+                            false,
+                            &lbl,
+                            stream_w,
+                            stream_h,
+                            native_w,
+                            native_h,
+                        )
+                        .await;
+                    }
+                    HudAction::TogglePassthrough => {
+                        passthrough_mode = !passthrough_mode;
+                        v.set_passthrough_mode(passthrough_mode);
+                        v.show_hud_toast(if passthrough_mode {
+                            "⚡ 已开启全键透传（除 Ctrl+Alt+P 外全部透传远端）"
+                        } else {
+                            "✓ 已退出全键透传，恢复本地快捷键"
+                        });
+                        hud_needs_refresh = true;
+                    }
                     HudAction::SendClipboard => {
                         if let Some(cp) = clipboard_sync.capture_current_now() {
                             let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
@@ -790,11 +1016,7 @@ async fn main() -> Result<()> {
                         active_bitrate_kbps = kbps;
                         let rc = ControlReconfig {
                             target_bitrate_kbps: kbps,
-                            target_fps: 0,
-                            force_keyframe: false,
-                            request_cursor_shape: false,
-                            monitor_index: 0xFF,
-                            host_mute_mode: 0,
+                            ..ControlReconfig::default()
                         };
                         let mut buf = Vec::new();
                         rc.encode(&mut buf);
@@ -813,6 +1035,8 @@ async fn main() -> Result<()> {
                         hud_needs_refresh = true;
                     }
                     ViewerEvent::SwitchNextMonitor => {
+                        remote_res_modified = false;
+                        pending_res = None;
                         let _ = session
                             .send_packet(
                                 PacketKind::SystemAction,
@@ -820,10 +1044,93 @@ async fn main() -> Result<()> {
                                 &[RemoteSystemAction::SwitchNextMonitor as u8],
                             )
                             .await;
+                        hud_needs_refresh = true;
                     }
                     ViewerEvent::SelectMonitor(idx) => {
+                        if idx != active_display_index {
+                            remote_res_modified = false;
+                            pending_res = None;
+                            hud_needs_refresh = true;
+                        }
                         handle_select_monitor(&session, v, &display_list, active_display_index, idx)
                             .await;
+                    }
+                    ViewerEvent::CycleResolutionPreset => {
+                        let (lw, lh) = v.local_monitor_resolution();
+                        match next_resolution_preset(
+                            &mut resolution_cycle_idx,
+                            lw,
+                            lh,
+                            stream_w,
+                            stream_h,
+                            remote_res_modified,
+                        ) {
+                            Some(ResolutionPreset::RestoreOriginal) => {
+                                send_resolution_request(
+                                    &session,
+                                    v,
+                                    &mut pending_res,
+                                    0,
+                                    0,
+                                    true,
+                                    "原屏",
+                                    stream_w,
+                                    stream_h,
+                                    native_w,
+                                    native_h,
+                                )
+                                .await;
+                            }
+                            Some(ResolutionPreset::MatchLocal(tw, th)) => {
+                                let lbl = format!("本机 {tw}×{th}");
+                                send_resolution_request(
+                                    &session,
+                                    v,
+                                    &mut pending_res,
+                                    tw,
+                                    th,
+                                    false,
+                                    &lbl,
+                                    stream_w,
+                                    stream_h,
+                                    native_w,
+                                    native_h,
+                                )
+                                .await;
+                            }
+                            Some(ResolutionPreset::Fixed(tw, th)) => {
+                                let lbl = format!("{tw}×{th}");
+                                send_resolution_request(
+                                    &session,
+                                    v,
+                                    &mut pending_res,
+                                    tw,
+                                    th,
+                                    false,
+                                    &lbl,
+                                    stream_w,
+                                    stream_h,
+                                    native_w,
+                                    native_h,
+                                )
+                                .await;
+                            }
+                            None => {
+                                v.show_hud_toast(&format!(
+                                    "当前已是远端原始分辨率 {stream_w}×{stream_h}"
+                                ));
+                            }
+                        }
+                    }
+                    ViewerEvent::TogglePassthrough => {
+                        passthrough_mode = !passthrough_mode;
+                        v.set_passthrough_mode(passthrough_mode);
+                        v.show_hud_toast(if passthrough_mode {
+                            "⚡ 已开启全键透传（除 Ctrl+Alt+P 外全部透传远端）"
+                        } else {
+                            "✓ 已退出全键透传，恢复本地快捷键"
+                        });
+                        hud_needs_refresh = true;
                     }
                     ViewerEvent::ToggleFullscreen => {
                         let fs = v.toggle_fullscreen();
@@ -885,10 +1192,47 @@ async fn main() -> Result<()> {
                     stream_width: stream_w,
                     stream_height: stream_h,
                     ars_scale_pct: derive_ars_scale_pct(stream_w, native_w),
+                    passthrough_active: passthrough_mode,
+                    resolution_overridden: remote_res_modified,
                 });
             }
             if v.is_closed() {
                 break;
+            }
+        }
+        // Pending resolution feedback timeout & delayed unchanged-DisplayList evaluation
+        if let Some(p) = pending_res.as_ref() {
+            let rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
+            let expire_limit = Duration::from_millis(3000)
+                .max(pending_resolution_settle_delay(rtt_ms) + Duration::from_millis(1500));
+            if p.sent_at.elapsed() >= expire_limit {
+                pending_res = None;
+            } else if should_settle_unchanged_resolution(
+                p.sent_at.elapsed(),
+                p.unchanged_display_list_at.map(|t| t.elapsed()),
+                rtt_ms,
+            ) {
+                let p = pending_res.take().unwrap();
+                if let Some(v) = viewer.as_mut() {
+                    if p.is_restore {
+                        remote_res_modified = false;
+                        v.show_hud_toast(&format!(
+                            "✓ 已恢复远端原始分辨率 {native_w}×{native_h}"
+                        ));
+                    } else if native_w == p.target_w && native_h == p.target_h {
+                        v.show_hud_toast(&format!("当前已是 {native_w}×{native_h}"));
+                    } else if stream_w != native_w || stream_h != native_h {
+                        remote_res_modified = true;
+                        v.show_hud_toast(&format!(
+                            "⚠ 远端不支持系统切换，已自动启用 GPU 缩放 {stream_w}×{stream_h}"
+                        ));
+                    } else {
+                        v.show_hud_toast(&format!(
+                            "⚠ 远端屏幕不支持 {}×{}，保持当前 {native_w}×{native_h}",
+                            p.target_w, p.target_h
+                        ));
+                    }
+                }
             }
         }
         if !dropped_files_batch.is_empty() {
@@ -969,17 +1313,15 @@ async fn main() -> Result<()> {
                         awaiting_keyframe_since = None;
                         consecutive_decode_errors = 0;
                         session_started_at = Instant::now();
+                        frames_since_reconnect = 0;
                         last_rx_packet_at = Instant::now();
                         last_video_frame_at = Instant::now();
                         // Keep `target_bitrate_kbps: 0` so the host's gentle slow-start protects the
                         // first IDR after weak-link reconnect (ceiling is already in HandshakeHello).
                         let rc = ControlReconfig {
-                            target_bitrate_kbps: 0,
-                            target_fps: 0,
                             force_keyframe: true,
                             request_cursor_shape: true,
-                            monitor_index: 0xFF,
-                            host_mute_mode: 0,
+                            ..ControlReconfig::default()
                         };
                         let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                         rc.encode(&mut buf);
@@ -1030,12 +1372,9 @@ async fn main() -> Result<()> {
                     }
                 }
                 let rc = ControlReconfig {
-                    target_bitrate_kbps: 0,
-                    target_fps: 0,
                     force_keyframe: true,
                     request_cursor_shape: true,
-                    monitor_index: 0xFF,
-                    host_mute_mode: 0,
+                    ..ControlReconfig::default()
                 };
                 let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                 rc.encode(&mut pli_buf);
@@ -1053,10 +1392,13 @@ async fn main() -> Result<()> {
             if (net_stalled || video_stalled || first_frame_stalled)
                 && reconnect_rx.is_none()
                 && last_reconnect_attempt
-                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200))
+                    .is_none_or(|t| t.elapsed() >= reconnect_retry_cooldown(consecutive_reconnect_attempts))
             {
                 last_reconnect_attempt = Some(Instant::now());
                 consecutive_reconnect_attempts = consecutive_reconnect_attempts.saturating_add(1);
+                if let Some(bad_relay) = session.active_relay_addr() {
+                    last_failed_relay = Some(bad_relay);
+                }
                 if let Some(cancel) = file_sender.cancel_all() {
                     ft_buf.clear();
                     cancel.encode(&mut ft_buf);
@@ -1088,6 +1430,7 @@ async fn main() -> Result<()> {
                     || (!r_addrs_fallback.is_empty()
                         && consecutive_reconnect_attempts >= 2
                         && (consecutive_reconnect_attempts & 1) == 0);
+                let demoted_relay = last_failed_relay;
                 let fps_arg = args.fps;
                 let br_arg = active_bitrate_kbps;
                 std::thread::spawn(move || {
@@ -1110,7 +1453,7 @@ async fn main() -> Result<()> {
                                 } else {
                                     fresh_relays
                                 };
-                                connect_client_smart(
+                                connect_client_smart_with_relay_hint(
                                     &d_addrs,
                                     &r_addrs,
                                     &hid,
@@ -1122,6 +1465,7 @@ async fn main() -> Result<()> {
                                     fps_arg,
                                     br_arg,
                                     Duration::from_millis(4000),
+                                    demoted_relay,
                                 )
                                 .await
                             })
@@ -1146,12 +1490,8 @@ async fn main() -> Result<()> {
             } else if last_pli_sent.is_none_or(|t| t.elapsed() >= pli_cooldown) {
                 last_pli_sent = Some(Instant::now());
                 let rc = ControlReconfig {
-                    target_bitrate_kbps: 0,
-                    target_fps: 0,
                     force_keyframe: true,
-                    request_cursor_shape: false,
-                    monitor_index: 0xFF,
-                    host_mute_mode: 0,
+                    ..ControlReconfig::default()
                 };
                 let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                 rc.encode(&mut pli_buf);
@@ -1173,12 +1513,8 @@ async fn main() -> Result<()> {
             awaiting_keyframe = false;
             awaiting_keyframe_since = None;
             let rc = ControlReconfig {
-                target_bitrate_kbps: 0,
-                target_fps: 0,
                 force_keyframe: true,
-                request_cursor_shape: false,
-                monitor_index: 0xFF,
-                host_mute_mode: 0,
+                ..ControlReconfig::default()
             };
             let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
             rc.encode(&mut pli_buf);
@@ -1261,6 +1597,8 @@ async fn main() -> Result<()> {
                     stream_width: stream_w,
                     stream_height: stream_h,
                     ars_scale_pct: ars_pct,
+                    passthrough_active: passthrough_mode,
+                    resolution_overridden: remote_res_modified,
                 });
             }
         }
@@ -1310,6 +1648,7 @@ async fn main() -> Result<()> {
                         display_count = dl.displays.len();
                         active_display_index = dl.active_index;
                         display_list = dl.displays.clone();
+                        let mut new_active_dims: Option<(u16, u16)> = None;
                         if let Some(active_d) = display_list
                             .iter()
                             .find(|d| d.index == active_display_index)
@@ -1317,6 +1656,8 @@ async fn main() -> Result<()> {
                         {
                             if active_d.width >= 64 && active_d.height >= 64 {
                                 native_w = active_d.width;
+                                native_h = active_d.height;
+                                new_active_dims = Some((active_d.width, active_d.height));
                             }
                         }
                         let uipi = display_list.iter().any(|d| d.name.contains("[UIPI]"));
@@ -1328,7 +1669,83 @@ async fn main() -> Result<()> {
                         );
                         if let Some(v) = viewer.as_mut() {
                             v.set_displays(&display_list, active_display_index);
-                            if uipi {
+                            let mut handled_res_toast = false;
+                            if let Some((new_w, new_h)) = new_active_dims {
+                                if let Some(p) = pending_res.as_mut() {
+                                    if (new_w, new_h) != (p.prev_native_w, p.prev_native_h) {
+                                        let p = pending_res.take().unwrap();
+                                        remote_res_modified = !p.is_restore;
+                                        handled_res_toast = true;
+                                        if p.is_restore {
+                                            v.show_hud_toast(&format!(
+                                                "✓ 已恢复远端原始分辨率 {new_w}×{new_h}"
+                                            ));
+                                        } else if new_w == p.target_w && new_h == p.target_h {
+                                            v.show_hud_toast(&format!(
+                                                "✓ 远程分辨率已切换至 {new_w}×{new_h}（断开自动恢复）"
+                                            ));
+                                        } else {
+                                            v.show_hud_toast(&format!(
+                                                "✓ 已切换至最接近支持分辨率 {new_w}×{new_h}（断开自动恢复）"
+                                            ));
+                                        }
+                                        let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                                        v.update_hud_telemetry(HudTelemetry {
+                                            route_label: route_cn.to_string(),
+                                            rtt_ms,
+                                            fps: (window_frames_in_period as f64)
+                                                / last_title_update
+                                                    .elapsed()
+                                                    .as_secs_f64()
+                                                    .max(0.1),
+                                            bitrate_kbps: active_bitrate_kbps,
+                                            is_fullscreen: v.is_fullscreen(),
+                                            host_muted,
+                                            local_volume_pct: audio_volume,
+                                            audio_device_label: audio_device_label.clone(),
+                                            stream_width: new_w,
+                                            stream_height: new_h,
+                                            ars_scale_pct: 100,
+                                            passthrough_active: passthrough_mode,
+                                            resolution_overridden: remote_res_modified,
+                                        });
+                                    } else {
+                                        let rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
+                                        let dl_at = *p
+                                            .unchanged_display_list_at
+                                            .get_or_insert_with(Instant::now);
+                                        if should_settle_unchanged_resolution(
+                                            p.sent_at.elapsed(),
+                                            Some(dl_at.elapsed()),
+                                            rtt_ms,
+                                        ) {
+                                            let p = pending_res.take().unwrap();
+                                            handled_res_toast = true;
+                                            if p.is_restore {
+                                                remote_res_modified = false;
+                                                v.show_hud_toast(&format!(
+                                                    "✓ 已恢复远端原始分辨率 {new_w}×{new_h}"
+                                                ));
+                                            } else if new_w == p.target_w && new_h == p.target_h {
+                                                v.show_hud_toast(&format!(
+                                                    "当前已是 {new_w}×{new_h}"
+                                                ));
+                                            } else if stream_w != new_w || stream_h != new_h {
+                                                remote_res_modified = true;
+                                                v.show_hud_toast(&format!(
+                                                    "⚠ 远端不支持系统切换，已自动启用 GPU 缩放 {stream_w}×{stream_h}"
+                                                ));
+                                            } else {
+                                                v.show_hud_toast(&format!(
+                                                    "⚠ 远端屏幕不支持 {}×{}，保持当前 {new_w}×{new_h}",
+                                                    p.target_w, p.target_h
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if uipi && !handled_res_toast {
                                 v.show_hud_toast("⚠ 远端前景窗口为管理员权限，请在被控端开启「管理员权限受控」");
                             }
                         }
@@ -1470,12 +1887,8 @@ async fn main() -> Result<()> {
             if reconnect_rx.is_none() && last_pli_sent.is_none_or(|t| t.elapsed() >= pli_cooldown) {
                 last_pli_sent = Some(Instant::now());
                 let rc = ControlReconfig {
-                    target_bitrate_kbps: 0,
-                    target_fps: 0,
                     force_keyframe: true,
-                    request_cursor_shape: false,
-                    monitor_index: 0xFF,
-                    host_mute_mode: 0,
+                    ..ControlReconfig::default()
                 };
                 let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                 rc.encode(&mut pli_buf);
@@ -1536,15 +1949,24 @@ async fn main() -> Result<()> {
                         consecutive_decode_errors = 0;
                         let new_ars = derive_ars_scale_pct(stream_w, native_w);
                         if let Some(v) = viewer.as_mut() {
-                            if new_ars < 100 {
+                            let gpu_fallback_res = pending_res.as_ref().is_some_and(|p| {
+                                !p.is_restore && (stream_w != native_w || stream_h != native_h)
+                            });
+                            if gpu_fallback_res {
+                                pending_res = None;
+                                remote_res_modified = true;
+                                v.show_hud_toast(&format!(
+                                    "⚠ 远端不支持系统切换，已自动启用 GPU 缩放 {stream_w}×{stream_h}"
+                                ));
+                            } else if new_ars < 100 && !remote_res_modified {
                                 v.show_hud_toast(&format!(
                                     "⚡ 弱网自适应流畅模式：{stream_w}×{stream_h}（{new_ars}%）"
                                 ));
-                            } else if prev_ars < 100 {
+                            } else if prev_ars < 100 && !remote_res_modified {
                                 v.show_hud_toast(&format!(
                                     "✓ 网络恢复，已切回原生 {stream_w}×{stream_h}"
                                 ));
-                            } else {
+                            } else if pending_res.is_none() {
                                 v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
                             }
                             let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
@@ -1561,6 +1983,8 @@ async fn main() -> Result<()> {
                                 stream_width: stream_w,
                                 stream_height: stream_h,
                                 ars_scale_pct: new_ars,
+                                passthrough_active: passthrough_mode,
+                                resolution_overridden: remote_res_modified,
                             });
                         }
                     }
@@ -1588,7 +2012,14 @@ async fn main() -> Result<()> {
                     let is_latest_in_burst = batch_idx + 1 == batch_len;
                     for nv12 in nv12_frames {
                         decoded_frames += 1;
+                        frames_since_reconnect = frames_since_reconnect.saturating_add(1);
                         consecutive_reconnect_attempts = 0;
+                        if last_failed_relay.is_some()
+                            && (frames_since_reconnect >= 30
+                                || session_started_at.elapsed() >= Duration::from_secs(10))
+                        {
+                            last_failed_relay = None;
+                        }
                         window_frames_in_period += 1;
                         last_video_frame_at = Instant::now();
                         total_decode_us += dec_us;
@@ -1747,5 +2178,89 @@ mod tests {
         assert_eq!(rtt_scaled_net_stall_timeout(10), Duration::from_millis(4530));
         assert!(rtt_scaled_net_stall_timeout(270) >= Duration::from_millis(5300));
         assert!(rtt_scaled_video_reconnect_timeout(270) >= Duration::from_millis(6300));
+    }
+
+    #[test]
+    fn resolution_preset_cycle_and_reconnect_retry_backoff() {
+        // 1. Reconnect cooldown backoff schedule: 1.2s / 1.2s / 2.0s / 3.0s / 4.5s+
+        assert_eq!(reconnect_retry_cooldown(0), Duration::from_millis(1_200));
+        assert_eq!(reconnect_retry_cooldown(1), Duration::from_millis(1_200));
+        assert_eq!(reconnect_retry_cooldown(2), Duration::from_millis(2_000));
+        assert_eq!(reconnect_retry_cooldown(3), Duration::from_millis(3_000));
+        assert_eq!(reconnect_retry_cooldown(4), Duration::from_millis(4_500));
+        assert_eq!(reconnect_retry_cooldown(10), Duration::from_millis(4_500));
+
+        // 2. Preset cycling skips duplicate current resolution and includes RestoreOriginal once modified
+        let mut idx = 0usize;
+        // Remote is 2560x1440, local is 1920x1080, not yet modified -> MatchLocal(1920, 1080)
+        assert_eq!(
+            next_resolution_preset(&mut idx, 1920, 1080, 2560, 1440, false),
+            Some(ResolutionPreset::MatchLocal(1920, 1080))
+        );
+        // After switching to 1920x1080 (modified=true), next is Fixed(2560, 1440)
+        assert_eq!(
+            next_resolution_preset(&mut idx, 1920, 1080, 1920, 1080, true),
+            Some(ResolutionPreset::Fixed(2560, 1440))
+        );
+        // Next skips duplicate if current is 1920x1080 -> Fixed(1600, 900)
+        assert_eq!(
+            next_resolution_preset(&mut idx, 1920, 1080, 1920, 1080, true),
+            Some(ResolutionPreset::Fixed(1600, 900))
+        );
+        // Next -> Fixed(1280, 720)
+        assert_eq!(
+            next_resolution_preset(&mut idx, 1920, 1080, 1600, 900, true),
+            Some(ResolutionPreset::Fixed(1280, 720))
+        );
+        // Next -> RestoreOriginal (since remote_res_modified == true)
+        assert_eq!(
+            next_resolution_preset(&mut idx, 1920, 1080, 1280, 720, true),
+            Some(ResolutionPreset::RestoreOriginal)
+        );
+        // When NOT modified, RestoreOriginal is skipped cleanly
+        let mut idx_unmod = 5usize;
+        assert_eq!(
+            next_resolution_preset(&mut idx_unmod, 1920, 1080, 1920, 1080, false),
+            Some(ResolutionPreset::Fixed(2560, 1440))
+        );
+    }
+
+    #[test]
+    fn high_rtt_unchanged_display_list_waits_for_rtt_plus_250ms_before_settling() {
+        assert_eq!(pending_resolution_settle_delay(10), Duration::from_millis(260));
+        assert_eq!(pending_resolution_settle_delay(300), Duration::from_millis(550));
+        assert_eq!(pending_resolution_settle_delay(5_000), Duration::from_millis(2_250));
+
+        // High RTT (300ms): DisplayList arrives at 320ms (>250ms) before GPU-scaled IDR arrives at ~360ms.
+        // Must NOT settle prematurely!
+        assert!(!should_settle_unchanged_resolution(
+            Duration::from_millis(320),
+            Some(Duration::from_millis(0)),
+            300
+        ));
+        assert!(!should_settle_unchanged_resolution(
+            Duration::from_millis(540),
+            Some(Duration::from_millis(220)),
+            300
+        ));
+        // Even if sent_elapsed >= rtt+250ms (560ms), wait full 250ms after DisplayList arrival
+        // in case host driver preflight took extra time before sending scaled IDR.
+        assert!(!should_settle_unchanged_resolution(
+            Duration::from_millis(560),
+            Some(Duration::from_millis(240)),
+            300
+        ));
+        // Once both sent_elapsed >= rtt+250ms AND >=250ms elapsed since DisplayList, settles cleanly.
+        assert!(should_settle_unchanged_resolution(
+            Duration::from_millis(570),
+            Some(Duration::from_millis(250)),
+            300
+        ));
+        // Never settles when no unchanged DisplayList was observed.
+        assert!(!should_settle_unchanged_resolution(
+            Duration::from_millis(2_000),
+            None,
+            10
+        ));
     }
 }

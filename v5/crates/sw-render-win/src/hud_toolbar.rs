@@ -53,7 +53,8 @@ mod win_hud {
     const PILL_H: i32 = 26;
     const BAR_W: i32 = 816;
     const BAR_H: i32 = 44;
-    const BAR_WITH_SHORTCUTS_H: i32 = 166;
+    const BAR_WITH_SHORTCUTS_H: i32 = 198;
+    const BAR_WITH_SHORTCUTS_CONFLICT_H: i32 = 222;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum HudAction {
@@ -67,6 +68,10 @@ mod win_hud {
         VolumeStep(i8),
         SetLocalVolume(u8),
         CycleAudioDevice,
+        RestoreResolution,
+        MatchLocalResolution,
+        SetResolution(u16, u16),
+        TogglePassthrough,
         ToggleShortcuts,
         SendClipboard,
         RemoteAction(RemoteSystemAction),
@@ -86,6 +91,8 @@ mod win_hud {
         pub stream_width: u16,
         pub stream_height: u16,
         pub ars_scale_pct: u8,
+        pub passthrough_active: bool,
+        pub resolution_overridden: bool,
     }
 
     impl Default for HudTelemetry {
@@ -102,6 +109,8 @@ mod win_hud {
                 stream_width: 0,
                 stream_height: 0,
                 ars_scale_pct: 100,
+                passthrough_active: false,
+                resolution_overridden: false,
             }
         }
     }
@@ -139,6 +148,7 @@ mod win_hud {
         position_dirty: bool,
         toast_text: Option<String>,
         toast_until: Option<Instant>,
+        hotkey_conflict_summary: Option<String>,
         dpi_scale: f32,
         font_regular: HFONT,
         font_small: HFONT,
@@ -458,6 +468,87 @@ mod win_hud {
                 HudAction::CycleAudioDevice,
                 ButtonAccent::Normal,
             );
+
+            // Row 3 (y = 130..162): Left = remote resolution controls (518px),
+            // Gap = 16px, Right = full-key passthrough toggle (258px). Total = 12 + 518 + 16 + 258 + 12 = 816 == BAR_W.
+            let row3_top = dp(sc, 130);
+            let row3_bottom = dp(sc, 162);
+            let mut rx = pad_x;
+            let rgap = dp(sc, 6);
+            let mut push_res_btn =
+                |w_log: i32, label: String, action: HudAction, accent: ButtonAccent| {
+                    let w = dp(sc, w_log);
+                    st.buttons.push(HudButton {
+                        rect: RECT {
+                            left: rx,
+                            top: row3_top,
+                            right: rx + w,
+                            bottom: row3_bottom,
+                        },
+                        label,
+                        action,
+                        accent,
+                    });
+                    rx += w + rgap;
+                };
+            let res_overridden = st.telemetry.resolution_overridden;
+            let sw = st.telemetry.stream_width;
+            let sh = st.telemetry.stream_height;
+            push_res_btn(
+                84,
+                "原屏".into(),
+                HudAction::RestoreResolution,
+                if !res_overridden {
+                    ButtonAccent::Primary
+                } else {
+                    ButtonAccent::Normal
+                },
+            );
+            push_res_btn(
+                96,
+                "匹配本机".into(),
+                HudAction::MatchLocalResolution,
+                ButtonAccent::Normal,
+            );
+            for (w_log, label, pw, ph) in [
+                (72, "2K", 2560u16, 1440u16),
+                (84, "1080P", 1920, 1080),
+                (76, "900P", 1600, 900),
+                (76, "720P", 1280, 720),
+            ] {
+                let active = res_overridden && sw == pw && sh == ph;
+                push_res_btn(
+                    w_log,
+                    label.into(),
+                    HudAction::SetResolution(pw, ph),
+                    if active {
+                        ButtonAccent::Primary
+                    } else {
+                        ButtonAccent::Normal
+                    },
+                );
+            }
+            let pt_left = dp(sc, 12 + 518 + 16);
+            let pt_w = dp(sc, 258);
+            st.buttons.push(HudButton {
+                rect: RECT {
+                    left: pt_left,
+                    top: row3_top,
+                    right: pt_left + pt_w,
+                    bottom: row3_bottom,
+                },
+                label: if st.telemetry.passthrough_active {
+                    "⚡ 透传中 · 点此退出".into()
+                } else {
+                    "⌨ 全键透传 (Ctrl+Alt+P)".into()
+                },
+                action: HudAction::TogglePassthrough,
+                accent: if st.telemetry.passthrough_active {
+                    ButtonAccent::Warning
+                } else {
+                    ButtonAccent::Normal
+                },
+            });
         }
     }
 
@@ -508,9 +599,19 @@ mod win_hud {
 
             if !st.expanded {
                 let hovered = st.hover_idx.is_some() || st.dragging;
-                if hovered {
-                    let hb = CreateSolidBrush(rgb(30, 41, 59));
-                    let hp = CreatePen(PS_SOLID, 1, rgb(56, 189, 248));
+                if hovered || st.telemetry.passthrough_active {
+                    let fill_col = if hovered {
+                        rgb(30, 41, 59)
+                    } else {
+                        rgb(28, 25, 23)
+                    };
+                    let border_col = if st.telemetry.passthrough_active {
+                        rgb(245, 158, 11)
+                    } else {
+                        rgb(56, 189, 248)
+                    };
+                    let hb = CreateSolidBrush(fill_col);
+                    let hp = CreatePen(PS_SOLID, 1, border_col);
                     let op = SelectObject(mem_dc, hp);
                     let ob = SelectObject(mem_dc, hb);
                     let _ = RoundRect(mem_dc, 0, 0, w, h, dp(sc, 12), dp(sc, 12));
@@ -522,7 +623,10 @@ mod win_hud {
 
                 let dot_color = if toast.is_some() {
                     rgb(56, 189, 248)
-                } else if st.telemetry.ars_scale_pct < 100 || st.telemetry.rtt_ms > 60.0 {
+                } else if st.telemetry.passthrough_active
+                    || st.telemetry.ars_scale_pct < 100
+                    || st.telemetry.rtt_ms > 60.0
+                {
                     rgb(245, 158, 11)
                 } else {
                     rgb(16, 185, 129)
@@ -550,12 +654,16 @@ mod win_hud {
                     mem_dc,
                     if toast.is_some() {
                         rgb(125, 211, 252)
+                    } else if st.telemetry.passthrough_active {
+                        rgb(251, 191, 36)
                     } else {
                         rgb(226, 232, 240)
                     },
                 );
                 let pill_txt = if let Some(msg) = toast {
                     msg.to_string()
+                } else if st.telemetry.passthrough_active {
+                    "⚡ 透传中 · Ctrl+Alt+P 退出 ▾".to_string()
                 } else if st.telemetry.ars_scale_pct < 100 {
                     if st.telemetry.is_fullscreen {
                         format!(
@@ -617,7 +725,10 @@ mod win_hud {
             // Live status dot + telemetry OR transient confirmation toast (x = 26..242 logical)
             let dot_color = if toast.is_some() {
                 rgb(56, 189, 248)
-            } else if st.telemetry.ars_scale_pct < 100 || st.telemetry.rtt_ms > 60.0 {
+            } else if st.telemetry.passthrough_active
+                || st.telemetry.ars_scale_pct < 100
+                || st.telemetry.rtt_ms > 60.0
+            {
                 rgb(245, 158, 11)
             } else {
                 rgb(16, 185, 129)
@@ -645,12 +756,19 @@ mod win_hud {
                 mem_dc,
                 if toast.is_some() {
                     rgb(125, 211, 252)
+                } else if st.telemetry.passthrough_active {
+                    rgb(251, 191, 36)
                 } else {
                     rgb(203, 213, 225)
                 },
             );
             let stat_str = if let Some(msg) = toast {
                 msg.to_string()
+            } else if st.telemetry.passthrough_active {
+                format!(
+                    "⚡ 透传中 · {:.0}ms · {:.0}fps",
+                    st.telemetry.rtt_ms, st.telemetry.fps
+                )
             } else if st.telemetry.ars_scale_pct < 100 {
                 format!(
                     "ARS {}% · {:.0}ms · {:.0}fps",
@@ -712,15 +830,42 @@ mod win_hud {
             if st.shortcuts_open {
                 SelectObject(mem_dc, st.font_small);
                 SetTextColor(mem_dc, rgb(148, 163, 184));
-                let hint = "拖入文件/文件夹直传桌面 · 拉取远端剪贴板文件: Ctrl+Alt+Shift+V · 屏1-4: Ctrl+Alt+F1~F4";
-                let mut hw: Vec<u16> = HSTRING::from(hint).as_wide().to_vec();
+                let hint = if st.telemetry.stream_width > 0 && st.telemetry.stream_height > 0 {
+                    format!(
+                        "当前 {}×{} · Ctrl+Alt+R 切分辨率 · Ctrl+Alt+P 全键透传 · 裸 F5-F9 已透传远端",
+                        st.telemetry.stream_width, st.telemetry.stream_height
+                    )
+                } else {
+                    "Ctrl+Alt+R 切分辨率 · Ctrl+Alt+P 全键透传 · 裸 F5-F9 已透传远端".to_string()
+                };
+                let mut hw: Vec<u16> = HSTRING::from(&hint).as_wide().to_vec();
+                let hint_bottom = if st.hotkey_conflict_summary.is_some() {
+                    dp(sc, 190)
+                } else {
+                    dp(sc, 192)
+                };
                 let mut hrc = RECT {
                     left: dp(sc, 12),
-                    top: dp(sc, 130),
+                    top: dp(sc, 168),
                     right: w - dp(sc, 12),
-                    bottom: h - dp(sc, 6),
+                    bottom: hint_bottom,
                 };
                 DrawTextW(mem_dc, &mut hw, &mut hrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                if let Some(summary) = st.hotkey_conflict_summary.as_deref() {
+                    SetTextColor(mem_dc, rgb(251, 191, 36));
+                    let warn_line = format!(
+                        "⚠ 冲突键：{summary}（已被本机其他软件占用，请使用上方工具条）"
+                    );
+                    let mut ww: Vec<u16> = HSTRING::from(&warn_line).as_wide().to_vec();
+                    let mut wrc = RECT {
+                        left: dp(sc, 12),
+                        top: dp(sc, 192),
+                        right: w - dp(sc, 12),
+                        bottom: dp(sc, 216),
+                    };
+                    DrawTextW(mem_dc, &mut ww, &mut wrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
             }
             SelectObject(mem_dc, old_font);
         });
@@ -1029,6 +1174,7 @@ mod win_hud {
                     position_dirty: false,
                     toast_text: None,
                     toast_until: None,
+                    hotkey_conflict_summary: None,
                     dpi_scale,
                     font_regular,
                     font_small,
@@ -1089,16 +1235,32 @@ mod win_hud {
         }
 
         pub fn show_toast(&mut self, msg: &str) {
+            self.show_toast_for(msg, Duration::from_millis(2200));
+        }
+
+        pub fn show_toast_for(&mut self, msg: &str, duration: Duration) {
             HUD_STATE.with(|cell| {
                 if let Some(st) = cell.borrow_mut().as_mut() {
                     st.toast_text = Some(msg.to_string());
-                    st.toast_until = Some(Instant::now() + Duration::from_millis(2200));
+                    st.toast_until = Some(Instant::now() + duration);
                 }
             });
             self.had_active_toast = true;
             unsafe {
                 let _ = InvalidateRect(self.hwnd, None, false);
             }
+        }
+
+        pub fn set_hotkey_conflicts(&mut self, summary: Option<String>) {
+            HUD_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    st.hotkey_conflict_summary = summary.filter(|s| !s.trim().is_empty());
+                }
+            });
+            unsafe {
+                let _ = InvalidateRect(self.hwnd, None, false);
+            }
+            self.sync_to_owner(true);
         }
 
         pub fn set_expanded(&mut self, expanded: bool) {
@@ -1156,6 +1318,10 @@ mod win_hud {
                         || st.telemetry.bitrate_kbps != telemetry.bitrate_kbps
                         || st.telemetry.local_volume_pct != telemetry.local_volume_pct
                         || st.telemetry.audio_device_label != telemetry.audio_device_label
+                        || st.telemetry.passthrough_active != telemetry.passthrough_active
+                        || st.telemetry.resolution_overridden != telemetry.resolution_overridden
+                        || st.telemetry.stream_width != telemetry.stream_width
+                        || st.telemetry.stream_height != telemetry.stream_height
                     {
                         layout_changed = true;
                     }
@@ -1240,9 +1406,14 @@ mod win_hud {
                             st.drag_offset_x,
                         )
                     } else if st.shortcuts_open {
+                        let drawer_h = if st.hotkey_conflict_summary.is_some() {
+                            BAR_WITH_SHORTCUTS_CONFLICT_H
+                        } else {
+                            BAR_WITH_SHORTCUTS_H
+                        };
                         (
                             dp(sc, BAR_W),
-                            dp(sc, BAR_WITH_SHORTCUTS_H),
+                            dp(sc, drawer_h),
                             if st.telemetry.is_fullscreen { dp(sc, 6) } else { dp(sc, 10) },
                             margin,
                             st.drag_offset_x,
@@ -1598,7 +1769,22 @@ mod win_hud {
             let gap = 16;
             let audio_group = 64 + 6 + 88 + 6 + 64 + 6 + 260; // 494
             assert_eq!(pad_x + mon_group + gap + audio_group + pad_x, BAR_W);
-            assert_eq!(BAR_WITH_SHORTCUTS_H, 166);
+            assert_eq!(BAR_WITH_SHORTCUTS_H, 198);
+            assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 222);
+        }
+
+        #[test]
+        fn drawer_row3_resolution_and_passthrough_geometry_fits_bar_width() {
+            let pad_x = 12;
+            let res_widths = [84, 96, 72, 84, 76, 76];
+            let gap = 6;
+            let res_group: i32 = res_widths.iter().sum::<i32>() + gap * (res_widths.len() as i32 - 1);
+            assert_eq!(res_group, 518);
+            let group_gap = 16;
+            let passthrough_w = 258;
+            assert_eq!(pad_x + res_group + group_gap + passthrough_w + pad_x, BAR_W);
+            assert_eq!(BAR_WITH_SHORTCUTS_H, 198);
+            assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 222);
         }
     }
 }

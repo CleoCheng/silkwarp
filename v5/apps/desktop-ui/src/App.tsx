@@ -32,10 +32,12 @@ import {
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
+import { HotkeyConflictBanner, HotkeyConflictPanel } from './components/HotkeyConflictPanel';
 import { ActiveSessionTarget, SessionOverlay } from './components/SessionOverlay';
 import {
   AudioOutputDevice,
   checkAppUpdate,
+  checkHotkeyConflicts,
   checkVirtualDisplayDriver,
   ControlPlaneDevice,
   deleteControlPlaneDevice,
@@ -43,6 +45,7 @@ import {
   fetchControlPlaneDevices,
   getHostServiceStatus,
   getRuntimeInfo,
+  HotkeyConflictReport,
   installHostService,
   installOrGuideVirtualDisplayDriver,
   isTauriRuntime,
@@ -204,7 +207,50 @@ export default function App() {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState('');
 
+  // Local viewer hotkey conflict detection state
+  const [hotkeyReport, setHotkeyReport] = useState<HotkeyConflictReport | null>(null);
+  const [hotkeyChecking, setHotkeyChecking] = useState(false);
+  const [hotkeyError, setHotkeyError] = useState('');
+  const [hotkeyBannerDismissed, setHotkeyBannerDismissed] = useState(false);
+  const hotkeyAutoCheckedRef = useRef(false);
+  const hotkeyCheckSeqRef = useRef(0);
+  const scrollToHotkeysPendingRef = useRef(false);
+
   const loggedIn = Boolean(runtime?.session?.token);
+  const inConsole = loggedIn || guestMode;
+
+  const runHotkeyConflictCheck = useCallback(async (isManual = false) => {
+    const seq = ++hotkeyCheckSeqRef.current;
+    setHotkeyChecking(true);
+    setHotkeyError('');
+    try {
+      const report = await checkHotkeyConflicts();
+      if (seq !== hotkeyCheckSeqRef.current) return;
+      setHotkeyReport(report);
+      if (isManual && report.conflictCount > 0) {
+        setHotkeyBannerDismissed(false);
+      }
+    } catch (err) {
+      if (seq !== hotkeyCheckSeqRef.current) return;
+      setHotkeyError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === hotkeyCheckSeqRef.current) {
+        setHotkeyChecking(false);
+      }
+    }
+  }, []);
+
+  const jumpToHotkeySettings = useCallback(() => {
+    if (tab === 'host') {
+      document.getElementById('sw-hotkey-conflict-card')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    } else {
+      scrollToHotkeysPendingRef.current = true;
+      setTab('host');
+    }
+  }, [tab]);
 
   const refreshDevices = useCallback(async () => {
     if (!runtime?.session?.token) return;
@@ -667,6 +713,31 @@ export default function App() {
       refreshHostServiceStatus(false);
     }
   }, [tab, runtime?.os, refreshVirtualDisplayStatus, refreshHostServiceStatus]);
+
+  // Silently check local viewer hotkey conflicts once upon entering the console
+  useEffect(() => {
+    if (!inConsole) {
+      hotkeyAutoCheckedRef.current = false;
+      setHotkeyBannerDismissed(false);
+      return;
+    }
+    if (hotkeyAutoCheckedRef.current) return;
+    hotkeyAutoCheckedRef.current = true;
+    runHotkeyConflictCheck(false);
+  }, [inConsole, runHotkeyConflictCheck]);
+
+  // Smoothly scroll to the hotkey conflict card after jumping from the console warning banner
+  useEffect(() => {
+    if (tab !== 'host' || !scrollToHotkeysPendingRef.current) return;
+    scrollToHotkeysPendingRef.current = false;
+    const timer = window.setTimeout(() => {
+      document.getElementById('sw-hotkey-conflict-card')?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'start',
+      });
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [tab]);
 
   // Periodically check custom domestic update mirror every 5 minutes for fast zero-intervention auto-update
   useEffect(() => {
@@ -1303,7 +1374,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.20'}
+                v{runtime?.appVersion || '5.0.0-beta.21'}
               </span>
               <button
                 type="button"
@@ -1392,7 +1463,15 @@ export default function App() {
               onClick={() => setTab('host')}
             >
               <Server size={16} />
-              本机受控与公网
+              <span>本机受控与公网</span>
+              {hotkeyReport && hotkeyReport.conflictCount > 0 && (
+                <span
+                  className="sw-nav-badge warn"
+                  title={`检测到 ${hotkeyReport.conflictCount} 个远控快捷键冲突`}
+                >
+                  {hotkeyReport.conflictCount}
+                </span>
+              )}
             </button>
           </nav>
         </div>
@@ -1429,7 +1508,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.20'}
+                v{runtime?.appVersion || '5.0.0-beta.21'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1689,18 +1768,26 @@ export default function App() {
               <span className="sw-tip-item">
                 <Download size={13} color="#38bdf8" />
                 <kbd className="sw-kbd">Ctrl+Alt+Shift+V</kbd>
-                或悬浮条拉取远端剪贴板文件至下载目录
+                或悬浮条拉取远端剪贴板文件
               </span>
               <span className="sw-tip-item">
                 <Monitor size={13} color="#38bdf8" />
-                <kbd className="sw-kbd">Ctrl+Alt+F1..F4</kbd>
-                直切多屏（<kbd className="sw-kbd">F9</kbd>轮切）
+                <kbd className="sw-kbd">Ctrl+Alt+S / F1..F4</kbd>
+                切屏 · <kbd className="sw-kbd">Ctrl+Alt+R</kbd> 切分辨率
               </span>
               <span className="sw-tip-item">
                 <Zap size={13} color="#38bdf8" />
-                弱网自动 ARS 保流畅 · 会话内 HUD 可实时调音量与热切音频设备
+                <kbd className="sw-kbd">Ctrl+Alt+P</kbd> 全键透传 · 裸 <kbd className="sw-kbd">F5–F9</kbd> 默认透传远端
               </span>
             </div>
+
+            {hotkeyReport && hotkeyReport.conflictCount > 0 && !hotkeyBannerDismissed && (
+              <HotkeyConflictBanner
+                report={hotkeyReport}
+                onViewDetails={jumpToHotkeySettings}
+                onDismiss={() => setHotkeyBannerDismissed(true)}
+              />
+            )}
 
             {bannerMsg && (
               <div
@@ -2406,6 +2493,14 @@ export default function App() {
                 </div>
               </div>
             </section>
+
+            <HotkeyConflictPanel
+              report={hotkeyReport}
+              checking={hotkeyChecking}
+              error={hotkeyError}
+              isDesktopTauri={isTauriRuntime()}
+              onRecheck={() => runHotkeyConflictCheck(true)}
+            />
           </>
         )}
       </main>

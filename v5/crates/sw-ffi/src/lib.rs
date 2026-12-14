@@ -196,12 +196,9 @@ fn start_session_pump(
         // Request an immediate IDR + active cursor bitmap upon connection (mirrors sw-client).
         {
             let init_rc = ControlReconfig {
-                target_bitrate_kbps: 0,
-                target_fps: 0,
                 force_keyframe: true,
                 request_cursor_shape: true,
-                monitor_index: 0xFF,
-                host_mute_mode: 0,
+                ..ControlReconfig::default()
             };
             let mut init_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
             init_rc.encode(&mut init_buf);
@@ -282,12 +279,8 @@ fn start_session_pump(
             {
                 last_pli = Some(Instant::now());
                 let rc = ControlReconfig {
-                    target_bitrate_kbps: 0,
-                    target_fps: 0,
                     force_keyframe: true,
-                    request_cursor_shape: false,
-                    monitor_index: 0xFF,
-                    host_mute_mode: 0,
+                    ..ControlReconfig::default()
                 };
                 let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                 rc.encode(&mut pli_buf);
@@ -437,12 +430,8 @@ fn start_session_pump(
                 if last_pli.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
                     last_pli = Some(Instant::now());
                     let rc = ControlReconfig {
-                        target_bitrate_kbps: 0,
-                        target_fps: 0,
                         force_keyframe: true,
-                        request_cursor_shape: false,
-                        monitor_index: 0xFF,
-                        host_mute_mode: 0,
+                        ..ControlReconfig::default()
                     };
                     let mut pli_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
                     rc.encode(&mut pli_buf);
@@ -719,14 +708,11 @@ pub extern "C" fn sw_client_set_bitrate_live(
     bitrate_kbps: u32,
     force_keyframe: bool,
 ) -> i32 {
-    let mut buf = Vec::with_capacity(12);
+    let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
     ControlReconfig {
         target_bitrate_kbps: bitrate_kbps,
-        target_fps: 0,
         force_keyframe,
-        request_cursor_shape: false,
-        monitor_index: 0xFF,
-        host_mute_mode: 0,
+        ..ControlReconfig::default()
     }
     .encode(&mut buf);
     send_cmd(handle, PacketKind::ControlReconfig, buf)
@@ -734,14 +720,11 @@ pub extern "C" fn sw_client_set_bitrate_live(
 
 #[no_mangle]
 pub extern "C" fn sw_client_switch_monitor(handle: *mut SwClientHandle, monitor_index: u8) -> i32 {
-    let mut buf = Vec::with_capacity(12);
+    let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
     ControlReconfig {
-        target_bitrate_kbps: 0,
-        target_fps: 0,
         force_keyframe: true,
-        request_cursor_shape: false,
         monitor_index,
-        host_mute_mode: 0,
+        ..ControlReconfig::default()
     }
     .encode(&mut buf);
     send_cmd(handle, PacketKind::ControlReconfig, buf)
@@ -749,14 +732,10 @@ pub extern "C" fn sw_client_switch_monitor(handle: *mut SwClientHandle, monitor_
 
 #[no_mangle]
 pub extern "C" fn sw_client_set_host_mute(handle: *mut SwClientHandle, muted: bool) -> i32 {
-    let mut buf = Vec::with_capacity(12);
+    let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
     ControlReconfig {
-        target_bitrate_kbps: 0,
-        target_fps: 0,
-        force_keyframe: false,
-        request_cursor_shape: false,
-        monitor_index: 0xFF,
         host_mute_mode: if muted { 2 } else { 1 },
+        ..ControlReconfig::default()
     }
     .encode(&mut buf);
     send_cmd(handle, PacketKind::ControlReconfig, buf)

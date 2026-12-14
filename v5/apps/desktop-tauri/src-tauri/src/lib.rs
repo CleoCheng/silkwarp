@@ -650,11 +650,46 @@ fn ensure_host_running_default(state: &NativeAppState) {
     ensure_user_host_running_default(state);
 }
 
+const USER_HOST_STOP_GRACE_MS: u64 = 1_500;
+
+/// Constructs the per-PID same-session Win32 named stop event watched by user-mode `sw-host.exe`.
+fn user_host_stop_event_name(pid: u32) -> String {
+    format!("Local\\SilkWarpV5UserHostStop_{pid}")
+}
+
+/// Requests graceful shutdown of a managed user-mode `sw-host.exe` child via its per-PID named
+/// Win32 stop event (`Local\SilkWarpV5UserHostStop_<pid>`), giving it up to 1500ms to restore
+/// display resolution, host mute, and SudoVDA virtual display cleanly before falling back to `kill()`.
+fn stop_host_child_gracefully(child: &mut Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let pid = child.id();
+        if win_native::signal_user_host_stop_event(pid) {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(USER_HOST_STOP_GRACE_MS);
+            while std::time::Instant::now() < deadline {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn stop_managed_host(state: &NativeAppState) {
-    let mut guard = state.host_child.lock().unwrap();
-    if let Some(mut child) = guard.take() {
-        let _ = child.kill();
-        let _ = child.wait();
+    let child = {
+        let mut guard = state.host_child.lock().unwrap();
+        guard.take()
+    };
+    if let Some(mut child) = child {
+        stop_host_child_gracefully(&mut child);
     }
 }
 
@@ -978,6 +1013,7 @@ mod win_native {
     const SW_SHOWNORMAL: i32 = 1;
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
 
     #[repr(C)]
     struct TokenElevation {
@@ -1035,6 +1071,15 @@ mod win_native {
         fn GetLastError() -> u32;
         fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
+        fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
+        fn SetEvent(h_event: isize) -> i32;
+        #[cfg(test)]
+        fn CreateEventW(
+            lp_event_attributes: *const core::ffi::c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> isize;
     }
 
     #[link(name = "advapi32")]
@@ -1453,6 +1498,36 @@ mod win_native {
             return Err("无法读取管理员操作退出码".to_string());
         }
         Ok(exit_code)
+    }
+
+    /// Signals a running user-mode `sw-host.exe` to perform graceful shutdown via its
+    /// same-session Win32 named event `Local\SilkWarpV5UserHostStop_<pid>`.
+    pub(super) fn signal_user_host_stop_event(pid: u32) -> bool {
+        let name = user_host_stop_event_name(pid);
+        let wide = to_wide_null(&name);
+        let raw = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr()) };
+        let Some(guard) = WinHandleGuard::new(raw) else {
+            return false;
+        };
+        unsafe { SetEvent(guard.raw()) != 0 }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_signal_wakes_created_event(pid: u32) -> bool {
+        let name = user_host_stop_event_name(pid);
+        let wide = to_wide_null(&name);
+        let raw = unsafe { CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr()) };
+        let Some(guard) = WinHandleGuard::new(raw) else {
+            return false;
+        };
+        // Initially unsignaled
+        if unsafe { WaitForSingleObject(guard.raw(), 0) } != WAIT_TIMEOUT {
+            return false;
+        }
+        if !signal_user_host_stop_event(pid) {
+            return false;
+        }
+        unsafe { WaitForSingleObject(guard.raw(), 500) == WAIT_OBJECT_0 }
     }
 
     pub(super) fn find_local_sudovda_inf() -> Option<String> {
@@ -2865,15 +2940,18 @@ async fn v5_start_host(
 
 #[tauri::command]
 async fn v5_stop_host(state: State<'_, NativeAppState>) -> Result<String, String> {
-    let had_user_child = {
+    let user_child = {
         let mut guard = state.host_child.lock().unwrap();
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-            true
-        } else {
-            false
-        }
+        guard.take()
+    };
+    let had_user_child = if let Some(mut child) = user_child {
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            stop_host_child_gracefully(&mut child);
+        })
+        .await;
+        true
+    } else {
+        false
     };
     let svc_running = tauri::async_runtime::spawn_blocking(|| query_host_service_status_sync().running)
         .await
@@ -2885,6 +2963,132 @@ async fn v5_stop_host(state: State<'_, NativeAppState>) -> Result<String, String
         );
     }
     Ok("受控内核已停止".to_string())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyConflictItemDto {
+    pub id: String,
+    pub combo: String,
+    pub action: String,
+    pub category: String,
+    pub conflicted: bool,
+    pub suggestion: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HotkeyConflictReportDto {
+    /// Unix epoch milliseconds (UTC).
+    pub checked_at: u64,
+    pub total_count: usize,
+    pub conflict_count: usize,
+    pub items: Vec<HotkeyConflictItemDto>,
+}
+
+fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
+    #[cfg(windows)]
+    {
+        let rep = sw_render_win::hotkeys::empty_hotkey_conflict_report();
+        HotkeyConflictReportDto {
+            checked_at: rep.checked_at,
+            total_count: rep.total_count,
+            conflict_count: rep.conflict_count,
+            items: rep
+                .items
+                .into_iter()
+                .map(|i| HotkeyConflictItemDto {
+                    id: i.id,
+                    combo: i.combo,
+                    action: i.action,
+                    category: i.category,
+                    conflicted: i.conflicted,
+                    suggestion: i.suggestion,
+                })
+                .collect(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let checked_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        const FALLBACK_HOTKEYS: &[(&str, &str, &str, &str)] = &[
+            ("toggle_fullscreen_alt_enter", "Alt+Enter", "切换无边框全屏", "view"),
+            ("toggle_fullscreen", "Ctrl+Alt+F", "切换无边框全屏", "view"),
+            ("toggle_hud", "Ctrl+Alt+T", "展开/收起顶部悬浮工具条", "view"),
+            ("toggle_passthrough", "Ctrl+Alt+P", "开启/退出全键透传模式", "view"),
+            ("cycle_resolution", "Ctrl+Alt+R", "切换远程屏幕分辨率", "display"),
+            ("switch_next_monitor", "Ctrl+Alt+S", "切换下一块远程显示器", "display"),
+            ("select_monitor_1", "Ctrl+Alt+F1", "直切远程显示器 1", "display"),
+            ("select_monitor_2", "Ctrl+Alt+F2", "直切远程显示器 2", "display"),
+            ("select_monitor_3", "Ctrl+Alt+F3", "直切远程显示器 3", "display"),
+            ("select_monitor_4", "Ctrl+Alt+F4", "直切远程显示器 4", "display"),
+            ("bitrate_5m", "Ctrl+Alt+1", "画质切至 5M 省流", "quality"),
+            ("bitrate_10m", "Ctrl+Alt+2", "画质切至 10M 流畅", "quality"),
+            ("bitrate_20m", "Ctrl+Alt+3", "画质切至 20M 高清", "quality"),
+            ("bitrate_35m", "Ctrl+Alt+4", "画质切至 35M 超清", "quality"),
+            ("toggle_host_mute", "Ctrl+Alt+M", "切换被控端防打扰静音", "audio"),
+            ("remote_show_desktop", "Ctrl+Alt+D", "发送远端显示桌面 (Win+D)", "remote"),
+            ("remote_lock_screen", "Ctrl+Alt+L", "锁定远程电脑", "remote"),
+            ("remote_task_manager", "Ctrl+Alt+End", "打开远端任务管理器", "remote"),
+            ("pull_clipboard_files", "Ctrl+Alt+Shift+V", "拉取远端剪贴板文件/文件夹", "remote"),
+            ("disconnect_session", "Ctrl+Alt+Backspace", "断开当前远控会话", "session"),
+        ];
+        let items: Vec<HotkeyConflictItemDto> = FALLBACK_HOTKEYS
+            .iter()
+            .map(|&(id, combo, action, category)| HotkeyConflictItemDto {
+                id: id.to_string(),
+                combo: combo.to_string(),
+                action: action.to_string(),
+                category: category.to_string(),
+                conflicted: false,
+                suggestion: String::new(),
+            })
+            .collect();
+        HotkeyConflictReportDto {
+            checked_at,
+            total_count: items.len(),
+            conflict_count: 0,
+            items,
+        }
+    }
+}
+
+fn probe_hotkey_conflicts_dto_sync() -> HotkeyConflictReportDto {
+    #[cfg(windows)]
+    {
+        let rep = sw_render_win::hotkeys::probe_hotkey_conflicts();
+        HotkeyConflictReportDto {
+            checked_at: rep.checked_at,
+            total_count: rep.total_count,
+            conflict_count: rep.conflict_count,
+            items: rep
+                .items
+                .into_iter()
+                .map(|i| HotkeyConflictItemDto {
+                    id: i.id,
+                    combo: i.combo,
+                    action: i.action,
+                    category: i.category,
+                    conflicted: i.conflicted,
+                    suggestion: i.suggestion,
+                })
+                .collect(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        empty_hotkey_conflict_report_dto()
+    }
+}
+
+#[tauri::command]
+async fn check_hotkey_conflicts() -> HotkeyConflictReportDto {
+    tauri::async_runtime::spawn_blocking(probe_hotkey_conflicts_dto_sync)
+        .await
+        .unwrap_or_else(|_| empty_hotkey_conflict_report_dto())
 }
 
 #[tauri::command]
@@ -3189,7 +3393,8 @@ pub fn run() {
             v5_download_and_install_update,
             v5_start_host,
             v5_stop_host,
-            v5_launch_viewer
+            v5_launch_viewer,
+            check_hotkey_conflicts
         ])
         .run(tauri::generate_context!())
         .expect("error while running SilkWarp v5 Tauri application");
@@ -3697,5 +3902,83 @@ mod tests {
             !SILENT_UPDATE_PS_SCRIPT.contains("Stop-Service"),
             "isolated ProgramData service binary must not be stopped by user-mode silent updater"
         );
+    }
+
+    #[test]
+    fn check_hotkey_conflicts_ipc_dto_camel_case_and_counts_invariant() {
+        let dto = tauri::async_runtime::block_on(check_hotkey_conflicts());
+        assert_eq!(dto.total_count, 20);
+        assert_eq!(dto.items.len(), dto.total_count);
+        let counted = dto.items.iter().filter(|x| x.conflicted).count();
+        assert_eq!(dto.conflict_count, counted);
+        assert!(dto.checked_at > 0);
+        for item in &dto.items {
+            assert!(!item.id.is_empty());
+            assert!(!item.combo.is_empty());
+            assert!(!item.action.is_empty());
+            assert!(
+                matches!(
+                    item.category.as_str(),
+                    "view" | "display" | "quality" | "audio" | "remote" | "session"
+                ),
+                "unexpected hotkey category: {}",
+                item.category
+            );
+            if item.conflicted {
+                assert!(
+                    !item.suggestion.is_empty(),
+                    "conflicted item {} must include a non-empty suggestion",
+                    item.id
+                );
+            } else {
+                assert!(
+                    item.suggestion.is_empty(),
+                    "non-conflicted item {} must have empty suggestion",
+                    item.id
+                );
+            }
+        }
+
+        // Strict camelCase JSON wire contract check (zero snake_case leakage!)
+        let val = serde_json::to_value(&dto).expect("serialize HotkeyConflictReportDto");
+        let obj = val.as_object().expect("top-level JSON object");
+        assert!(obj.contains_key("checkedAt"));
+        assert!(obj.contains_key("totalCount"));
+        assert!(obj.contains_key("conflictCount"));
+        assert!(obj.contains_key("items"));
+        assert!(!obj.contains_key("checked_at"));
+        assert!(!obj.contains_key("total_count"));
+        assert!(!obj.contains_key("conflict_count"));
+
+        let first = obj["items"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_object())
+            .expect("items[0] JSON object");
+        for key in ["id", "combo", "action", "category", "conflicted", "suggestion"] {
+            assert!(first.contains_key(key), "missing item key: {key}");
+        }
+    }
+
+    #[test]
+    fn user_host_stop_event_name_and_signal_wakes_real_win32_event() {
+        assert_eq!(USER_HOST_STOP_GRACE_MS, 1_500);
+        assert_eq!(
+            user_host_stop_event_name(4242),
+            r"Local\SilkWarpV5UserHostStop_4242"
+        );
+        #[cfg(windows)]
+        {
+            // Use a synthetic high PID that cannot collide with a real sw-host process
+            let synthetic_pid = std::process::id().wrapping_add(0x4000_0000);
+            assert!(
+                !win_native::signal_user_host_stop_event(synthetic_pid.wrapping_add(1)),
+                "signaling a nonexistent stop event must return false cleanly"
+            );
+            assert!(
+                win_native::test_signal_wakes_created_event(synthetic_pid),
+                "signal_user_host_stop_event must wake Local\\SilkWarpV5UserHostStop_<pid> via OpenEventW+SetEvent"
+            );
+        }
     }
 }

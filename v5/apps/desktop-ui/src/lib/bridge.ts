@@ -9,6 +9,25 @@ export interface AudioPrefsParams {
   audioVolume?: number;
 }
 
+export type HotkeyCategory = 'view' | 'display' | 'quality' | 'audio' | 'remote' | 'session';
+
+export interface HotkeyConflictItem {
+  id: string;
+  combo: string;
+  action: string;
+  category: HotkeyCategory;
+  conflicted: boolean;
+  suggestion: string;
+}
+
+export interface HotkeyConflictReport {
+  /** Unix 时间戳（毫秒），前端可用 new Date(checkedAt).toLocaleTimeString() 格式化 */
+  checkedAt: number;
+  totalCount: number;
+  conflictCount: number;
+  items: HotkeyConflictItem[];
+}
+
 export interface PersistedSession {
   apiUrl: string;
   token: string;
@@ -200,6 +219,50 @@ const MOCK_WEB_AUDIO_DEVICES: AudioOutputDevice[] = [
   },
 ];
 
+const WEB_PREVIEW_HOTKEYS: ReadonlyArray<Omit<HotkeyConflictItem, 'conflicted' | 'suggestion'>> = [
+  { id: 'toggle_fullscreen_alt_enter', combo: 'Alt+Enter', action: '切换无边框全屏', category: 'view' },
+  { id: 'toggle_fullscreen', combo: 'Ctrl+Alt+F', action: '切换无边框全屏', category: 'view' },
+  { id: 'toggle_hud', combo: 'Ctrl+Alt+T', action: '展开/收起顶部悬浮工具条', category: 'view' },
+  { id: 'toggle_passthrough', combo: 'Ctrl+Alt+P', action: '开启/退出全键透传模式', category: 'view' },
+  { id: 'cycle_resolution', combo: 'Ctrl+Alt+R', action: '切换远程屏幕分辨率', category: 'display' },
+  { id: 'switch_next_monitor', combo: 'Ctrl+Alt+S', action: '切换下一块远程显示器', category: 'display' },
+  { id: 'select_monitor_1', combo: 'Ctrl+Alt+F1', action: '直切远程显示器 1', category: 'display' },
+  { id: 'select_monitor_2', combo: 'Ctrl+Alt+F2', action: '直切远程显示器 2', category: 'display' },
+  { id: 'select_monitor_3', combo: 'Ctrl+Alt+F3', action: '直切远程显示器 3', category: 'display' },
+  { id: 'select_monitor_4', combo: 'Ctrl+Alt+F4', action: '直切远程显示器 4', category: 'display' },
+  { id: 'bitrate_5m', combo: 'Ctrl+Alt+1', action: '画质切至 5M 省流', category: 'quality' },
+  { id: 'bitrate_10m', combo: 'Ctrl+Alt+2', action: '画质切至 10M 流畅', category: 'quality' },
+  { id: 'bitrate_20m', combo: 'Ctrl+Alt+3', action: '画质切至 20M 高清', category: 'quality' },
+  { id: 'bitrate_35m', combo: 'Ctrl+Alt+4', action: '画质切至 35M 超清', category: 'quality' },
+  { id: 'toggle_host_mute', combo: 'Ctrl+Alt+M', action: '切换被控端防打扰静音', category: 'audio' },
+  { id: 'remote_show_desktop', combo: 'Ctrl+Alt+D', action: '发送远端显示桌面 (Win+D)', category: 'remote' },
+  { id: 'remote_lock_screen', combo: 'Ctrl+Alt+L', action: '锁定远程电脑', category: 'remote' },
+  { id: 'remote_task_manager', combo: 'Ctrl+Alt+End', action: '打开远端任务管理器', category: 'remote' },
+  { id: 'pull_clipboard_files', combo: 'Ctrl+Alt+Shift+V', action: '拉取远端剪贴板文件/文件夹', category: 'remote' },
+  { id: 'disconnect_session', combo: 'Ctrl+Alt+Backspace', action: '断开当前远控会话', category: 'session' },
+];
+
+function buildWebPreviewHotkeyReport(): HotkeyConflictReport {
+  const items: HotkeyConflictItem[] = WEB_PREVIEW_HOTKEYS.map((item) => ({
+    ...item,
+    conflicted: false,
+    suggestion: '',
+  }));
+  return {
+    checkedAt: Date.now(),
+    totalCount: items.length,
+    conflictCount: 0,
+    items,
+  };
+}
+
+export async function checkHotkeyConflicts(): Promise<HotkeyConflictReport> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<HotkeyConflictReport>('check_hotkey_conflicts');
+  }
+  return buildWebPreviewHotkeyReport();
+}
+
 function clampAudioVolume(value: number): number {
   if (!Number.isFinite(value)) return 100;
   return Math.max(0, Math.min(150, Math.round(value)));
@@ -269,7 +332,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.20',
+    appVersion: '5.0.0-beta.21',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -644,8 +707,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.20',
-    latestVersion: '5.0.0-beta.20',
+    currentVersion: '5.0.0-beta.21',
+    latestVersion: '5.0.0-beta.21',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

@@ -293,6 +293,17 @@ impl VideoShardHeader {
     }
 }
 
+/// Parsed remote display resolution instruction carried inside [`ControlReconfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionRequest {
+    /// Leave remote display resolution unchanged (`(0, 0)` or any invalid/out-of-range value).
+    Unchanged,
+    /// Restore the remote host's pre-session original display resolution (`(0xFFFF, 0xFFFF)`).
+    RestoreOriginal,
+    /// Switch the remote host's active display to `width x height` (`640..=7680` x `480..=4320`).
+    Set { width: u16, height: u16 },
+}
+
 /// Live no-restart stream reconfiguration message (Client -> Host).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlReconfig {
@@ -308,10 +319,54 @@ pub struct ControlReconfig {
     pub monitor_index: u8,
     /// Audio mute control (`0` = unchanged, `1` = unmute stream, `2` = mute host speakers).
     pub host_mute_mode: u8,
+    /// Optional target remote display width (`0` = unchanged, `0xFFFF` = restore original).
+    pub target_width: u16,
+    /// Optional target remote display height (`0` = unchanged, `0xFFFF` = restore original).
+    pub target_height: u16,
+}
+
+impl Default for ControlReconfig {
+    fn default() -> Self {
+        Self {
+            target_bitrate_kbps: 0,
+            target_fps: 0,
+            force_keyframe: false,
+            request_cursor_shape: false,
+            monitor_index: 0xFF,
+            host_mute_mode: 0,
+            target_width: 0,
+            target_height: 0,
+        }
+    }
 }
 
 impl ControlReconfig {
-    pub const ENCODED_LEN: usize = 10;
+    pub const BASE_ENCODED_LEN: usize = 10;
+    pub const ENCODED_LEN: usize = 14;
+    pub const RESOLUTION_UNCHANGED: (u16, u16) = (0, 0);
+    pub const RESOLUTION_RESTORE_ORIGINAL: (u16, u16) = (u16::MAX, u16::MAX);
+    pub const MIN_TARGET_WIDTH: u16 = 640;
+    pub const MIN_TARGET_HEIGHT: u16 = 480;
+    pub const MAX_TARGET_WIDTH: u16 = 7680;
+    pub const MAX_TARGET_HEIGHT: u16 = 4320;
+
+    pub fn resolution_request(&self) -> ResolutionRequest {
+        match (self.target_width, self.target_height) {
+            (0, 0) => ResolutionRequest::Unchanged,
+            (u16::MAX, u16::MAX) => ResolutionRequest::RestoreOriginal,
+            (w, h)
+                if (Self::MIN_TARGET_WIDTH..=Self::MAX_TARGET_WIDTH).contains(&w)
+                    && (Self::MIN_TARGET_HEIGHT..=Self::MAX_TARGET_HEIGHT).contains(&h) =>
+            {
+                ResolutionRequest::Set {
+                    width: w,
+                    height: h,
+                }
+            }
+            // Safely ignore half-zero (e.g. (1920, 0)) or out-of-range dimensions.
+            _ => ResolutionRequest::Unchanged,
+        }
+    }
 
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
@@ -320,12 +375,22 @@ impl ControlReconfig {
         out.push(u8::from(self.request_cursor_shape));
         out.push(self.monitor_index);
         out.push(self.host_mute_mode);
+        out.extend_from_slice(&self.target_width.to_le_bytes());
+        out.extend_from_slice(&self.target_height.to_le_bytes());
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
         if buf.len() < 8 {
             return Err(ProtoError::TooShort(buf.len()));
         }
+        let (target_width, target_height) = if buf.len() >= Self::ENCODED_LEN {
+            (
+                u16::from_le_bytes([buf[10], buf[11]]),
+                u16::from_le_bytes([buf[12], buf[13]]),
+            )
+        } else {
+            Self::RESOLUTION_UNCHANGED
+        };
         Ok(Self {
             target_bitrate_kbps: u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]),
             target_fps: u16::from_le_bytes([buf[4], buf[5]]),
@@ -333,6 +398,8 @@ impl ControlReconfig {
             request_cursor_shape: buf[7] != 0,
             monitor_index: buf.get(8).copied().unwrap_or(0xFF),
             host_mute_mode: buf.get(9).copied().unwrap_or(0),
+            target_width,
+            target_height,
         })
     }
 }
@@ -774,9 +841,12 @@ mod tests {
             request_cursor_shape: false,
             monitor_index: 1,
             host_mute_mode: 2,
+            target_width: 1920,
+            target_height: 1080,
         };
         buf.clear();
         rc.encode(&mut buf);
+        assert_eq!(buf.len(), ControlReconfig::ENCODED_LEN);
         assert_eq!(ControlReconfig::decode(&buf).unwrap(), rc);
 
         let dl = DisplayListPacket {
@@ -873,5 +943,125 @@ mod tests {
         assert_eq!(RemoteSystemAction::PullClipboardFiles as u8, 9);
         assert!(RemoteSystemAction::from_u8(0).is_err());
         assert!(RemoteSystemAction::from_u8(10).is_err());
+    }
+
+    #[test]
+    fn control_reconfig_14b_round_trip_and_legacy_10b_8b_compat() {
+        // 1. 14-byte round-trip with valid resolution
+        let set_rc = ControlReconfig {
+            target_bitrate_kbps: 20_000,
+            target_fps: 60,
+            force_keyframe: true,
+            request_cursor_shape: false,
+            monitor_index: 0xFF,
+            host_mute_mode: 0,
+            target_width: 1920,
+            target_height: 1080,
+        };
+        let mut buf = Vec::new();
+        set_rc.encode(&mut buf);
+        assert_eq!(buf.len(), ControlReconfig::ENCODED_LEN);
+        assert_eq!(ControlReconfig::BASE_ENCODED_LEN, 10);
+        let decoded = ControlReconfig::decode(&buf).unwrap();
+        assert_eq!(decoded, set_rc);
+        assert_eq!(
+            decoded.resolution_request(),
+            ResolutionRequest::Set {
+                width: 1920,
+                height: 1080
+            }
+        );
+
+        // 2. RestoreOriginal sentinel (0xFFFF, 0xFFFF)
+        let restore_rc = ControlReconfig {
+            target_width: u16::MAX,
+            target_height: u16::MAX,
+            ..ControlReconfig::default()
+        };
+        buf.clear();
+        restore_rc.encode(&mut buf);
+        assert_eq!(buf.len(), 14);
+        assert_eq!(
+            ControlReconfig::decode(&buf).unwrap().resolution_request(),
+            ResolutionRequest::RestoreOriginal
+        );
+
+        // 3. Default (0, 0) -> Unchanged
+        let def_rc = ControlReconfig::default();
+        assert_eq!(def_rc.monitor_index, 0xFF);
+        assert_eq!(def_rc.resolution_request(), ResolutionRequest::Unchanged);
+
+        // 4. Legacy 10-byte packet (beta.1..beta.20) decodes cleanly with (0, 0)
+        buf.clear();
+        set_rc.encode(&mut buf);
+        let legacy_10b = ControlReconfig::decode(&buf[..10]).unwrap();
+        assert_eq!(legacy_10b.target_bitrate_kbps, 20_000);
+        assert_eq!(legacy_10b.target_fps, 60);
+        assert!(legacy_10b.force_keyframe);
+        assert_eq!(legacy_10b.monitor_index, 0xFF);
+        assert_eq!(legacy_10b.target_width, 0);
+        assert_eq!(legacy_10b.target_height, 0);
+        assert_eq!(legacy_10b.resolution_request(), ResolutionRequest::Unchanged);
+
+        // 5. Legacy 8-byte packet & truncated 12-byte packet also default cleanly to (0, 0)
+        let legacy_8b = ControlReconfig::decode(&buf[..8]).unwrap();
+        assert_eq!(legacy_8b.monitor_index, 0xFF);
+        assert_eq!(legacy_8b.host_mute_mode, 0);
+        assert_eq!((legacy_8b.target_width, legacy_8b.target_height), (0, 0));
+
+        let trunc_12b = ControlReconfig::decode(&buf[..12]).unwrap();
+        assert_eq!((trunc_12b.target_width, trunc_12b.target_height), (0, 0));
+        assert_eq!(ControlReconfig::decode(&buf[..7]), Err(ProtoError::TooShort(7)));
+
+        // 6. Half-zero, below-min, above-max, and half-sentinel values are safely ignored
+        for (w, h) in [
+            (1920, 0),
+            (0, 1080),
+            (320, 240),
+            (639, 480),
+            (640, 479),
+            (9999, 5000),
+            (7681, 4320),
+            (7680, 4321),
+            (u16::MAX, 1080),
+            (1920, u16::MAX),
+        ] {
+            let bad = ControlReconfig {
+                target_width: w,
+                target_height: h,
+                ..ControlReconfig::default()
+            };
+            assert_eq!(
+                bad.resolution_request(),
+                ResolutionRequest::Unchanged,
+                "invalid resolution ({w}, {h}) must map to Unchanged"
+            );
+        }
+
+        // Exact inclusive bounds accepted
+        let min_ok = ControlReconfig {
+            target_width: 640,
+            target_height: 480,
+            ..ControlReconfig::default()
+        };
+        assert_eq!(
+            min_ok.resolution_request(),
+            ResolutionRequest::Set {
+                width: 640,
+                height: 480
+            }
+        );
+        let max_ok = ControlReconfig {
+            target_width: 7680,
+            target_height: 4320,
+            ..ControlReconfig::default()
+        };
+        assert_eq!(
+            max_ok.resolution_request(),
+            ResolutionRequest::Set {
+                width: 7680,
+                height: 4320
+            }
+        );
     }
 }

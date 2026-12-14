@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sw_audio_win::{get_host_master_mute, set_host_master_mute, WasapiLoopbackCapture};
-use sw_capture_win::DxgiCapture;
+use sw_capture_win::{DxgiCapture, ResolutionSwitchOutcome};
 use sw_codec_win::MfHardwareEncoder;
 use sw_proto::{
     abr::{AbrConfig, AbrController, CongestionState, ResolutionScale},
@@ -29,16 +29,43 @@ use sw_proto::{
     frame_flags,
     relay::{hash_auth_secret, hash_host_id, RelayMessage},
     ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket, FeedbackReport,
-    InputEvent, NackPacket, PacketKind, RemoteSystemAction, TouchEvent, TouchPhase, VideoCodec,
+    InputEvent, NackPacket, PacketKind, RemoteSystemAction, ResolutionRequest, TouchEvent,
+    TouchPhase, VideoCodec,
 };
 use sw_transport::{
     accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync,
     complete_pending_host_handshake, now_us, resolve_ipv4_endpoints, EncryptedUdpSession,
     HostRecvEvent, HostRelayConfig, PendingHostHandshake,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 const ARS_SWITCH_COOLDOWN: Duration = Duration::from_secs(6);
+const MAX_CONCURRENT_NACK_TASKS: usize = 2;
+const HOST_RX_IDLE_TIMEOUT: Duration = Duration::from_secs(12);
+const HOST_ACTIVE_RELAY_KEEPALIVE: Duration = Duration::from_secs(8);
+
+/// Spawns selective NACK shard retransmission onto a detached Tokio task bounded by `Semaphore(2)`
+/// using non-blocking `try_acquire_owned()`, guaranteeing `rx_task` NEVER suffers head-of-line
+/// blocking on `Ping`/`Pong`, `InputEvent`, `ControlReconfig`, or `NewHandshake`!
+fn spawn_nack_retransmit(
+    session: Arc<EncryptedUdpSession>,
+    sem: &Arc<Semaphore>,
+    nack: NackPacket,
+) -> bool {
+    let Ok(permit) = sem.clone().try_acquire_owned() else {
+        tracing::debug!(
+            frame_id = nack.frame_id,
+            missing = nack.missing_shards.len(),
+            "NACK retransmit concurrency cap (2) reached; shedding excess NACK"
+        );
+        return false;
+    };
+    tokio::spawn(async move {
+        let _permit = permit;
+        let _ = session.retransmit_nack(&nack).await;
+    });
+    true
+}
 
 #[derive(Parser, Debug)]
 #[command(name = "sw-host", about = "SilkWarp v5 Native Hardware Streaming Host")]
@@ -664,6 +691,96 @@ fn needs_topology_encoder_rebuild(
     live_w != width || live_h != height || live_gen != encoder_dev_gen
 }
 
+/// Synchronizes encoder topology tracking after creating an encoder directly on the live capture
+/// device (e.g. GPU-scale fallback after an unsupported OS resolution switch), preventing the next
+/// loop iteration's topology guard from immediately wiping out `manual_gpu_scale_override`.
+fn sync_encoder_topology_tracking(
+    encoder_dev_gen: &mut u64,
+    last_backend_name: &mut &'static str,
+    live_gen: u64,
+    live_backend: &'static str,
+) {
+    *encoder_dev_gen = live_gen;
+    *last_backend_name = live_backend;
+}
+
+/// Resolves the target encode dimensions when rebuilding the hardware encoder after consecutive
+/// encode errors, preferring an active manual GPU-scale override over ABR/ARS scaling.
+fn resolve_recovery_encode_dims(
+    manual_gpu_scale_override: Option<(u32, u32)>,
+    active_ars_scale: ResolutionScale,
+    width: u32,
+    height: u32,
+) -> (u32, u32) {
+    manual_gpu_scale_override
+        .unwrap_or_else(|| active_ars_scale.scale_dimensions(width, height))
+}
+
+/// Constructs the per-PID same-session Win32 named stop event used by `desktop-tauri` to request
+/// graceful shutdown of user-mode `sw-host.exe` (restoring display resolution/mute/virtual display).
+fn user_host_stop_event_name(pid: u32) -> String {
+    format!("Local\\SilkWarpV5UserHostStop_{pid}")
+}
+
+#[cfg(windows)]
+struct OwnedWinHandle(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for OwnedWinHandle {}
+
+#[cfg(windows)]
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Creates a same-session Win32 named event (`CreateEventW`) synchronously before spawning a
+/// lightweight waiter thread so there is zero race window for callers signaling `OpenEventW` + `SetEvent`.
+#[cfg(windows)]
+fn spawn_user_host_stop_listener_for_name(
+    event_name: &str,
+    stop_flag: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    let wide: Vec<u16> = event_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let handle = match unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) } {
+        Ok(h) if !h.is_invalid() => OwnedWinHandle(h),
+        Ok(_) => return None,
+        Err(err) => {
+            tracing::warn!(%err, event = event_name, "Failed to create user-mode sw-host stop event");
+            return None;
+        }
+    };
+    let name_owned = event_name.to_string();
+    std::thread::Builder::new()
+        .name("sw-user-stop-watch".to_string())
+        .spawn(move || {
+            let guard = handle;
+            unsafe {
+                let _ = WaitForSingleObject(guard.0, INFINITE);
+            }
+            tracing::info!(
+                event = %name_owned,
+                "User-mode stop event signaled; initiating graceful sw-host shutdown"
+            );
+            stop_flag.store(true, Ordering::SeqCst);
+        })
+        .ok()
+}
+
+#[cfg(windows)]
+fn spawn_user_host_stop_listener(stop_flag: Arc<AtomicBool>) {
+    let ev_name = user_host_stop_event_name(std::process::id());
+    let _ = spawn_user_host_stop_listener_for_name(&ev_name, stop_flag);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rebuild_encoder_native_and_sync_displays(
     capture: &DxgiCapture,
@@ -856,6 +973,8 @@ fn main() -> Result<()> {
             );
             return Ok(());
         }
+        #[cfg(windows)]
+        spawn_user_host_stop_listener(worker_stop.clone());
         None
     };
 
@@ -866,6 +985,16 @@ fn main() -> Result<()> {
 }
 
 async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()> {
+    if !args.service_worker {
+        let stop_sig = worker_stop.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                tracing::info!("Ctrl+C received; stopping sw-host cleanly and restoring display/audio state");
+                stop_sig.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
     let codec = match args.codec.to_ascii_lowercase().as_str() {
         "h264" | "avc" => VideoCodec::H264,
         _ => VideoCodec::Hevc,
@@ -924,6 +1053,9 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
     };
     let mut resolved_relays: Vec<SocketAddr> = Vec::new();
     for attempt in 0..5 {
+        if worker_stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         resolved_relays = resolve_ipv4_endpoints(&args.relay).await;
         if !resolved_relays.is_empty() || args.relay.is_empty() {
             break;
@@ -975,6 +1107,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
          resources_active: &mut bool,
          orig_muted: &mut Option<bool>,
          cur_muted: &mut bool| {
+            // Mandatory display resolution restore BEFORE unplugging virtual display or early return!
+            if capture.has_modified_resolution() {
+                capture.restore_display_resolution(false);
+            }
             if !*resources_active {
                 return;
             }
@@ -992,6 +1128,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
     let shared_relay_cfg: Arc<std::sync::RwLock<Option<Arc<HostRelayConfig>>>> =
         Arc::new(std::sync::RwLock::new(relay_cfg.clone().map(Arc::new)));
 
+    let mut idle_restore_retries: u32 = 0;
     loop {
         if worker_stop.load(Ordering::Relaxed) {
             cleanup_session_resources(
@@ -1000,8 +1137,20 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 &mut saved_orig_host_muted,
                 &mut cur_host_muted,
             );
-            tracing::info!("Service stop requested while idle; exiting worker cleanly");
+            tracing::info!("Stop requested while idle; exiting host cleanly");
             break;
+        }
+        // Auto-retry any deferred display resolution restore once back on the Default desktop
+        // (e.g. previous client disconnected while host was locked or on UAC Secure Desktop).
+        if !session_resources_active && capture.has_modified_resolution() {
+            if capture.restore_display_resolution(false) {
+                idle_restore_retries = 0;
+                tracing::info!("Automatically restored deferred host display resolution while idle");
+            } else {
+                idle_restore_retries = idle_restore_retries.saturating_add(1);
+            }
+        } else {
+            idle_restore_retries = 0;
         }
         // Refresh capture dimensions while idle if display topology / UU 超级屏 changed before client dial
         capture.refresh_for_new_session(args.monitor);
@@ -1048,13 +1197,37 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     if worker_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let pending_idle_restore =
+                !session_resources_active && capture.has_modified_resolution();
+            let idle_restore_delay = if idle_restore_retries <= 1 {
+                Duration::from_secs(1)
+            } else {
+                Duration::from_secs(4)
+            };
+            let idle_restore_watch = async move {
+                if !pending_idle_restore {
+                    std::future::pending::<()>().await;
+                }
+                loop {
+                    tokio::time::sleep(idle_restore_delay).await;
+                    let on_default = sw_capture_win::desktop::current_input_desktop_name()
+                        .as_deref()
+                        .is_some_and(|name| !sw_capture_win::desktop::is_secure_desktop_name(name));
+                    if on_default {
+                        break;
+                    }
                 }
             };
             tokio::select! {
                 _ = stop_watch => {
-                    tracing::info!("Service stop requested during accept wait; exiting worker cleanly");
+                    tracing::info!("Stop requested during accept wait; exiting host cleanly");
                     break;
+                }
+                _ = idle_restore_watch => {
+                    continue;
                 }
                 res = accept_fut => match res {
                     Ok(s) => Arc::new(s),
@@ -1071,6 +1244,9 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         // Capture pre-session mute state ONCE when transitioning idle -> active (never overwrite
         // across instant reconnect preemptions, otherwise host stays permanently muted on exit!).
         if !session_resources_active {
+            if capture.has_modified_resolution() {
+                let _ = capture.restore_display_resolution(false);
+            }
             saved_orig_host_muted = get_host_master_mute().ok();
             cur_host_muted = saved_orig_host_muted.unwrap_or(false);
             session_resources_active = true;
@@ -1231,6 +1407,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         let ars_enabled = !args.no_ars;
         let mut active_ars_scale = ResolutionScale::Full;
         let mut last_ars_switch_at: Option<Instant> = None;
+        let mut manual_gpu_scale_override: Option<(u32, u32)> = None;
 
         let shared_rtt_ms = Arc::new(AtomicU32::new(20));
         let shared_video_congested = Arc::new(AtomicBool::new(false));
@@ -1248,12 +1425,13 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         let rx_relay_cfg = shared_relay_cfg.clone();
         let rx_no_input_inject = args.no_input_inject;
         let rx_ft_tx = ft_tx.clone();
+        let nack_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_NACK_TASKS));
         let rx_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
             loop {
                 let relay_snap = rx_relay_cfg.read().ok().and_then(|g| g.clone());
                 match tokio::time::timeout(
-                    Duration::from_secs(10),
+                    HOST_RX_IDLE_TIMEOUT,
                     rx_session.recv_packet_host(&mut buf, relay_snap.as_deref()),
                 )
                 .await
@@ -1264,10 +1442,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     }
                     Ok(Ok(HostRecvEvent::Packet(hdr, body))) => match hdr.kind {
                         PacketKind::Nack => {
-                            // Selective 1-RTT shard retransmission IMMEDIATELY on rx_task (<0.1ms!) so
-                            // lost shards heal before the client ever needs to freeze waiting for a giant IDR!
+                            // Non-blocking Semaphore(2) async NACK dispatch so paced shard retransmits
+                            // NEVER stall Ping/Pong or <0.1ms mouse/keyboard InputEvent injection!
                             if let Ok(nack) = NackPacket::decode(&body) {
-                                let _ = rx_session.retransmit_nack(&nack).await;
+                                let _ = spawn_nack_retransmit(rx_session.clone(), &nack_sem, nack);
                             }
                         }
                         PacketKind::FeedbackReport => {
@@ -1409,7 +1587,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     }
                 }
                 if !active_relay_addrs.is_empty()
-                    && last_relay_keepalive.elapsed() >= Duration::from_secs(15)
+                    && last_relay_keepalive.elapsed() >= HOST_ACTIVE_RELAY_KEEPALIVE
                 {
                     last_relay_keepalive = Instant::now();
                     reg_buf.clear();
@@ -1449,57 +1627,59 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             Ordering::Relaxed,
                         );
                         let mut rebuilt_for_ars = false;
-                        if let Some(desired_scale) = should_trigger_ars_switch(
-                            ars_enabled,
-                            active_ars_scale,
-                            decision.recommended_scale,
-                            elapsed_since_or_ready(last_ars_switch_at),
-                        ) {
-                            let (enc_w, enc_h) = desired_scale.scale_dimensions(width, height);
-                            if (enc_w, enc_h) == encoder.encoded_dimensions() {
-                                active_ars_scale = desired_scale;
-                                last_ars_switch_at = Some(Instant::now());
-                            } else {
-                                // CRITICAL: keep `width`/`height` as capture source size and NEVER
-                                // touch `ACTIVE_MON_*` physical rect so mouse clicks stay pixel-exact!
-                                match MfHardwareEncoder::new_scaled(
-                                    capture.device().clone(),
-                                    capture.context().clone(),
-                                    neg.preferred_codec,
-                                    width,
-                                    height,
-                                    enc_w,
-                                    enc_h,
-                                    u32::from(neg.target_fps.max(1)),
-                                    decision.target_bitrate_kbps.max(800),
-                                ) {
-                                    Ok(rebuilt) => {
-                                        tracing::info!(
-                                            src_w = width,
-                                            src_h = height,
-                                            enc_w,
-                                            enc_h,
-                                            old_scale = active_ars_scale.percent(),
-                                            new_scale = desired_scale.percent(),
-                                            bitrate_kbps = decision.target_bitrate_kbps,
-                                            "ARS dynamic resolution switch applied (zero-copy GPU scale)"
-                                        );
-                                        encoder = rebuilt;
-                                        active_ars_scale = desired_scale;
-                                        last_ars_switch_at = Some(Instant::now());
-                                        consecutive_encode_errors = 0;
-                                        next_force_idr = true;
-                                        last_idr_at = None;
-                                        rebuilt_for_ars = true;
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            %err,
-                                            enc_w,
-                                            enc_h,
-                                            "ARS encoder rebuild failed; keeping current scale"
-                                        );
-                                        last_ars_switch_at = Some(Instant::now());
+                        if manual_gpu_scale_override.is_none() {
+                            if let Some(desired_scale) = should_trigger_ars_switch(
+                                ars_enabled,
+                                active_ars_scale,
+                                decision.recommended_scale,
+                                elapsed_since_or_ready(last_ars_switch_at),
+                            ) {
+                                let (enc_w, enc_h) = desired_scale.scale_dimensions(width, height);
+                                if (enc_w, enc_h) == encoder.encoded_dimensions() {
+                                    active_ars_scale = desired_scale;
+                                    last_ars_switch_at = Some(Instant::now());
+                                } else {
+                                    // CRITICAL: keep `width`/`height` as capture source size and NEVER
+                                    // touch `ACTIVE_MON_*` physical rect so mouse clicks stay pixel-exact!
+                                    match MfHardwareEncoder::new_scaled(
+                                        capture.device().clone(),
+                                        capture.context().clone(),
+                                        neg.preferred_codec,
+                                        width,
+                                        height,
+                                        enc_w,
+                                        enc_h,
+                                        u32::from(neg.target_fps.max(1)),
+                                        decision.target_bitrate_kbps.max(800),
+                                    ) {
+                                        Ok(rebuilt) => {
+                                            tracing::info!(
+                                                src_w = width,
+                                                src_h = height,
+                                                enc_w,
+                                                enc_h,
+                                                old_scale = active_ars_scale.percent(),
+                                                new_scale = desired_scale.percent(),
+                                                bitrate_kbps = decision.target_bitrate_kbps,
+                                                "ARS dynamic resolution switch applied (zero-copy GPU scale)"
+                                            );
+                                            encoder = rebuilt;
+                                            active_ars_scale = desired_scale;
+                                            last_ars_switch_at = Some(Instant::now());
+                                            consecutive_encode_errors = 0;
+                                            next_force_idr = true;
+                                            last_idr_at = None;
+                                            rebuilt_for_ars = true;
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                %err,
+                                                enc_w,
+                                                enc_h,
+                                                "ARS encoder rebuild failed; keeping current scale"
+                                            );
+                                            last_ars_switch_at = Some(Instant::now());
+                                        }
                                     }
                                 }
                             }
@@ -1523,7 +1703,8 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         if rc.target_bitrate_kbps > 0 {
                             let d = abr.set_user_target_bitrate(rc.target_bitrate_kbps);
                             // When user explicitly raises bitrate >= 3500 kbps, bypass 6s cooldown and snap back to Full!
-                            if d.recommended_scale == ResolutionScale::Full
+                            if manual_gpu_scale_override.is_none()
+                                && d.recommended_scale == ResolutionScale::Full
                                 && active_ars_scale != ResolutionScale::Full
                             {
                                 match MfHardwareEncoder::new_scaled(
@@ -1576,6 +1757,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             && rc.monitor_index != active_monitor_idx
                             && capture.switch_monitor(u32::from(rc.monitor_index)).unwrap_or(false)
                         {
+                            manual_gpu_scale_override = None;
                             active_monitor_idx = rc.monitor_index;
                             let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                                 &capture,
@@ -1604,12 +1786,262 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 "Switched active host monitor live"
                             );
                         }
+                        let res_req = rc.resolution_request();
+                        match res_req {
+                            ResolutionRequest::Unchanged => {}
+                            ResolutionRequest::RestoreOriginal => {
+                                manual_gpu_scale_override = None;
+                                let restored_os = capture.restore_display_resolution(true);
+                                if restored_os
+                                    || encoder.encoded_dimensions() != capture.dimensions()
+                                    || capture.device_generation() != encoder_dev_gen
+                                {
+                                    let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
+                                        &capture,
+                                        &session,
+                                        neg.preferred_codec,
+                                        neg.target_fps,
+                                        active_monitor_idx,
+                                        &mut abr,
+                                        &mut encoder,
+                                        &mut width,
+                                        &mut height,
+                                        &mut active_ars_scale,
+                                        &mut last_ars_switch_at,
+                                        &mut encoder_dev_gen,
+                                        &mut last_backend_name,
+                                        &mut consecutive_encode_errors,
+                                        &mut next_force_idr,
+                                        &mut last_idr_at,
+                                        &mut displays,
+                                        "resolution_restore",
+                                    )
+                                    .await;
+                                    tracing::info!(
+                                        restored_os,
+                                        width,
+                                        height,
+                                        rebuilt_ok,
+                                        "Restored original host display resolution"
+                                    );
+                                } else {
+                                    displays = capture.list_displays();
+                                    #[cfg(windows)]
+                                    decorate_displays_with_input_status(&mut displays);
+                                    send_display_list(&session, active_monitor_idx, &displays)
+                                        .await;
+                                    next_force_idr = true;
+                                }
+                            }
+                            ResolutionRequest::Set {
+                                width: tw,
+                                height: th,
+                            } => {
+                                manual_gpu_scale_override = None;
+                                let req_w = u32::from(tw);
+                                let req_h = u32::from(th);
+                                match capture.set_display_resolution(req_w, req_h) {
+                                    ResolutionSwitchOutcome::AppliedOsMode {
+                                        width: mw,
+                                        height: mh,
+                                        refresh_hz,
+                                        tier,
+                                    } => {
+                                        let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
+                                            &capture,
+                                            &session,
+                                            neg.preferred_codec,
+                                            neg.target_fps,
+                                            active_monitor_idx,
+                                            &mut abr,
+                                            &mut encoder,
+                                            &mut width,
+                                            &mut height,
+                                            &mut active_ars_scale,
+                                            &mut last_ars_switch_at,
+                                            &mut encoder_dev_gen,
+                                            &mut last_backend_name,
+                                            &mut consecutive_encode_errors,
+                                            &mut next_force_idr,
+                                            &mut last_idr_at,
+                                            &mut displays,
+                                            "resolution_switch",
+                                        )
+                                        .await;
+                                        if !rebuilt_ok {
+                                            tracing::warn!(
+                                                req_w,
+                                                req_h,
+                                                applied_w = mw,
+                                                applied_h = mh,
+                                                "Hardware encoder rebuild failed after OS resolution switch; rolling back to original display resolution immediately"
+                                            );
+                                            let _ = capture.restore_display_resolution(true);
+                                            let rollback_ok =
+                                                rebuild_encoder_native_and_sync_displays(
+                                                    &capture,
+                                                    &session,
+                                                    neg.preferred_codec,
+                                                    neg.target_fps,
+                                                    active_monitor_idx,
+                                                    &mut abr,
+                                                    &mut encoder,
+                                                    &mut width,
+                                                    &mut height,
+                                                    &mut active_ars_scale,
+                                                    &mut last_ars_switch_at,
+                                                    &mut encoder_dev_gen,
+                                                    &mut last_backend_name,
+                                                    &mut consecutive_encode_errors,
+                                                    &mut next_force_idr,
+                                                    &mut last_idr_at,
+                                                    &mut displays,
+                                                    "resolution_switch_rollback",
+                                                )
+                                                .await;
+                                            tracing::warn!(
+                                                rollback_ok,
+                                                width,
+                                                height,
+                                                "Rolled back host display resolution after encoder rebuild failure"
+                                            );
+                                        } else {
+                                            tracing::info!(
+                                                req_w,
+                                                req_h,
+                                                applied_w = mw,
+                                                applied_h = mh,
+                                                refresh_hz,
+                                                ?tier,
+                                                rebuilt_ok,
+                                                "Switched remote display resolution live (session temporary)"
+                                            );
+                                        }
+                                    }
+                                    ResolutionSwitchOutcome::AlreadyAtTarget { .. } => {
+                                        if active_ars_scale != ResolutionScale::Full
+                                            || encoder.encoded_dimensions() != capture.dimensions()
+                                        {
+                                            let _ = rebuild_encoder_native_and_sync_displays(
+                                                &capture,
+                                                &session,
+                                                neg.preferred_codec,
+                                                neg.target_fps,
+                                                active_monitor_idx,
+                                                &mut abr,
+                                                &mut encoder,
+                                                &mut width,
+                                                &mut height,
+                                                &mut active_ars_scale,
+                                                &mut last_ars_switch_at,
+                                                &mut encoder_dev_gen,
+                                                &mut last_backend_name,
+                                                &mut consecutive_encode_errors,
+                                                &mut next_force_idr,
+                                                &mut last_idr_at,
+                                                &mut displays,
+                                                "resolution_already_at_target",
+                                            )
+                                            .await;
+                                        } else {
+                                            displays = capture.list_displays();
+                                            #[cfg(windows)]
+                                            decorate_displays_with_input_status(&mut displays);
+                                            send_display_list(
+                                                &session,
+                                                active_monitor_idx,
+                                                &displays,
+                                            )
+                                            .await;
+                                            next_force_idr = true;
+                                        }
+                                    }
+                                    outcome @ (ResolutionSwitchOutcome::RejectedSecureDesktop
+                                    | ResolutionSwitchOutcome::UnsupportedOrFailed { .. }) => {
+                                        let (live_w, live_h) = capture.dimensions();
+                                        if req_w <= live_w
+                                            && req_h <= live_h
+                                            && (req_w, req_h) != (live_w, live_h)
+                                        {
+                                            let sw = (req_w & !1).clamp(640.min(live_w), live_w);
+                                            let sh = (req_h & !1).clamp(480.min(live_h), live_h);
+                                            match MfHardwareEncoder::new_scaled(
+                                                capture.device().clone(),
+                                                capture.context().clone(),
+                                                neg.preferred_codec,
+                                                live_w,
+                                                live_h,
+                                                sw,
+                                                sh,
+                                                u32::from(neg.target_fps.max(1)),
+                                                abr.current_bitrate_kbps().max(800),
+                                            ) {
+                                                Ok(rebuilt) => {
+                                                    tracing::info!(
+                                                        ?outcome,
+                                                        src_w = live_w,
+                                                        src_h = live_h,
+                                                        enc_w = sw,
+                                                        enc_h = sh,
+                                                        "OS resolution switch unavailable; degraded safely to zero-copy GPU scale"
+                                                    );
+                                                    encoder = rebuilt;
+                                                    width = live_w;
+                                                    height = live_h;
+                                                    #[cfg(windows)]
+                                                    sync_active_monitor_rect(
+                                                        capture.active_monitor_rect(),
+                                                    );
+                                                    sync_encoder_topology_tracking(
+                                                        &mut encoder_dev_gen,
+                                                        &mut last_backend_name,
+                                                        capture.device_generation(),
+                                                        capture.backend_name,
+                                                    );
+                                                    manual_gpu_scale_override = Some((sw, sh));
+                                                    active_ars_scale = ResolutionScale::Full;
+                                                    last_ars_switch_at = Some(Instant::now());
+                                                    consecutive_encode_errors = 0;
+                                                    next_force_idr = true;
+                                                    last_idr_at = None;
+                                                }
+                                                Err(err) => {
+                                                    tracing::warn!(
+                                                        %err,
+                                                        ?outcome,
+                                                        req_w,
+                                                        req_h,
+                                                        "GPU scale fallback after unsupported OS mode also failed; keeping current resolution"
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            tracing::warn!(
+                                                ?outcome,
+                                                req_w,
+                                                req_h,
+                                                width = live_w,
+                                                height = live_h,
+                                                "Requested resolution unsupported by active display; keeping current resolution"
+                                            );
+                                        }
+                                        displays = capture.list_displays();
+                                        #[cfg(windows)]
+                                        decorate_displays_with_input_status(&mut displays);
+                                        send_display_list(&session, active_monitor_idx, &displays)
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
                         if rc.force_keyframe {
                             next_force_idr = true;
-                            // When a PLI arrives mid-stream (not initial startup) without an explicit user bitrate change,
+                            // When a PLI arrives mid-stream (not initial startup) without an explicit user bitrate/monitor/resolution change,
                             // gently pre-trim bitrate & raise FEC so the recovery IDR stays compact and arrives cleanly!
                             if rc.target_bitrate_kbps == 0
                                 && !rc.request_cursor_shape
+                                && rc.monitor_index == 0xFF
+                                && res_req == ResolutionRequest::Unchanged
                                 && frame_id > 15
                                 && (abr.state() == CongestionState::Overusing
                                     || last_idr_at
@@ -1653,6 +2085,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 if displays.len() > 1 {
                                     let next_mon = (active_monitor_idx + 1) % (displays.len() as u8);
                                     if capture.switch_monitor(u32::from(next_mon)).unwrap_or(false) {
+                                        manual_gpu_scale_override = None;
                                         active_monitor_idx = next_mon;
                                         let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                                             &capture,
@@ -1751,6 +2184,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 // Discard any frame captured before the device/topology transition so an old
                 // ID3D11Device texture can never be passed into the newly rebuilt encoder.
                 captured = None;
+                manual_gpu_scale_override = None;
                 let _ = rebuild_encoder_native_and_sync_displays(
                     &capture,
                     &session,
@@ -1810,6 +2244,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 if displays.len() > 1 {
                     let alt = (active_monitor_idx + 1) % (displays.len() as u8);
                     if capture.switch_monitor(u32::from(alt)).unwrap_or(false) {
+                        manual_gpu_scale_override = None;
                         active_monitor_idx = alt;
                         // Discard stale frame captured on the previous device before rebuilding encoder.
                         captured = None;
@@ -1902,7 +2337,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         next_force_idr = true;
                         if consecutive_encode_errors >= 3 {
                             tracing::warn!("Recreating MF hardware encoder cleanly after consecutive encode errors");
-                            let (enc_w, enc_h) = active_ars_scale.scale_dimensions(width, height);
+                            let (enc_w, enc_h) = resolve_recovery_encode_dims(
+                                manual_gpu_scale_override,
+                                active_ars_scale,
+                                width,
+                                height,
+                            );
                             if let Ok(rebuilt) = MfHardwareEncoder::new_scaled(
                                 capture.device().clone(),
                                 capture.context().clone(),
@@ -2133,5 +2573,265 @@ mod tests {
         assert!(needs_topology_encoder_rebuild(1920, 1080, 1, 1920, 1080, 2));
         // Dimension change always triggers rebuild:
         assert!(needs_topology_encoder_rebuild(1920, 1080, 2, 2560, 1440, 2));
+    }
+
+    #[tokio::test]
+    async fn nack_retransmit_async_cap_2_and_zero_blocking_on_ping() {
+        assert_eq!(HOST_RX_IDLE_TIMEOUT, Duration::from_secs(12));
+        assert_eq!(HOST_ACTIVE_RELAY_KEEPALIVE, Duration::from_secs(8));
+        assert_eq!(MAX_CONCURRENT_NACK_TASKS, 2);
+
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let host_accept = tokio::spawn(async move {
+            sw_transport::accept_client(host_sock, VideoCodec::Hevc, 1920, 1080, 60, 20_000)
+                .await
+                .unwrap()
+        });
+        let client_sess = sw_transport::connect_client(
+            host_addr,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        let host_sess = Arc::new(host_accept.await.unwrap());
+
+        // Seed a 35 KiB video frame (>30 shards) into the host's shard ring cache and set high RTT
+        // so `retransmit_nack` paces every 3 shards with 1ms sleeps (would block rx_task >=10ms if awaited inline!).
+        host_sess.set_estimated_rtt_ms(60);
+        let big_frame = vec![0xA5u8; 36 * 1024];
+        let shard_count = host_sess
+            .send_video_frame(
+                1,
+                VideoCodec::Hevc,
+                frame_flags::KEYFRAME,
+                1920,
+                1080,
+                now_us(),
+                &big_frame,
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(shard_count >= 30);
+
+        // Drain initial shards on client so receive buffer is clean
+        let mut drain_buf = vec![0u8; 4096];
+        for _ in 0..(shard_count + 5) {
+            if tokio::time::timeout(
+                Duration::from_millis(5),
+                client_sess.recv_packet(&mut drain_buf),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+
+        // 1. Verify hard Semaphore(2) cap: holding 2 permits causes the 3rd NACK to be shed immediately.
+        let cap_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_NACK_TASKS));
+        let p1 = cap_sem.clone().try_acquire_owned().unwrap();
+        let p2 = cap_sem.clone().try_acquire_owned().unwrap();
+        let shed_nack = NackPacket {
+            frame_id: 1,
+            missing_shards: vec![0, 1, 2],
+        };
+        assert!(
+            !spawn_nack_retransmit(host_sess.clone(), &cap_sem, shed_nack.clone()),
+            "3rd concurrent NACK must be shed immediately without blocking"
+        );
+        drop(p1);
+        drop(p2);
+        assert!(spawn_nack_retransmit(host_sess.clone(), &cap_sem, shed_nack));
+
+        // 2. Verify zero head-of-line blocking: spawn rx_task-equivalent loop, send 30-shard NACK
+        //    immediately followed by Ping, and assert Pong arrives in <5ms!
+        let rx_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_NACK_TASKS));
+        let rx_sess = host_sess.clone();
+        let rx_loop = tokio::spawn(async move {
+            let mut buf = vec![0u8; 65536];
+            while let Ok(HostRecvEvent::Packet(hdr, body)) =
+                rx_sess.recv_packet_host(&mut buf, None).await
+            {
+                match hdr.kind {
+                    PacketKind::Nack => {
+                        if let Ok(nack) = NackPacket::decode(&body) {
+                            let _ = spawn_nack_retransmit(rx_sess.clone(), &rx_sem, nack);
+                        }
+                    }
+                    PacketKind::Ping => {
+                        let _ = rx_sess.send_packet(PacketKind::Pong, 0, &body).await;
+                    }
+                    PacketKind::Disconnect => break,
+                    _ => {}
+                }
+            }
+        });
+
+        // Warm up scheduler with one Ping/Pong before timed measurement
+        client_sess
+            .send_packet(PacketKind::Ping, 0, b"warmup")
+            .await
+            .unwrap();
+        let mut rx_buf = vec![0u8; 4096];
+        loop {
+            let (hdr, body) = tokio::time::timeout(
+                Duration::from_millis(200),
+                client_sess.recv_packet(&mut rx_buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if hdr.kind == PacketKind::Pong && body == b"warmup" {
+                break;
+            }
+        }
+
+        // Fire 30-shard NACK immediately followed by Ping
+        let nack_30 = NackPacket {
+            frame_id: 1,
+            missing_shards: (0u16..30).collect(),
+        };
+        let mut nbuf = Vec::new();
+        nack_30.encode(&mut nbuf);
+        client_sess
+            .send_packet(PacketKind::Nack, 0, &nbuf)
+            .await
+            .unwrap();
+        let ping_sent = Instant::now();
+        client_sess
+            .send_packet(PacketKind::Ping, 0, b"probe-after-nack")
+            .await
+            .unwrap();
+
+        let pong_elapsed = loop {
+            let (hdr, body) = tokio::time::timeout(
+                Duration::from_millis(200),
+                client_sess.recv_packet(&mut rx_buf),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if hdr.kind == PacketKind::Pong && body == b"probe-after-nack" {
+                break ping_sent.elapsed();
+            }
+        };
+        assert!(
+            pong_elapsed < Duration::from_millis(5),
+            "Pong after 30-shard NACK must arrive in <5ms with zero HOL blocking (got {:?})",
+            pong_elapsed
+        );
+
+        let _ = client_sess.send_packet(PacketKind::Disconnect, 0, &[]).await;
+        let _ = rx_loop.await;
+    }
+
+    #[test]
+    fn gpu_scale_fallback_syncs_encoder_dev_gen_and_recovery_preserves_manual_override() {
+        // Simulate set_display_resolution failing after dropping & reinitializing DXGI duplication,
+        // which increments live_gen (1 -> 2) and may switch backend name.
+        let mut encoder_dev_gen = 1u64;
+        let mut last_backend_name = "dxgi_duplication";
+        let live_w = 2560u32;
+        let live_h = 1440u32;
+        let live_gen = 2u64;
+        let live_backend = "dxgi_duplication";
+
+        // Before syncing, topology guard would falsely trigger and wipe manual_gpu_scale_override!
+        assert!(needs_topology_encoder_rebuild(
+            live_w,
+            live_h,
+            encoder_dev_gen,
+            live_w,
+            live_h,
+            live_gen
+        ));
+
+        // After GPU-scale encoder rebuild syncs encoder_dev_gen & last_backend_name,
+        // topology guard stays false so manual_gpu_scale_override is preserved on subsequent frames.
+        sync_encoder_topology_tracking(
+            &mut encoder_dev_gen,
+            &mut last_backend_name,
+            live_gen,
+            live_backend,
+        );
+        assert_eq!(encoder_dev_gen, 2);
+        assert_eq!(last_backend_name, "dxgi_duplication");
+        assert!(!needs_topology_encoder_rebuild(
+            live_w,
+            live_h,
+            encoder_dev_gen,
+            live_w,
+            live_h,
+            live_gen
+        ));
+
+        // P2-4: consecutive encode-error recovery must prefer manual_gpu_scale_override over ARS scale
+        assert_eq!(
+            resolve_recovery_encode_dims(Some((1920, 1080)), ResolutionScale::Full, 2560, 1440),
+            (1920, 1080)
+        );
+        assert_eq!(
+            resolve_recovery_encode_dims(Some((1600, 900)), ResolutionScale::Low, 2560, 1440),
+            (1600, 900)
+        );
+        assert_eq!(
+            resolve_recovery_encode_dims(None, ResolutionScale::Full, 2560, 1440),
+            (2560, 1440)
+        );
+        assert_eq!(
+            resolve_recovery_encode_dims(None, ResolutionScale::Medium, 2560, 1440),
+            ResolutionScale::Medium.scale_dimensions(2560, 1440)
+        );
+    }
+
+    #[test]
+    fn user_host_stop_event_name_and_live_win32_signal_sets_worker_stop() {
+        assert_eq!(
+            user_host_stop_event_name(9876),
+            r"Local\SilkWarpV5UserHostStop_9876"
+        );
+
+        #[cfg(windows)]
+        {
+            use windows::core::PCWSTR;
+            use windows::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+
+            let synthetic_pid = std::process::id().wrapping_add(0x3000_0000);
+            let ev_name = user_host_stop_event_name(synthetic_pid);
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let handle = spawn_user_host_stop_listener_for_name(&ev_name, stop_flag.clone())
+                .expect("user stop listener must create event and spawn thread");
+            assert!(!stop_flag.load(Ordering::SeqCst));
+
+            let wide: Vec<u16> = ev_name.encode_utf16().chain(std::iter::once(0)).collect();
+            let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) }
+                .expect("OpenEventW must find Local\\SilkWarpV5UserHostStop_<pid>");
+            let ev_guard = OwnedWinHandle(ev);
+            let t0 = Instant::now();
+            unsafe {
+                SetEvent(ev_guard.0).expect("SetEvent must succeed");
+            }
+
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !stop_flag.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                stop_flag.load(Ordering::SeqCst),
+                "signaling user stop event must set worker_stop within 500ms (elapsed {:?})",
+                t0.elapsed()
+            );
+            let _ = handle.join();
+        }
     }
 }
