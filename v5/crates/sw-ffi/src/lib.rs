@@ -212,6 +212,9 @@ fn start_session_pump(
 
         let mut assembler = FecFrameAssembler::new(12);
         let mut telemetry = ReceiverTelemetry::new();
+        let init_rtt_us = session.initial_rtt_us().clamp(4_000, 1_500_000);
+        telemetry.seed_rtt_us(init_rtt_us);
+        assembler.set_rtt_ms((init_rtt_us / 1000).max(4));
         let mut buf = vec![0u8; 65536];
         let mut last_fb = Instant::now();
         let mut last_ping = Instant::now();
@@ -402,9 +405,9 @@ fn start_session_pump(
                             let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
                             let rtt = now_us().saturating_sub(sent);
                             if rtt < 5_000_000 {
-                                telemetry.last_rtt_us = rtt as u32;
-                                stats.rtt_us.store(rtt as u32, Ordering::Relaxed);
-                                assembler.set_rtt_ms((rtt / 1000).max(4) as u32);
+                                telemetry.update_rtt_ewma(rtt as u32);
+                                stats.rtt_us.store(telemetry.last_rtt_us, Ordering::Relaxed);
+                                assembler.set_rtt_ms((telemetry.last_rtt_us / 1000).max(4));
                             }
                         }
                     }

@@ -20,7 +20,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sw_proto::{
     fec::encode_frame_shards,
@@ -265,7 +265,7 @@ pub enum HostRecvEvent {
 
 pub struct EncryptedUdpSession {
     socket: Arc<UdpSocket>,
-    route: PeerRoute,
+    route: RwLock<PeerRoute>,
     route_mode: RouteMode,
     cipher: Arc<SessionCipher>,
     tx_seq: AtomicU32,
@@ -281,8 +281,15 @@ pub struct EncryptedUdpSession {
 }
 
 impl EncryptedUdpSession {
+    fn active_route(&self) -> PeerRoute {
+        self.route
+            .read()
+            .map(|r| *r)
+            .unwrap_or_else(|e| *e.into_inner())
+    }
+
     pub fn peer_addr(&self) -> SocketAddr {
-        match self.route {
+        match self.active_route() {
             PeerRoute::Direct(addr) => addr,
             PeerRoute::Relayed { relay_addr, .. } => relay_addr,
         }
@@ -324,7 +331,7 @@ impl EncryptedUdpSession {
             seq,
             timestamp_us: now_us(),
         };
-        match self.route {
+        match self.active_route() {
             PeerRoute::Direct(peer) => {
                 self.cipher.seal_into(&[], &hdr, payload, wire_buf)?;
                 self.socket
@@ -402,6 +409,18 @@ impl EncryptedUdpSession {
         fec_ratio_permille: u16,
         pacing_bitrate_kbps: u32,
     ) -> Result<usize> {
+        // Path-MTU-safe adaptive shard payload size:
+        // - True low-latency LAN (`DirectLan` AND RTT < 35ms): 1140B payload (~1230B wire) for peak efficiency.
+        // - High-RTT Mesh/VPN (`RTT >= 35ms`), PublicP2P, or PublicRelay: 1024B payload (~1126B outer IP+UDP+SWR5+AEAD),
+        //   guaranteed fragmentation-free through WireGuard / EasyTier / Tailscale / IPsec / PPPoE / 4G/5G 1280-byte tunnels!
+        let live_rtt_ms = self.estimated_rtt_ms.load(Ordering::Relaxed);
+        let use_fast_lan_pacing = self.route_mode == RouteMode::DirectLan && live_rtt_ms < 35;
+        let max_shard_payload = if use_fast_lan_pacing {
+            DEFAULT_MAX_SHARD_PAYLOAD
+        } else {
+            1024
+        };
+
         let shards = encode_frame_shards(
             frame_id,
             codec,
@@ -410,7 +429,7 @@ impl EncryptedUdpSession {
             height,
             capture_ts_us,
             frame_bytes,
-            DEFAULT_MAX_SHARD_PAYLOAD,
+            max_shard_payload,
             fec_ratio_permille,
         );
         let count = shards.len();
@@ -435,9 +454,8 @@ impl EncryptedUdpSession {
         // - True low-latency LAN (`DirectLan` AND RTT < 35ms): gigabit links fly unthrottled for
         //   normal frames; only pace giant >28-shard bursts (>=60 Mbps).
         // - High-RTT private Mesh/VPN (`DirectLan` with RTT >= 35ms) OR PublicP2P / PublicRelay:
-        //   smooth at ~2.2x live ABR bitrate so 2K/4K IDR bursts never overflow tunnel/Wi-Fi queues!
-        let live_rtt_ms = self.estimated_rtt_ms.load(Ordering::Relaxed);
-        let use_fast_lan_pacing = self.route_mode == RouteMode::DirectLan && live_rtt_ms < 35;
+        //   smooth at ~2.0x live ABR bitrate with 2-shard micro-batches on weak/high-RTT links and
+        //   up to 120ms keyframe budget so IDR tails NEVER burst-dump into router/VPN queues!
         let (pace_enabled, batch_shards, pace_kbps, max_budget_us) = if use_fast_lan_pacing {
             (
                 count > 28,
@@ -447,15 +465,20 @@ impl EncryptedUdpSession {
             )
         } else {
             let target_pace = if pacing_bitrate_kbps < 4_500 {
-                (u64::from(pacing_bitrate_kbps.max(800)) * 22 / 10).clamp(4_000, 10_000)
+                (u64::from(pacing_bitrate_kbps.max(800)) * 20 / 10).clamp(3_200, 9_000)
             } else {
-                (u64::from(pacing_bitrate_kbps) * 22 / 10).clamp(10_000, 60_000)
+                (u64::from(pacing_bitrate_kbps) * 20 / 10).clamp(9_000, 50_000)
+            };
+            let batch = if pacing_bitrate_kbps < 8_000 || live_rtt_ms >= 60 {
+                2usize
+            } else {
+                4usize
             };
             (
-                count > 8,
-                4usize,
+                count > 6,
+                batch,
                 target_pace,
-                if is_kf { 45_000u64 } else { 22_000u64 },
+                if is_kf { 120_000u64 } else { 32_000u64 },
             )
         };
         let frame_start = Instant::now();
@@ -481,7 +504,7 @@ impl EncryptedUdpSession {
         Ok(count)
     }
 
-    /// Answers a client `NackPacket` immediately (<0.1ms lookup) from the 24-frame shard ring cache,
+    /// Answers a client `NackPacket` immediately (<0.1ms lookup) from the 48-frame shard ring cache,
     /// selectively retransmitting ONLY the lost shards instead of triggering a giant IDR keyframe!
     pub async fn retransmit_nack(&self, nack: &NackPacket) -> Result<usize> {
         let to_send = self
@@ -490,11 +513,17 @@ impl EncryptedUdpSession {
             .map(|c| c.lookup(nack.frame_id, &nack.missing_shards))
             .unwrap_or_default();
         let sent = to_send.len();
+        let live_rtt_ms = self.estimated_rtt_ms.load(Ordering::Relaxed);
+        let pace_batch = if self.route_mode == RouteMode::DirectLan && live_rtt_ms < 35 {
+            6usize
+        } else {
+            3usize
+        };
         let mut wire_buf = Vec::with_capacity(DEFAULT_MAX_SHARD_PAYLOAD + 128);
         for (idx, (flags, payload)) in to_send.into_iter().enumerate() {
             self.send_packet_into(PacketKind::VideoShard, flags, &payload, &mut wire_buf)
                 .await?;
-            if (idx + 1) % 6 == 0 && idx + 1 < sent {
+            if (idx + 1) % pace_batch == 0 && idx + 1 < sent {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         }
@@ -503,6 +532,7 @@ impl EncryptedUdpSession {
 
     /// Non-blocking drain helper so receivers can batch-consume all queued UDP shards in <0.1ms.
     pub fn try_recv_packet(&self, buf: &mut [u8]) -> Option<(WireHeader, Vec<u8>)> {
+        let route = self.active_route();
         loop {
             let (n, from) = match self.socket.try_recv_from(buf) {
                 Ok(pair) => pair,
@@ -510,7 +540,7 @@ impl EncryptedUdpSession {
                 Err(_) => return None,
             };
             let raw = &buf[..n];
-            let cipher_bytes = match self.route {
+            let cipher_bytes = match route {
                 PeerRoute::Direct(peer) => {
                     if from != peer {
                         continue;
@@ -547,7 +577,7 @@ impl EncryptedUdpSession {
                 Err(err) => return Err(err).context("UDP recv_from failed"),
             };
             let raw = &buf[..n];
-            let cipher_bytes = match self.route {
+            let cipher_bytes = match self.active_route() {
                 PeerRoute::Direct(peer) => {
                     if from != peer {
                         continue;
@@ -578,20 +608,21 @@ impl EncryptedUdpSession {
     }
 
     /// Host-side receive loop that decrypts active-session packets while simultaneously
-    /// handling LAN discovery probes, relay hole-punch notifications, and incoming
-    /// `HandshakeHello` packets so a reconnecting client preempts a stale session in <1 RTT
-    /// instead of waiting 10 seconds for idle timeout!
+    /// handling LAN discovery probes, relay hole-punch notifications, zero-downtime direct
+    /// NAT port rebinding (strictly AEAD-authenticated), and incoming `HandshakeHello` packets
+    /// so a reconnecting client preempts a stale session in <1 RTT instead of deadlocking!
     pub async fn recv_packet_host(
         &self,
         buf: &mut [u8],
         relay_cfg: Option<&HostRelayConfig>,
     ) -> Result<HostRecvEvent> {
         let local_port = self.socket.local_addr().map(|a| a.port()).unwrap_or(19850);
-        let active_direct_peer_ip = match self.route {
-            PeerRoute::Direct(p) => Some(p.ip()),
-            PeerRoute::Relayed { .. } => None,
-        };
         loop {
+            let current_route = self.active_route();
+            let active_direct_peer_ip = match current_route {
+                PeerRoute::Direct(p) => Some(p.ip()),
+                PeerRoute::Relayed { .. } => None,
+            };
             let (n, from) = match self.socket.recv_from(buf).await {
                 Ok(pair) => pair,
                 Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
@@ -616,7 +647,7 @@ impl EncryptedUdpSession {
             // 2. Handle SWR5 relay control / NAT punch / relayed reconnect HandshakeHello
             if is_relay_packet(raw) {
                 let is_trusted_relay = relay_cfg.is_some_and(|cfg| cfg.relay_addrs.contains(&from))
-                    || matches!(self.route, PeerRoute::Relayed { relay_addr, .. } if relay_addr == from);
+                    || matches!(current_route, PeerRoute::Relayed { relay_addr, .. } if relay_addr == from);
                 if let Some((tok, inner)) = parse_relay_forward(raw) {
                     if !is_trusted_relay {
                         continue;
@@ -653,7 +684,7 @@ impl EncryptedUdpSession {
                     if let PeerRoute::Relayed {
                         relay_addr,
                         route_token,
-                    } = self.route
+                    } = current_route
                     {
                         if from == relay_addr && tok == route_token {
                             if let Ok(pkt) = self.cipher.open(inner) {
@@ -693,10 +724,19 @@ impl EncryptedUdpSession {
                 continue;
             }
 
-            // 3. Fast path for active direct-peer encrypted packets
-            if let PeerRoute::Direct(peer) = self.route {
+            // 3. Fast path for active direct-peer encrypted packets + zero-downtime NAT port rebinding:
+            //    if the client's NAT rebinds to a new port on the same IP and the packet passes full
+            //    ChaCha20-Poly1305 AEAD authentication, seamlessly migrate the active direct route!
+            if let PeerRoute::Direct(peer) = current_route {
                 if from == peer {
                     if let Ok(pkt) = self.cipher.open(raw) {
+                        return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                    }
+                } else if from.ip() == peer.ip() {
+                    if let Ok(pkt) = self.cipher.open(raw) {
+                        if let Ok(mut w) = self.route.write() {
+                            *w = PeerRoute::Direct(from);
+                        }
                         return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
                     }
                 }
@@ -823,7 +863,7 @@ async fn perform_client_handshake_on_route(
                             ));
                             return Ok(EncryptedUdpSession {
                                 socket,
-                                route,
+                                route: RwLock::new(route),
                                 route_mode,
                                 cipher,
                                 tx_seq: AtomicU32::new(1),
@@ -1414,7 +1454,7 @@ async fn finish_host_handshake(
     ));
     Ok(EncryptedUdpSession {
         socket,
-        route,
+        route: RwLock::new(route),
         route_mode,
         cipher,
         tx_seq: AtomicU32::new(1),
@@ -1427,6 +1467,13 @@ async fn finish_host_handshake(
     })
 }
 
+/// Reorder grace threshold (packets) before declaring a sequence gap genuinely lost.
+/// Prevents harmless Wi-Fi / Mesh VPN out-of-order deliveries straddling 100ms feedback windows
+/// from triggering false massive packet-loss spikes and ABR bitrate crashes!
+const REORDER_LOSS_GRACE_PKTS: i32 = 8;
+const REORDER_LOSS_GRACE_TIME: Duration = Duration::from_millis(60);
+const MAX_PENDING_GAPS: usize = 64;
+
 /// Tracks packet loss, throughput, and inter-arrival queuing delay gradient on
 /// the client so periodic `FeedbackReport`s drive the host's live GCC-ABR loop.
 #[derive(Debug)]
@@ -1436,10 +1483,13 @@ pub struct ReceiverTelemetry {
     gradient_accum_us: i64,
     gradient_samples: u32,
     highest_seq: Option<u32>,
+    /// Recently skipped sequence numbers waiting briefly to distinguish reordering from real loss.
+    pending_gaps: VecDeque<(u32, Instant)>,
     window_received: u32,
-    window_expected: u32,
+    window_lost: u32,
     window_bytes: u64,
     window_started: Instant,
+    rtt_initialized: bool,
     pub last_rtt_us: u32,
 }
 
@@ -1457,11 +1507,49 @@ impl ReceiverTelemetry {
             gradient_accum_us: 0,
             gradient_samples: 0,
             highest_seq: None,
+            pending_gaps: VecDeque::with_capacity(MAX_PENDING_GAPS + 4),
             window_received: 0,
-            window_expected: 0,
+            window_lost: 0,
             window_bytes: 0,
             window_started: Instant::now(),
+            rtt_initialized: false,
             last_rtt_us: 1_000,
+        }
+    }
+
+    /// Seeds the initial RTT estimate (e.g. from the 1-RTT handshake measurement) and marks the
+    /// EWMA filter initialized so subsequent 1ms LAN samples never fall back into direct assignment.
+    pub fn seed_rtt_us(&mut self, rtt_us: u32) {
+        self.last_rtt_us = rtt_us.clamp(1_000, 1_500_000);
+        self.rtt_initialized = true;
+    }
+
+    /// Updates smoothed RTT (EWMA 0.25/0.75) so single-packet jitter spikes never thrash
+    /// NACK/PLI timers or HUD telemetry while real route changes converge within ~4 pings.
+    pub fn update_rtt_ewma(&mut self, sample_us: u32) {
+        let clamped = sample_us.clamp(1_000, 1_500_000);
+        if !self.rtt_initialized {
+            self.last_rtt_us = clamped;
+            self.rtt_initialized = true;
+        } else {
+            self.last_rtt_us = ((u64::from(self.last_rtt_us) * 3 + u64::from(clamped)) / 4) as u32;
+        }
+    }
+
+    fn flush_matured_gaps(&mut self, now: Instant) {
+        let Some(high) = self.highest_seq else {
+            return;
+        };
+        while let Some(&(gap_seq, seen_at)) = self.pending_gaps.front() {
+            let behind = high.wrapping_sub(gap_seq) as i32;
+            if behind >= REORDER_LOSS_GRACE_PKTS
+                || now.saturating_duration_since(seen_at) >= REORDER_LOSS_GRACE_TIME
+            {
+                self.pending_gaps.pop_front();
+                self.window_lost = self.window_lost.saturating_add(1);
+            } else {
+                break;
+            }
         }
     }
 
@@ -1470,17 +1558,38 @@ impl ReceiverTelemetry {
         let is_in_order = match self.highest_seq {
             None => {
                 self.highest_seq = Some(seq);
-                self.window_expected += 1;
                 true
             }
             Some(high) => {
                 let diff = seq.wrapping_sub(high) as i32;
                 if diff > 0 {
-                    let step = (diff as u32).min(512);
-                    self.window_expected = self.window_expected.saturating_add(step);
+                    let gap_count = (diff as u32).saturating_sub(1).min(512);
+                    if gap_count > MAX_PENDING_GAPS as u32 {
+                        // Huge burst drop (>64 consecutive packets): count excess lost immediately,
+                        // keep only the newest MAX_PENDING_GAPS in the reorder grace buffer.
+                        let direct_lost = gap_count - MAX_PENDING_GAPS as u32;
+                        self.window_lost = self.window_lost.saturating_add(direct_lost);
+                        let start = seq.wrapping_sub(MAX_PENDING_GAPS as u32);
+                        for k in 0..MAX_PENDING_GAPS as u32 {
+                            self.pending_gaps.push_back((start.wrapping_add(k), now));
+                        }
+                    } else {
+                        for k in 1..=gap_count {
+                            self.pending_gaps.push_back((high.wrapping_add(k), now));
+                        }
+                    }
+                    while self.pending_gaps.len() > MAX_PENDING_GAPS {
+                        self.pending_gaps.pop_front();
+                        self.window_lost = self.window_lost.saturating_add(1);
+                    }
                     self.highest_seq = Some(seq);
+                    self.flush_matured_gaps(now);
                     true
                 } else {
+                    // Out-of-order delayed packet arrived: cancel its pending gap if still within grace!
+                    if let Some(pos) = self.pending_gaps.iter().position(|&(s, _)| s == seq) {
+                        self.pending_gaps.remove(pos);
+                    }
                     false
                 }
             }
@@ -1509,11 +1618,13 @@ impl ReceiverTelemetry {
     }
 
     pub fn build_report(&mut self, acked_frame_id: u32, request_pli: bool) -> FeedbackReport {
-        let elapsed = self.window_started.elapsed().as_secs_f64().max(0.05);
+        let now = Instant::now();
+        self.flush_matured_gaps(now);
+        let elapsed = now.saturating_duration_since(self.window_started).as_secs_f64().max(0.05);
         let rx_bitrate_kbps = ((self.window_bytes as f64 * 8.0) / elapsed / 1000.0).round() as u32;
-        let loss_permille = if self.window_expected > self.window_received && self.window_expected > 0 {
-            let lost = self.window_expected - self.window_received;
-            ((u64::from(lost) * 1000) / u64::from(self.window_expected)).min(1000) as u16
+        let total = self.window_received.saturating_add(self.window_lost);
+        let loss_permille = if self.window_lost > 0 && total > 0 {
+            ((u64::from(self.window_lost) * 1000) / u64::from(total)).min(1000) as u16
         } else {
             0
         };
@@ -1526,9 +1637,9 @@ impl ReceiverTelemetry {
         self.gradient_accum_us = 0;
         self.gradient_samples = 0;
         self.window_received = 0;
-        self.window_expected = 0;
+        self.window_lost = 0;
         self.window_bytes = 0;
-        self.window_started = Instant::now();
+        self.window_started = now;
 
         FeedbackReport {
             acked_frame_id,
@@ -2129,6 +2240,200 @@ mod tests {
         )
         .await
         .expect("fresh client handshake must preempt active session");
+
+        host_task.await.unwrap();
+    }
+
+    #[test]
+    fn telemetry_does_not_report_false_loss_on_cross_window_reordering() {
+        let mut t = ReceiverTelemetry::new();
+        t.observe_packet(100, 1_000, 1000);
+        // Packet 105 arrives right before the 100ms feedback boundary while 101..104 are 3ms late
+        t.observe_packet(105, 6_000, 1000);
+        let r1 = t.build_report(1, false);
+        assert_eq!(
+            r1.loss_permille, 0,
+            "harmless 4-packet reordering across window boundary must NOT trigger false loss"
+        );
+        // Delayed 101..104 arrive right after boundary
+        for s in 101..=104 {
+            t.observe_packet(s, u64::from(s) * 1000, 1000);
+        }
+        for s in 106..=115 {
+            t.observe_packet(s, u64::from(s) * 1000, 1000);
+        }
+        let r2 = t.build_report(2, false);
+        assert_eq!(r2.loss_permille, 0);
+
+        // Now genuinely drop 116..118 while 119..130 arrive -> must accurately report loss!
+        for s in 119..=130 {
+            t.observe_packet(s, u64::from(s) * 1000, 1000);
+        }
+        let r3 = t.build_report(3, false);
+        assert!(
+            r3.loss_permille >= 150 && r3.loss_permille <= 300,
+            "genuine 3-of-15 packet loss must report ~200 permille (got {})",
+            r3.loss_permille
+        );
+    }
+
+    #[test]
+    fn telemetry_ewma_stays_active_at_1ms_lan_and_absorbs_single_45ms_spike() {
+        let mut t = ReceiverTelemetry::new();
+        t.seed_rtt_us(4_000);
+        // Simulate 30 steady sub-ms LAN pings so EWMA converges all the way to the 1_000us floor.
+        for _ in 0..30 {
+            t.update_rtt_ewma(500);
+        }
+        assert_eq!(t.last_rtt_us, 1_000);
+
+        // A single 45ms OS/NIC scheduling spike MUST stay EWMA-smoothed (12_000us), NEVER jump to 45_000us!
+        t.update_rtt_ewma(45_000);
+        assert_eq!(
+            t.last_rtt_us, 12_000,
+            "1ms LAN EWMA must smooth single 45ms spike to 12ms instead of jumping directly"
+        );
+    }
+
+    #[test]
+    fn telemetry_pending_gaps_handles_u32_wraparound_large_jump_and_idle_expiry() {
+        let mut t = ReceiverTelemetry::new();
+        // 1. u32::MAX -> 0 wraparound with minor out-of-order delivery across the wrap boundary
+        t.observe_packet(u32::MAX - 1, 1_000, 1000);
+        t.observe_packet(1, 3_000, 1000); // skips u32::MAX and 0
+        t.observe_packet(u32::MAX, 2_000, 1000);
+        t.observe_packet(0, 2_500, 1000);
+        let r_wrap = t.build_report(1, false);
+        assert_eq!(r_wrap.loss_permille, 0, "u32 wraparound reorder must report 0 loss");
+
+        // 2. Huge sequence jump (>64 and >512) must cap pending_gaps memory and account for direct loss
+        t.observe_packet(1000, 10_000, 1000);
+        assert!(t.pending_gaps.len() <= MAX_PENDING_GAPS);
+        let r_jump = t.build_report(2, false);
+        assert!(r_jump.loss_permille > 900, "huge burst jump must report severe loss");
+
+        // 3. Idle tail-drop: gap ages out cleanly after REORDER_LOSS_GRACE_TIME (60ms)
+        t.pending_gaps.clear();
+        t.observe_packet(1001, 20_000, 1000);
+        t.observe_packet(1003, 22_000, 1000); // seq 1002 missing
+        std::thread::sleep(Duration::from_millis(75));
+        let r_idle = t.build_report(3, false);
+        assert!(
+            r_idle.loss_permille >= 300,
+            "tail-dropped seq 1002 must mature after 60ms idle grace (got {})",
+            r_idle.loss_permille
+        );
+    }
+
+    #[tokio::test]
+    async fn host_active_session_migrates_seamlessly_on_direct_nat_port_rebind() {
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let client_sock1 = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let client_sock2 = bind_udp_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let rebound_addr = client_sock2.local_addr().unwrap();
+
+        let kp = EphemeralKeypair::generate();
+        let mut client_nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut client_nonce);
+        let hello = HandshakePayload {
+            ephemeral_pubkey: kp.public,
+            session_nonce: client_nonce,
+            preferred_codec: VideoCodec::Hevc,
+            max_width: 1920,
+            max_height: 1080,
+            target_fps: 60,
+            target_bitrate_kbps: 10_000,
+            supports_independent_cursor: true,
+        };
+        let mut hello_pkt = Vec::with_capacity(128);
+        WireHeader {
+            version: PROTOCOL_VERSION,
+            kind: PacketKind::HandshakeHello,
+            flags: 0,
+            seq: 0,
+            timestamp_us: now_us(),
+        }
+        .encode(&mut hello_pkt);
+        hello.encode(&mut hello_pkt);
+
+        let host_task = tokio::spawn(async move {
+            let sess = accept_client(
+                host_sock,
+                VideoCodec::Hevc,
+                1920,
+                1080,
+                60,
+                10_000,
+            )
+            .await
+            .unwrap();
+            let mut rx = vec![0u8; 4096];
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                sess.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            {
+                HostRecvEvent::Packet(hdr, body) => {
+                    assert_eq!(hdr.kind, PacketKind::Ping);
+                    assert_eq!(body, b"nat-rebound");
+                }
+                HostRecvEvent::NewHandshake(_) => panic!("authenticated NAT rebind must not preempt"),
+            }
+            // Route must now point at the client's rebound UDP port!
+            assert_eq!(sess.peer_addr(), rebound_addr);
+            sess.send_packet(PacketKind::Pong, 0, b"migrated-ok").await.unwrap();
+        });
+
+        client_sock1.send_to(&hello_pkt, host_addr).await.unwrap();
+        let mut ack_buf = vec![0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), client_sock1.recv_from(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, body) = WireHeader::decode(&ack_buf[..n]).unwrap();
+        let ack = HandshakePayload::decode(body).unwrap();
+        let cipher = kp.derive_cipher(
+            Role::Client,
+            ack.ephemeral_pubkey,
+            client_nonce,
+            ack.session_nonce,
+        );
+
+        // Client's NAT suddenly rebinds to `client_sock2` (same IP, brand-new UDP port):
+        let sealed = cipher
+            .seal(
+                &WireHeader {
+                    version: PROTOCOL_VERSION,
+                    kind: PacketKind::Ping,
+                    flags: 0,
+                    seq: 1,
+                    timestamp_us: now_us(),
+                },
+                b"nat-rebound",
+            )
+            .unwrap();
+        client_sock2.send_to(&sealed, host_addr).await.unwrap();
+
+        // Host must send the encrypted Pong straight back to `client_sock2` with ZERO reconnect!
+        let mut pong_buf = vec![0u8; 2048];
+        let (pn, _) = tokio::time::timeout(Duration::from_secs(1), client_sock2.recv_from(&mut pong_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (phdr, pbody) = cipher.open(&pong_buf[..pn]).unwrap();
+        assert_eq!(phdr.kind, PacketKind::Pong);
+        assert_eq!(pbody, b"migrated-ok");
 
         host_task.await.unwrap();
     }

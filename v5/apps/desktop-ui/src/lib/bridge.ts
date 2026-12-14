@@ -269,7 +269,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.19',
+    appVersion: '5.0.0-beta.20',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -644,8 +644,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.19',
-    latestVersion: '5.0.0-beta.19',
+    currentVersion: '5.0.0-beta.20',
+    latestVersion: '5.0.0-beta.20',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

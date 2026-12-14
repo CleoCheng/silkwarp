@@ -63,7 +63,7 @@ mod win_impl {
                     TranslateMessage, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
                     GWL_STYLE, HICON, HTCLIENT, HWND_TOP, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR,
                     MSG, MSGFLT_ALLOW, PM_REMOVE, SC_KEYMENU, SM_CXSCREEN, SM_CYSCREEN,
-                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                    SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
                     SW_SHOW, WINDOWPLACEMENT, WM_CLOSE, WM_CONTEXTMENU, WM_COPYDATA, WM_DESTROY,
                     WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
                     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT,
@@ -739,7 +739,7 @@ mod win_impl {
                             rc.top,
                             rc.right - rc.left,
                             rc.bottom - rc.top,
-                            SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                            SWP_FRAMECHANGED,
                         );
                         self.is_fullscreen = true;
                         // Show floating toolbar immediately on entering fullscreen so exit/shortcuts are unmistakable!
@@ -757,11 +757,7 @@ mod win_impl {
                         0,
                         0,
                         0,
-                        SWP_NOMOVE
-                            | SWP_NOSIZE
-                            | SWP_NOZORDER
-                            | SWP_NOOWNERZORDER
-                            | SWP_FRAMECHANGED,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
                     );
                     self.is_fullscreen = false;
                     if let Some(hud) = self.hud.as_mut() {

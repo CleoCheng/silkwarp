@@ -113,6 +113,17 @@ fn rtt_scaled_video_stall_watchdog(rtt_ms: u32) -> Duration {
     Duration::from_millis((u64::from(rtt_ms) * 3 + 350).clamp(650, 1800))
 }
 
+/// Network-silence reconnect threshold scaled with RTT so brief 1-2s Wi-Fi/routing micro-blips
+/// self-heal in-place via proactive Ping probes without flashing a reconnect storm!
+fn rtt_scaled_net_stall_timeout(rtt_ms: u32) -> Duration {
+    Duration::from_millis((4_500 + u64::from(rtt_ms) * 3).clamp(4_500, 6_000))
+}
+
+/// Video-silence reconnect threshold scaled with RTT (gives RTT-scaled PLIs multiple rounds to heal).
+fn rtt_scaled_video_reconnect_timeout(rtt_ms: u32) -> Duration {
+    Duration::from_millis((5_500 + u64::from(rtt_ms) * 3).clamp(5_500, 7_000))
+}
+
 async fn handle_select_monitor(
     session: &EncryptedUdpSession,
     viewer: &mut NativeViewerWindow,
@@ -405,7 +416,7 @@ async fn main() -> Result<()> {
     // Use exact 1-RTT measured inside `perform_client_handshake_on_route` (excludes local GUI/D3D11/MF
     // init and LAN broadcast wait so low-latency LAN never gets misclassified as high-RTT!).
     let init_rtt_us = session.initial_rtt_us().clamp(4_000, 1_500_000);
-    telemetry.last_rtt_us = init_rtt_us;
+    telemetry.seed_rtt_us(init_rtt_us);
     assembler.set_rtt_ms((init_rtt_us / 1000).max(4));
     let mut rx_buf = vec![0u8; 65536];
 
@@ -952,7 +963,7 @@ async fn main() -> Result<()> {
                         assembler = FecFrameAssembler::new(32);
                         telemetry = ReceiverTelemetry::new();
                         let clamped_rtt_us = session.initial_rtt_us().clamp(4_000, 1_500_000);
-                        telemetry.last_rtt_us = clamped_rtt_us;
+                        telemetry.seed_rtt_us(clamped_rtt_us);
                         assembler.set_rtt_ms((clamped_rtt_us / 1000).max(4));
                         awaiting_keyframe = false;
                         awaiting_keyframe_since = None;
@@ -960,8 +971,10 @@ async fn main() -> Result<()> {
                         session_started_at = Instant::now();
                         last_rx_packet_at = Instant::now();
                         last_video_frame_at = Instant::now();
+                        // Keep `target_bitrate_kbps: 0` so the host's gentle slow-start protects the
+                        // first IDR after weak-link reconnect (ceiling is already in HandshakeHello).
                         let rc = ControlReconfig {
-                            target_bitrate_kbps: active_bitrate_kbps,
+                            target_bitrate_kbps: 0,
                             target_fps: 0,
                             force_keyframe: true,
                             request_cursor_shape: true,
@@ -1029,11 +1042,14 @@ async fn main() -> Result<()> {
                 let _ = session.send_packet(PacketKind::ControlReconfig, 0, &pli_buf).await;
             }
 
-            let net_stalled = last_rx_packet_at.elapsed() >= Duration::from_millis(3500);
-            let video_stalled =
-                decoded_frames > 0 && last_video_frame_at.elapsed() >= Duration::from_millis(4500);
+            let live_rtt_ms_pre = (telemetry.last_rtt_us / 1000).max(4);
+            let net_stalled =
+                last_rx_packet_at.elapsed() >= rtt_scaled_net_stall_timeout(live_rtt_ms_pre);
+            let video_stalled = decoded_frames > 0
+                && last_video_frame_at.elapsed()
+                    >= rtt_scaled_video_reconnect_timeout(live_rtt_ms_pre);
             let first_frame_stalled =
-                decoded_frames == 0 && session_started_at.elapsed() >= Duration::from_millis(7500);
+                decoded_frames == 0 && session_started_at.elapsed() >= Duration::from_millis(8500);
             if (net_stalled || video_stalled || first_frame_stalled)
                 && reconnect_rx.is_none()
                 && last_reconnect_attempt
@@ -1172,7 +1188,14 @@ async fn main() -> Result<()> {
 
         // CRITICAL: pause old-session Ping & FeedbackReport while background auto-reconnect is in flight
         // so we NEVER keep resetting the old session's host idle timeout during reconnect!
-        if reconnect_rx.is_none() && last_ping.elapsed() >= Duration::from_millis(400) {
+        // Proactive fast keepalive (200ms) when RX has been silent >=1.5s probes NAT mappings and
+        // heals transient Wi-Fi micro-hiccups before the stall threshold ever triggers reconnect!
+        let ping_interval = if last_rx_packet_at.elapsed() >= Duration::from_millis(1500) {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_millis(250)
+        };
+        if reconnect_rx.is_none() && last_ping.elapsed() >= ping_interval {
             last_ping = Instant::now();
             let _ = session.send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes()).await;
         }
@@ -1350,8 +1373,8 @@ async fn main() -> Result<()> {
                         let sent = u64::from_le_bytes(body[0..8].try_into().unwrap());
                         let rtt = now_us().saturating_sub(sent);
                         if rtt < 5_000_000 {
-                            telemetry.last_rtt_us = rtt as u32;
-                            assembler.set_rtt_ms((rtt / 1000).max(4) as u32);
+                            telemetry.update_rtt_ewma(rtt as u32);
+                            assembler.set_rtt_ms((telemetry.last_rtt_us / 1000).max(4));
                         }
                     }
                 }
@@ -1719,5 +1742,10 @@ mod tests {
         assert!(rtt_scaled_pli_cooldown(270) > Duration::from_millis(540));
         assert!(rtt_scaled_keyframe_wait(270) > Duration::from_millis(1000));
         assert!(rtt_scaled_video_stall_watchdog(270) > Duration::from_millis(1000));
+
+        // Reconnect stall thresholds absorb transient Wi-Fi/Mesh jitter without false reconnect storms
+        assert_eq!(rtt_scaled_net_stall_timeout(10), Duration::from_millis(4530));
+        assert!(rtt_scaled_net_stall_timeout(270) >= Duration::from_millis(5300));
+        assert!(rtt_scaled_video_reconnect_timeout(270) >= Duration::from_millis(6300));
     }
 }

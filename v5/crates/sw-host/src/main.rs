@@ -1173,6 +1173,21 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             None
         };
 
+        // Strictly respect the negotiated bitrate ceiling, while allowing ABR to dip down to 800 kbps
+        // during severe Wi-Fi/ISP fluctuations so video stays smooth instead of saturating queues & freezing!
+        let ceiling_kbps = if session.route_mode() == sw_transport::RouteMode::PublicRelay {
+            neg.target_bitrate_kbps.clamp(1_500, 25_000)
+        } else {
+            neg.target_bitrate_kbps.clamp(1_500, 45_000)
+        };
+        // Gentle slow-start initial bitrate prevents frame #1 from instantly saturating a weak WAN/VPN
+        // tunnel with a giant 20-45 Mbps IDR burst; ABR ramps smoothly up to `ceiling_kbps` in ~1.5-2.5s!
+        let initial_bitrate_kbps = match session.route_mode() {
+            sw_transport::RouteMode::PublicRelay => ceiling_kbps.min(6_000),
+            sw_transport::RouteMode::PublicP2P => ceiling_kbps.min(10_000),
+            sw_transport::RouteMode::DirectLan => ceiling_kbps.min(14_000),
+        };
+
         let mut encoder = match MfHardwareEncoder::new(
             capture.device().clone(),
             capture.context().clone(),
@@ -1180,7 +1195,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             width,
             height,
             u32::from(neg.target_fps.max(1)),
-            neg.target_bitrate_kbps.max(800),
+            initial_bitrate_kbps.max(800),
         ) {
             Ok(enc) => enc,
             Err(err) => {
@@ -1202,17 +1217,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             }
         };
 
-        // Strictly respect the negotiated bitrate ceiling, while allowing ABR to dip down to 800 kbps
-        // during severe Wi-Fi/ISP fluctuations so video stays smooth instead of saturating queues & freezing!
-        let ceiling_kbps = if session.route_mode() == sw_transport::RouteMode::PublicRelay {
-            neg.target_bitrate_kbps.clamp(1_500, 25_000)
-        } else {
-            neg.target_bitrate_kbps.clamp(1_500, 45_000)
-        };
         let mut abr = AbrController::new(AbrConfig {
             min_bitrate_kbps: 800,
             max_bitrate_kbps: ceiling_kbps,
-            initial_bitrate_kbps: ceiling_kbps,
+            initial_bitrate_kbps,
             ..Default::default()
         });
         if session.route_mode() == sw_transport::RouteMode::PublicRelay {
@@ -1419,8 +1427,20 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             while let Ok(msg) = ctrl_rx.try_recv() {
                 match msg {
                     HostControlMsg::Feedback(fb) => {
-                        let decision = abr.on_feedback(&fb);
                         let rtt_ms = (fb.rtt_us / 1000).max(4);
+                        // High-RTT Mesh/VPN or WAN links need stronger baseline FEC so 2-4 shard burst
+                        // drops heal in 0ms via XOR parity instead of waiting a full 200-300ms NACK RTT!
+                        let baseline_fec = if rtt_ms >= 150 {
+                            160
+                        } else if rtt_ms >= 60
+                            || session.route_mode() == sw_transport::RouteMode::PublicRelay
+                        {
+                            140
+                        } else {
+                            80
+                        };
+                        abr.set_baseline_fec_permille(baseline_fec);
+                        let decision = abr.on_feedback(&fb);
                         shared_rtt_ms.store(rtt_ms, Ordering::Relaxed);
                         session.set_estimated_rtt_ms(rtt_ms);
                         shared_video_congested.store(
@@ -1687,10 +1707,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 break;
             }
 
-            let timeout_ms = frame_interval
+            let effective_frame_interval =
+                frame_interval.saturating_mul(abr.recommended_fps_divisor().clamp(1, 2));
+            let timeout_ms = effective_frame_interval
                 .saturating_sub(last_encode_at.elapsed())
                 .as_millis()
-                .clamp(1, 16) as u32;
+                .clamp(1, 33) as u32;
 
             #[cfg(windows)]
             capture.observe_input_seq(INPUT_ACTIVITY_SEQ.load(Ordering::Relaxed));
@@ -1842,8 +1864,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 tex_to_encode = frame.texture;
             }
 
-            if tex_to_encode.is_none() && (next_force_idr || last_encode_at.elapsed() >= frame_interval) {
+            if tex_to_encode.is_none()
+                && (next_force_idr || last_encode_at.elapsed() >= effective_frame_interval)
+            {
                 tex_to_encode = capture.last_texture();
+            } else if !next_force_idr
+                && abr.recommended_fps_divisor() > 1
+                && last_encode_at.elapsed() < effective_frame_interval
+            {
+                // Under sustained severe congestion (30fps divisor), hold non-IDR encode cadence
+                // cleanly to cut router PPS pressure in half while still passing cursor updates!
+                tex_to_encode = None;
             }
 
             if let Some(tex) = tex_to_encode {

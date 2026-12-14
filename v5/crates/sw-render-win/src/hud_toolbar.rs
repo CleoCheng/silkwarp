@@ -21,13 +21,13 @@ mod win_hud {
             Graphics::{
                 Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND},
                 Gdi::{
-                    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
-                    CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-                    FillRect, InvalidateRect, RoundRect, ScreenToClient, SelectObject, SetBkMode,
-                    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-                    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
-                    FW_MEDIUM, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
-                    SRCCOPY, TRANSPARENT,
+                    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC,
+                    CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW,
+                    EndPaint, FillRect, InvalidateRect, RoundRect, ScreenToClient, SelectObject,
+                    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+                    DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+                    FF_SWISS, FW_MEDIUM, FW_SEMIBOLD, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+                    PS_SOLID, SRCCOPY, TRANSPARENT,
                 },
             },
             System::LibraryLoader::GetModuleHandleW,
@@ -36,13 +36,14 @@ mod win_hud {
                 Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON},
                 WindowsAndMessaging::{
                     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos,
-                    GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible, LoadCursorW,
+                    GetForegroundWindow, GetWindow, IsIconic, IsWindowVisible, LoadCursorW,
                     RegisterClassW, SetCursor, SetLayeredWindowAttributes, SetWindowPos,
-                    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-                    IDC_ARROW, IDC_HAND, IDC_SIZEWE, LWA_ALPHA, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                    SW_HIDE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-                    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW,
-                    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                    ShowWindow, WindowFromPoint, CS_HREDRAW, CS_VREDRAW, GW_HWNDPREV, HWND_TOP,
+                    IDC_ARROW, IDC_HAND, IDC_SIZEWE, LWA_ALPHA, SET_WINDOW_POS_FLAGS,
+                    SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+                    WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+                    WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED,
+                    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
                 },
             },
         },
@@ -883,6 +884,86 @@ mod win_hud {
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
+    /// Computes pixel-accurate HUD placement anchored strictly inside the owner's client viewport
+    /// (given by `ClientToScreen`), clamping user drag offset within horizontal margins so the
+    /// floating toolbar never drifts onto unrelated desktop areas or clips off-edge on HiDPI/maximized windows.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_hud_target_rect(
+        client_origin_x: i32,
+        client_origin_y: i32,
+        client_w: i32,
+        client_h: i32,
+        hud_w: i32,
+        hud_h: i32,
+        y_offset: i32,
+        drag_offset_x: i32,
+        side_margin: i32,
+    ) -> (RECT, i32) {
+        let usable_w = client_w.max(1);
+        let max_offset = ((usable_w - hud_w - side_margin * 2) / 2).max(0);
+        let clamped_offset = drag_offset_x.clamp(-max_offset, max_offset);
+        let x = client_origin_x + (usable_w - hud_w) / 2 + clamped_offset;
+        let max_y_offset = (client_h - hud_h).max(0);
+        let y = client_origin_y + y_offset.clamp(0, max_y_offset);
+        (
+            RECT {
+                left: x,
+                top: y,
+                right: x + hud_w,
+                bottom: y + hud_h,
+            },
+            clamped_offset,
+        )
+    }
+
+    /// Computes non-topmost owned Z-order arguments for `SetWindowPos`.
+    ///
+    /// CRITICAL: NEVER passes `HWND_TOPMOST`, and NEVER lifts the HUD above any window covering `owner`!
+    /// - When already visible, `SWP_NOZORDER | SWP_NOOWNERZORDER` leaves Z-order untouched so
+    ///   periodic telemetry/toast updates NEVER yank the HUD above other apps covering the viewer.
+    /// - When transitioning hidden -> visible:
+    ///   - If `owner_prev` exists (some window sits above `owner`), insert strictly AFTER `owner_prev`
+    ///     (i.e. underneath all covering windows, immediately above `owner` itself).
+    ///   - Only when `owner_prev` is `None` (literally zero windows sit above `owner` on the desktop)
+    ///     place at `HWND_TOP` so the HUD sits cleanly above `owner`.
+    fn hud_z_order_plan(
+        becoming_visible: bool,
+        owner_prev: Option<HWND>,
+    ) -> (Option<HWND>, SET_WINDOW_POS_FLAGS) {
+        if !becoming_visible {
+            (None, SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE)
+        } else if let Some(prev) = owner_prev {
+            (
+                Some(prev),
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )
+        } else {
+            (
+                Some(HWND_TOP),
+                SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            )
+        }
+    }
+
+    /// Walks upward in the Win32 Z-order from `owner`, skipping `hud` itself, to find the window
+    /// immediately above `owner` (if any).
+    unsafe fn find_window_immediately_above_owner(owner: HWND, hud: HWND) -> Option<HWND> {
+        let mut cur = owner;
+        for _ in 0..8 {
+            match GetWindow(cur, GW_HWNDPREV) {
+                Ok(prev) if !prev.0.is_null() => {
+                    if prev == hud {
+                        cur = prev;
+                        continue;
+                    }
+                    return Some(prev);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub struct FloatingHudToolbar {
         hwnd: HWND,
         owner: HWND,
@@ -1136,46 +1217,58 @@ mod win_hud {
                 }
 
                 let mut owner_client = RECT::default();
-                let mut owner_win = RECT::default();
+                let mut client_origin = POINT { x: 0, y: 0 };
                 if GetClientRect(self.owner, &mut owner_client).is_err()
-                    || GetWindowRect(self.owner, &mut owner_win).is_err()
+                    || !ClientToScreen(self.owner, &mut client_origin).as_bool()
                 {
                     return;
                 }
 
-                let (w, h, y_offset, drag_x) = HUD_STATE.with(|cell| {
+                let (w, h, y_offset, side_margin, drag_x) = HUD_STATE.with(|cell| {
                     let b = cell.borrow();
                     let Some(st) = b.as_ref() else {
-                        return (PILL_W, PILL_H, 2, 0);
+                        return (PILL_W, PILL_H, 6, 8, 0);
                     };
                     let sc = st.dpi_scale;
+                    let margin = dp(sc, 8);
                     if !st.expanded {
                         (
                             dp(sc, PILL_W),
                             dp(sc, PILL_H),
-                            if st.telemetry.is_fullscreen { 0 } else { dp(sc, 2) },
+                            if st.telemetry.is_fullscreen { 0 } else { dp(sc, 6) },
+                            margin,
                             st.drag_offset_x,
                         )
                     } else if st.shortcuts_open {
                         (
                             dp(sc, BAR_W),
                             dp(sc, BAR_WITH_SHORTCUTS_H),
-                            dp(sc, 10),
+                            if st.telemetry.is_fullscreen { dp(sc, 6) } else { dp(sc, 10) },
+                            margin,
                             st.drag_offset_x,
                         )
                     } else {
-                        (dp(sc, BAR_W), dp(sc, BAR_H), dp(sc, 10), st.drag_offset_x)
+                        (
+                            dp(sc, BAR_W),
+                            dp(sc, BAR_H),
+                            if st.telemetry.is_fullscreen { dp(sc, 6) } else { dp(sc, 10) },
+                            margin,
+                            st.drag_offset_x,
+                        )
                     }
                 });
 
-                let border_x = ((owner_win.right - owner_win.left) - owner_client.right).max(0) / 2;
-                let title_h = ((owner_win.bottom - owner_win.top) - owner_client.bottom - border_x).max(0);
-                let client_left = owner_win.left + border_x;
-                let client_top = owner_win.top + title_h;
-                let client_w = owner_client.right.max(w);
-
-                let max_offset = ((client_w - w) / 2).max(0);
-                let clamped_offset = drag_x.clamp(-max_offset, max_offset);
+                let (target, clamped_offset) = compute_hud_target_rect(
+                    client_origin.x,
+                    client_origin.y,
+                    owner_client.right,
+                    owner_client.bottom,
+                    w,
+                    h,
+                    y_offset,
+                    drag_x,
+                    side_margin,
+                );
                 if clamped_offset != drag_x {
                     HUD_STATE.with(|c| {
                         if let Some(st) = c.borrow_mut().as_mut() {
@@ -1184,41 +1277,50 @@ mod win_hud {
                     });
                 }
 
-                let x = client_left + (client_w - w) / 2 + clamped_offset;
-                let y = client_top + y_offset;
-                let target = RECT {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + h,
-                };
-
-                let z_order = if is_fs {
-                    HWND_TOPMOST
-                } else if self.visible {
-                    HWND_TOP
-                } else {
-                    HWND_NOTOPMOST
-                };
-
-                if !self.visible || target != self.last_rect || force_repaint || pos_dirty || toast_expired {
-                    let _ = SetWindowPos(
+                let becoming_visible = !self.visible;
+                if becoming_visible || target != self.last_rect || force_repaint || pos_dirty || toast_expired {
+                    let owner_prev = if becoming_visible {
+                        find_window_immediately_above_owner(self.owner, self.hwnd)
+                    } else {
+                        None
+                    };
+                    let (insert_after, swp_flags) = hud_z_order_plan(becoming_visible, owner_prev);
+                    let res = SetWindowPos(
                         self.hwnd,
-                        z_order,
-                        x,
-                        y,
+                        insert_after.unwrap_or_default(),
+                        target.left,
+                        target.top,
                         w,
                         h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        swp_flags,
                     );
+                    if becoming_visible && res.is_err() {
+                        // Guard against TOCTOU if `owner_prev` was destroyed by another process
+                        // between `GetWindow` and `SetWindowPos`: re-query and retry once!
+                        let retry_prev = find_window_immediately_above_owner(self.owner, self.hwnd);
+                        let (retry_after, retry_flags) = hud_z_order_plan(true, retry_prev);
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            retry_after.unwrap_or_default(),
+                            target.left,
+                            target.top,
+                            w,
+                            h,
+                            retry_flags,
+                        );
+                    }
                     self.last_rect = target;
-                    self.visible = true;
+                    self.visible = IsWindowVisible(self.hwnd).as_bool();
                     let _ = InvalidateRect(self.hwnd, None, false);
                 }
 
                 let mut pt = POINT::default();
                 if GetCursorPos(&mut pt).is_ok() {
-                    let inside = pt.x >= target.left
+                    // Only treat cursor as hovering our HUD when our HUD is actually the top visible
+                    // window under the pointer — never highlight behind another app covering the viewer!
+                    let top_under_cursor = WindowFromPoint(pt);
+                    let inside = top_under_cursor == self.hwnd
+                        && pt.x >= target.left
                         && pt.x < target.right
                         && pt.y >= target.top
                         && pt.y < target.bottom;
@@ -1235,8 +1337,6 @@ mod win_hud {
                         if cleared {
                             let _ = InvalidateRect(self.hwnd, None, false);
                         }
-                    } else {
-                        let _ = ScreenToClient(self.hwnd, &mut pt);
                     }
                 }
             }
@@ -1269,6 +1369,180 @@ mod win_hud {
             let long = truncate_hud_label("扬声器 (Realtek High Definition Audio Device)", 18);
             assert!(long.ends_with('…'));
             assert!(long.chars().count() < 20);
+        }
+
+        #[test]
+        fn hud_z_order_plan_never_lifts_above_covering_windows() {
+            // While already visible, Z-order MUST stay untouched so telemetry/toast updates
+            // never pull the toolbar above other apps covering the remote viewer.
+            let (after_vis, flags_vis) = hud_z_order_plan(false, Some(HWND(0x1234 as _)));
+            assert!(after_vis.is_none());
+            assert!(flags_vis.contains(SWP_NOZORDER));
+            assert!(flags_vis.contains(SWP_NOOWNERZORDER));
+            assert!(flags_vis.contains(SWP_NOACTIVATE));
+            assert!(!flags_vis.contains(SWP_SHOWWINDOW));
+
+            // When becoming visible while another app (`prev`) covers the owner, insert strictly
+            // BELOW `prev` (immediately above owner), NEVER HWND_TOP or HWND_TOPMOST!
+            let covering = HWND(0x5678 as _);
+            let (after_show, flags_show) = hud_z_order_plan(true, Some(covering));
+            assert_eq!(after_show, Some(covering));
+            assert!(!flags_show.contains(SWP_NOZORDER));
+            assert!(flags_show.contains(SWP_NOOWNERZORDER));
+            assert!(flags_show.contains(SWP_NOACTIVATE));
+            assert!(flags_show.contains(SWP_SHOWWINDOW));
+
+            // Only when NO window sits above owner (`owner_prev == None`), place cleanly at top of non-topmost band.
+            let (after_top, flags_top) = hud_z_order_plan(true, None);
+            assert_eq!(after_top, Some(HWND_TOP));
+            assert!(flags_top.contains(SWP_SHOWWINDOW));
+            assert!(flags_top.contains(SWP_NOACTIVATE));
+        }
+
+        #[test]
+        fn hud_target_rect_anchors_inside_client_origin_and_clamps_drag() {
+            let (r, off) = compute_hud_target_rect(100, 50, 1280, 720, 248, 26, 6, 0, 8);
+            assert_eq!(off, 0);
+            assert_eq!(r.left, 100 + (1280 - 248) / 2);
+            assert_eq!(r.top, 56);
+            assert_eq!(r.right - r.left, 248);
+            assert_eq!(r.bottom - r.top, 26);
+
+            // Excessive drag right clamps cleanly inside side_margin
+            let (r_max, off_max) = compute_hud_target_rect(100, 50, 1280, 720, 248, 26, 6, 9999, 8);
+            assert_eq!(r_max.right, 100 + 1280 - 8);
+            assert!(off_max > 0);
+
+            // Narrow viewport (< hud_w) never panics or produces reversed bounds
+            let (r_narrow, off_narrow) = compute_hud_target_rect(20, 30, 200, 20, 248, 26, 10, 500, 8);
+            assert_eq!(off_narrow, 0);
+            assert_eq!(r_narrow.top, 30);
+            assert_eq!(r_narrow.right - r_narrow.left, 248);
+
+            // Multi-monitor negative-coordinate left secondary display (-1920, -200)
+            let (r_neg, off_neg) = compute_hud_target_rect(-1920, -200, 1920, 1080, 816, 68, 0, 0, 8);
+            assert_eq!(off_neg, 0);
+            assert_eq!(r_neg.left, -1368);
+            assert_eq!(r_neg.right, -552);
+            assert_eq!(r_neg.top, -200);
+            let (r_neg_l, _) = compute_hud_target_rect(-1920, -200, 1920, 1080, 816, 68, 0, -5000, 8);
+            assert_eq!(r_neg_l.left, -1912);
+            let (r_neg_r, _) = compute_hud_target_rect(-1920, -200, 1920, 1080, 816, 68, 0, 5000, 8);
+            assert_eq!(r_neg_r.right, -8);
+        }
+
+        #[test]
+        fn live_win32_hud_stays_below_covering_window_and_never_topmost() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, GWL_EXSTYLE, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            };
+            unsafe extern "system" fn test_wnd_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let cls = w!("SilkWarpHudZOrderTestCls");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(test_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let owner = CreateWindowExW(
+                    Default::default(),
+                    cls,
+                    w!("SW Owner Test"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    80,
+                    80,
+                    640,
+                    400,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap();
+
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let mut hud = FloatingHudToolbar::new(owner, tx, HudTelemetry::default()).unwrap();
+
+                // Place a foreign non-topmost application window directly ABOVE our remote viewer!
+                let covering = CreateWindowExW(
+                    Default::default(),
+                    cls,
+                    w!("Foreign Covering App"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    60,
+                    60,
+                    700,
+                    450,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap();
+                let _ = SetWindowPos(
+                    covering,
+                    HWND_TOP,
+                    60,
+                    60,
+                    700,
+                    450,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+
+                // Trigger telemetry updates, toast & forced sync while `covering` sits above `owner`
+                hud.show_toast("测试提示");
+                hud.update_telemetry(HudTelemetry {
+                    bitrate_kbps: 8_000,
+                    rtt_ms: 42.0,
+                    fps: 60.0,
+                    ..HudTelemetry::default()
+                });
+                hud.sync_to_owner(true);
+
+                // 1. HUD must NEVER acquire WS_EX_TOPMOST!
+                let ex_style = GetWindowLongW(hud.hwnd, GWL_EXSTYLE) as u32;
+                assert_eq!(
+                    ex_style & WS_EX_TOPMOST.0,
+                    0,
+                    "floating HUD must NEVER be WS_EX_TOPMOST"
+                );
+
+                // 2. Walking downward (GW_HWNDNEXT) from `covering`, we MUST reach `hud.hwnd`
+                //    (proving `covering` sits strictly ABOVE `hud.hwnd` in real Win32 Z-order!).
+                let mut cursor = covering;
+                let mut hud_is_below_covering = false;
+                for _ in 0..256 {
+                    match GetWindow(cursor, windows::Win32::UI::WindowsAndMessaging::GW_HWNDNEXT) {
+                        Ok(next) if !next.0.is_null() => {
+                            if next == hud.hwnd {
+                                hud_is_below_covering = true;
+                                break;
+                            }
+                            cursor = next;
+                        }
+                        _ => break,
+                    }
+                }
+                assert!(
+                    hud_is_below_covering,
+                    "HUD must remain strictly BELOW a covering window after sync_to_owner / telemetry refresh"
+                );
+
+                drop(hud);
+                let _ = DestroyWindow(covering);
+                let _ = DestroyWindow(owner);
+            }
         }
 
         #[test]
