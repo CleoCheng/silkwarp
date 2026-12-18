@@ -76,6 +76,22 @@ pub fn unique_destination_path(dir: &Path, file_name: &str) -> PathBuf {
     }
 }
 
+/// Live progress snapshot exposed to HUD toolbar rendering (both outbound upload & inbound download).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FileTransferProgressSnapshot {
+    pub transfer_id: u32,
+    pub file_name: String,
+    /// `true` = upload (Client -> Host), `false` = download (Host -> Client).
+    pub is_upload: bool,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    /// `0..=100`
+    pub progress_pct: u8,
+    /// Live average throughput in MB/s (`>= 0.0`).
+    pub speed_mbps: f64,
+    pub preparing: bool,
+}
+
 /// Result of a single non-blocking step of `FileSender`.
 #[derive(Debug, Default)]
 pub struct FileSenderStep {
@@ -137,6 +153,7 @@ struct SendingState {
     total_chunks: u32,
     acked_chunk: u32,
     next_send_chunk: u32,
+    started_at: Instant,
     last_progress_at: Instant,
     last_fast_retransmit_at: Option<Instant>,
     last_toast_at: Instant,
@@ -177,6 +194,55 @@ impl FileSender {
 
     pub fn is_active_or_queued(&self) -> bool {
         !matches!(self.state, SenderState::Idle) || !self.queue.is_empty()
+    }
+
+    /// Returns a lightweight progress snapshot for HUD rendering, or `None` when idle.
+    pub fn active_progress(&self) -> Option<FileTransferProgressSnapshot> {
+        let is_upload = self.direction == TransferDirection::ClientToHost;
+        match &self.state {
+            SenderState::Idle => None,
+            SenderState::Preparing(p) => Some(FileTransferProgressSnapshot {
+                transfer_id: p.transfer_id,
+                file_name: p.display_name.clone(),
+                is_upload,
+                bytes_done: 0,
+                total_bytes: 0,
+                progress_pct: 0,
+                speed_mbps: 0.0,
+                preparing: true,
+            }),
+            SenderState::Offering(o) => Some(FileTransferProgressSnapshot {
+                transfer_id: o.transfer_id,
+                file_name: o.file_name.clone(),
+                is_upload,
+                bytes_done: 0,
+                total_bytes: o.total_size,
+                progress_pct: 0,
+                speed_mbps: 0.0,
+                preparing: false,
+            }),
+            SenderState::Sending(s) => {
+                let done_chunks = s.acked_chunk.max(s.next_send_chunk);
+                let bytes_done =
+                    (u64::from(done_chunks) * u64::from(s.chunk_size)).min(s.total_size);
+                let progress_pct = bytes_done
+                    .saturating_mul(100)
+                    .checked_div(s.total_size)
+                    .map_or(100, |p| p.min(100) as u8);
+                let elapsed_secs = s.started_at.elapsed().as_secs_f64().max(0.05);
+                let speed_mbps = (bytes_done as f64) / elapsed_secs / 1_048_576.0;
+                Some(FileTransferProgressSnapshot {
+                    transfer_id: s.transfer_id,
+                    file_name: s.file_name.clone(),
+                    is_upload,
+                    bytes_done,
+                    total_bytes: s.total_size,
+                    progress_pct,
+                    speed_mbps,
+                    preparing: false,
+                })
+            }
+        }
     }
 
     /// Computes route-aware file transfer pacing rate in bytes/sec.
@@ -443,6 +509,7 @@ impl FileSender {
                         total_chunks: off.total_chunks,
                         acked_chunk: promote_acked,
                         next_send_chunk: promote_acked,
+                        started_at: now,
                         last_progress_at: now,
                         last_fast_retransmit_at: None,
                         last_toast_at: now,
@@ -914,6 +981,7 @@ struct ActiveIncoming {
     hasher: Sha256,
     bytes_written: u64,
     next_expected_chunk: u32,
+    started_at: Instant,
     reorder_buf: BTreeMap<u32, Vec<u8>>,
     chunks_since_ack: u32,
     last_ack_at: Instant,
@@ -954,6 +1022,29 @@ impl FileReceiver {
 
     pub fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Returns a lightweight progress snapshot for HUD rendering, or `None` when no incoming transfer is active.
+    pub fn active_progress(&self) -> Option<FileTransferProgressSnapshot> {
+        self.active.as_ref().map(|inc| {
+            let bytes_done = inc.bytes_written.min(inc.total_size);
+            let progress_pct = bytes_done
+                .saturating_mul(100)
+                .checked_div(inc.total_size)
+                .map_or(100, |p| p.min(100) as u8);
+            let elapsed_secs = inc.started_at.elapsed().as_secs_f64().max(0.05);
+            let speed_mbps = (bytes_done as f64) / elapsed_secs / 1_048_576.0;
+            FileTransferProgressSnapshot {
+                transfer_id: inc.transfer_id,
+                file_name: inc.file_name.clone(),
+                is_upload: false,
+                bytes_done,
+                total_bytes: inc.total_size,
+                progress_pct,
+                speed_mbps,
+                preparing: false,
+            }
+        })
     }
 
     pub fn active_reorder_len(&self) -> usize {
@@ -1206,6 +1297,7 @@ impl FileReceiver {
             hasher: Sha256::new(),
             bytes_written: 0,
             next_expected_chunk: 0,
+            started_at: now,
             reorder_buf: BTreeMap::new(),
             chunks_since_ack: 0,
             last_ack_at: now,
@@ -1877,5 +1969,67 @@ mod tests {
         )));
 
         let _ = fs::remove_dir(&junction);
+    }
+
+    #[test]
+    fn progress_snapshot_tracks_active_send_receive_and_clears_on_cancel() {
+        let td = TempDirGuard::new("progress_snap");
+        let src_file = td.path().join("sample.bin");
+        let payload = vec![0x5Au8; 64 * 1024];
+        fs::write(&src_file, &payload).unwrap();
+        let recv_dir = td.path().join("recv");
+        fs::create_dir_all(&recv_dir).unwrap();
+
+        let mut sender = FileSender::new(TransferDirection::ClientToHost, "远端");
+        let mut receiver = FileReceiver::new(recv_dir.clone());
+        assert!(sender.active_progress().is_none());
+        assert!(receiver.active_progress().is_none());
+
+        let _ = sender.enqueue_files(vec![src_file]);
+        // Wait briefly for Preparing -> Offering
+        let mut offer_pkts = Vec::new();
+        for _ in 0..200 {
+            let step = sender.poll_outbound(Instant::now(), RouteMode::DirectLan, 10, false);
+            if !step.packets.is_empty() {
+                offer_pkts.extend(step.packets);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!offer_pkts.is_empty(), "sender must emit Offer");
+        let offer_snap = sender.active_progress().expect("offering snapshot");
+        assert_eq!(offer_snap.file_name, "sample.bin");
+        assert_eq!(offer_snap.total_bytes, payload.len() as u64);
+        assert!(offer_snap.is_upload);
+
+        // Feed Offer to receiver -> receiver emits Ack & has active snapshot
+        let out = receiver.handle_packet(offer_pkts.remove(0));
+        assert!(receiver.active_progress().is_some());
+        let now = Instant::now();
+        for ack in out.packets {
+            let _ = sender.on_packet(ack, now, 10);
+        }
+        // Pump one tick so sender sends chunks
+        let s_step = sender.poll_outbound(Instant::now(), RouteMode::DirectLan, 10, false);
+        assert!(!s_step.packets.is_empty());
+        for pkt in s_step.packets.into_iter().take(2) {
+            let _ = receiver.handle_packet(pkt);
+        }
+        let rx_snap = receiver.active_progress().expect("receiving snapshot");
+        assert!(rx_snap.bytes_done > 0);
+        assert_eq!(rx_snap.total_bytes, payload.len() as u64);
+        assert!(!rx_snap.is_upload);
+
+        // Cancel both sides -> snapshots immediately clear to None and emit Cancel packets
+        assert!(matches!(
+            sender.cancel_all(),
+            Some(FileTransferPacket::Cancel { .. })
+        ));
+        assert!(matches!(
+            receiver.cancel_active(),
+            Some(FileTransferPacket::Cancel { .. })
+        ));
+        assert!(sender.active_progress().is_none());
+        assert!(receiver.active_progress().is_none());
     }
 }

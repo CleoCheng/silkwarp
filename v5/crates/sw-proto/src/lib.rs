@@ -6,6 +6,8 @@
 
 pub mod abr;
 pub mod audio;
+pub mod auth;
+pub mod clipboard_image;
 pub mod cursor;
 pub mod fec;
 pub mod file_transfer;
@@ -20,6 +22,15 @@ pub const PROTOCOL_VERSION: u8 = 1;
 pub const WIRE_HEADER_LEN: usize = 20;
 /// Safe default payload size per video shard (fits cleanly under 1360B Mesh / 1472B LAN MTU after AEAD + headers).
 pub const DEFAULT_MAX_SHARD_PAYLOAD: usize = 1140;
+/// Minimum negotiated/configured streaming frame rate.
+pub const MIN_TARGET_FPS: u16 = 30;
+/// Maximum negotiated/configured streaming frame rate (supports 60 / 120 / 144 Hz high-refresh monitors).
+pub const MAX_TARGET_FPS: u16 = 144;
+
+/// Clamps any target FPS value into the valid SilkWarp v5 streaming range `30..=144`.
+pub fn clamp_target_fps(fps: u16) -> u16 {
+    fps.clamp(MIN_TARGET_FPS, MAX_TARGET_FPS)
+}
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ProtoError {
@@ -82,6 +93,8 @@ pub enum PacketKind {
     SystemAction = 44,
     /// End-to-end encrypted drag-and-drop file transfer (`Offer`/`Chunk`/`Ack`/`Cancel`).
     FileTransfer = 45,
+    /// Fragmented SHA-256-verified bidirectional clipboard PNG image sync (`<= 4 MiB`).
+    ClipboardImage = 46,
     Ping = 50,
     Pong = 51,
     Disconnect = 52,
@@ -105,6 +118,7 @@ impl PacketKind {
             43 => Ok(Self::ClipboardText),
             44 => Ok(Self::SystemAction),
             45 => Ok(Self::FileTransfer),
+            46 => Ok(Self::ClipboardImage),
             50 => Ok(Self::Ping),
             51 => Ok(Self::Pong),
             52 => Ok(Self::Disconnect),
@@ -126,6 +140,10 @@ pub mod frame_flags {
     pub const CAPTURE_GDI_FALLBACK: u16 = 1 << 5;
     /// Host is applying a user-requested manual GPU-scale resolution override.
     pub const MANUAL_GPU_SCALED: u16 = 1 << 6;
+    /// Host has an active physical-screen privacy curtain (`WDA_EXCLUDEFROMCAPTURE`).
+    pub const PRIVACY_CURTAIN_ACTIVE: u16 = 1 << 7;
+    /// Host is capturing via Tier-2 WGC zero-copy GPU capture.
+    pub const CAPTURE_WGC_GPU: u16 = 1 << 8;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,10 +206,13 @@ pub struct HandshakePayload {
     pub target_fps: u16,
     pub target_bitrate_kbps: u32,
     pub supports_independent_cursor: bool,
+    /// Optional 32-byte HMAC-SHA256 PSK authentication tag appended at offset `60..92`.
+    pub auth_tag: Option<[u8; 32]>,
 }
 
 impl HandshakePayload {
     pub const ENCODED_LEN: usize = 32 + 16 + 1 + 2 + 2 + 2 + 4 + 1;
+    pub const AUTH_ENCODED_LEN: usize = Self::ENCODED_LEN + auth::HANDSHAKE_AUTH_TAG_LEN;
 
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.ephemeral_pubkey);
@@ -202,6 +223,9 @@ impl HandshakePayload {
         out.extend_from_slice(&self.target_fps.to_le_bytes());
         out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
         out.push(u8::from(self.supports_independent_cursor));
+        if let Some(tag) = &self.auth_tag {
+            out.extend_from_slice(tag);
+        }
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
@@ -218,6 +242,15 @@ impl HandshakePayload {
         let target_fps = u16::from_le_bytes([buf[53], buf[54]]);
         let target_bitrate_kbps = u32::from_le_bytes([buf[55], buf[56], buf[57], buf[58]]);
         let supports_independent_cursor = buf[59] != 0;
+        let auth_tag = if buf.len() == Self::ENCODED_LEN {
+            None
+        } else if buf.len() >= Self::AUTH_ENCODED_LEN {
+            let mut tag = [0u8; 32];
+            tag.copy_from_slice(&buf[Self::ENCODED_LEN..Self::AUTH_ENCODED_LEN]);
+            Some(tag)
+        } else {
+            return Err(ProtoError::Corrupted("truncated handshake auth tag"));
+        };
         Ok(Self {
             ephemeral_pubkey,
             session_nonce,
@@ -227,6 +260,7 @@ impl HandshakePayload {
             target_fps,
             target_bitrate_kbps,
             supports_independent_cursor,
+            auth_tag,
         })
     }
 }
@@ -582,6 +616,12 @@ pub enum RemoteSystemAction {
     OpenExplorer = 8,
     /// Request remote host to push its clipboard `CF_HDROP` files/folders back to the client.
     PullClipboardFiles = 9,
+    /// Toggle host physical-screen privacy curtain (`WDA_EXCLUDEFROMCAPTURE`).
+    TogglePrivacyCurtain = 10,
+    /// Idempotently enable host physical-screen privacy curtain.
+    EnablePrivacyCurtain = 11,
+    /// Idempotently disable host physical-screen privacy curtain.
+    DisablePrivacyCurtain = 12,
 }
 
 impl RemoteSystemAction {
@@ -596,6 +636,9 @@ impl RemoteSystemAction {
             7 => Ok(Self::AltTab),
             8 => Ok(Self::OpenExplorer),
             9 => Ok(Self::PullClipboardFiles),
+            10 => Ok(Self::TogglePrivacyCurtain),
+            11 => Ok(Self::EnablePrivacyCurtain),
+            12 => Ok(Self::DisablePrivacyCurtain),
             _ => Err(ProtoError::Corrupted("unknown system action")),
         }
     }
@@ -861,10 +904,28 @@ mod tests {
             target_fps: 144,
             target_bitrate_kbps: 35_000,
             supports_independent_cursor: true,
+            auth_tag: None,
         };
         let mut buf = Vec::new();
         hs.encode(&mut buf);
+        assert_eq!(buf.len(), HandshakePayload::ENCODED_LEN);
         assert_eq!(HandshakePayload::decode(&buf).unwrap(), hs);
+
+        // 92-byte authenticated HandshakePayload round-trip + truncated 61..91B rejection
+        let hs_auth = HandshakePayload {
+            auth_tag: Some([0x7Eu8; 32]),
+            ..hs.clone()
+        };
+        buf.clear();
+        hs_auth.encode(&mut buf);
+        assert_eq!(buf.len(), HandshakePayload::AUTH_ENCODED_LEN);
+        assert_eq!(HandshakePayload::decode(&buf).unwrap(), hs_auth);
+        for trunc in (HandshakePayload::ENCODED_LEN + 1)..HandshakePayload::AUTH_ENCODED_LEN {
+            assert!(
+                HandshakePayload::decode(&buf[..trunc]).is_err(),
+                "truncated auth tag length {trunc} must be rejected"
+            );
+        }
 
         let rc = ControlReconfig {
             target_bitrate_kbps: 18_500,
@@ -974,8 +1035,28 @@ mod tests {
             Ok(RemoteSystemAction::PullClipboardFiles)
         );
         assert_eq!(RemoteSystemAction::PullClipboardFiles as u8, 9);
+        assert_eq!(
+            RemoteSystemAction::from_u8(10),
+            Ok(RemoteSystemAction::TogglePrivacyCurtain)
+        );
+        assert_eq!(
+            RemoteSystemAction::from_u8(11),
+            Ok(RemoteSystemAction::EnablePrivacyCurtain)
+        );
+        assert_eq!(
+            RemoteSystemAction::from_u8(12),
+            Ok(RemoteSystemAction::DisablePrivacyCurtain)
+        );
         assert!(RemoteSystemAction::from_u8(0).is_err());
-        assert!(RemoteSystemAction::from_u8(10).is_err());
+        assert!(RemoteSystemAction::from_u8(13).is_err());
+        assert_eq!(PacketKind::from_u8(46), Ok(PacketKind::ClipboardImage));
+        assert_eq!(frame_flags::PRIVACY_CURTAIN_ACTIVE, 1 << 7);
+        assert_eq!(frame_flags::CAPTURE_WGC_GPU, 1 << 8);
+        assert_eq!(clamp_target_fps(15), 30);
+        assert_eq!(clamp_target_fps(60), 60);
+        assert_eq!(clamp_target_fps(120), 120);
+        assert_eq!(clamp_target_fps(144), 144);
+        assert_eq!(clamp_target_fps(240), 144);
     }
 
     #[test]

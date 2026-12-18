@@ -320,6 +320,22 @@ mod win_impl {
             out_height: u32,
             direction: ColorConversionDirection,
         ) -> Result<Self> {
+            Self::new_scaled_with_fps(
+                device, context, in_width, in_height, out_width, out_height, direction, 60,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_scaled_with_fps(
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            in_width: u32,
+            in_height: u32,
+            out_width: u32,
+            out_height: u32,
+            direction: ColorConversionDirection,
+            fps: u32,
+        ) -> Result<Self> {
             let video_device: ID3D11VideoDevice = device
                 .cast()
                 .context("ID3D11Device does not expose ID3D11VideoDevice")?;
@@ -330,6 +346,10 @@ mod win_impl {
             let in_h = in_height.max(64);
             let out_w = out_width.max(64);
             let out_h = out_height.max(64);
+            let clamped_fps = fps.clamp(
+                u32::from(sw_proto::MIN_TARGET_FPS),
+                u32::from(sw_proto::MAX_TARGET_FPS),
+            );
             unsafe {
                 // Prefer OPTIMAL_QUALITY (multi-tap GPU scaling & high-precision chroma) with safe fallbacks.
                 let usage_tiers = [
@@ -342,10 +362,16 @@ mod win_impl {
                 for usage in usage_tiers {
                     let content_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-                        InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                        InputFrameRate: DXGI_RATIONAL {
+                            Numerator: clamped_fps,
+                            Denominator: 1,
+                        },
                         InputWidth: in_w,
                         InputHeight: in_h,
-                        OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                        OutputFrameRate: DXGI_RATIONAL {
+                            Numerator: clamped_fps,
+                            Denominator: 1,
+                        },
                         OutputWidth: out_w,
                         OutputHeight: out_h,
                         Usage: usage,
@@ -800,6 +826,10 @@ mod win_impl {
             bitrate_kbps: u32,
         ) -> Result<Self> {
             ensure_mf_initialized()?;
+            let fps = fps.clamp(
+                u32::from(sw_proto::MIN_TARGET_FPS),
+                u32::from(sw_proto::MAX_TARGET_FPS),
+            );
             // Hardware YUV420 encoders require even pixel dimensions.
             let src_width = (src_width & !1).max(64);
             let src_height = (src_height & !1).max(64);
@@ -920,7 +950,7 @@ mod win_impl {
                 let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             }
 
-            let converter = GpuColorConverter::new_scaled_with_direction(
+            let converter = GpuColorConverter::new_scaled_with_fps(
                 &device,
                 &context,
                 src_width,
@@ -928,6 +958,7 @@ mod win_impl {
                 width,
                 height,
                 ColorConversionDirection::BgraToNv12,
+                fps,
             )?;
             // Pre-allocate a 3-surface GPU NV12 ring buffer so encoding never allocates VRAM per frame!
             let nv12_pool = vec![
@@ -993,6 +1024,10 @@ mod win_impl {
 
         pub fn encoded_dimensions(&self) -> (u32, u32) {
             (self.width, self.height)
+        }
+
+        pub fn target_fps(&self) -> u32 {
+            self.fps
         }
 
         /// Dynamically updates target bitrate, 1.5x peak headroom, 500ms VBV, and (when runtime-modifiable)
@@ -1862,6 +1897,76 @@ mod tests {
         if !tested_any && std::env::var_os("CI").is_some() {
             return;
         }
-        assert!(tested_any, "at least one of HEVC or H.264 MF encoders must initialize on Windows");
+        assert!(tested_any, "at least one MF hardware encoder must initialize");
+    }
+
+    #[test]
+    fn t_fps_02_mf_encoder_supports_120_and_144_hz_high_refresh() {
+        let Ok(dev) = create_hardware_d3d11_device() else {
+            return;
+        };
+        let ctx = unsafe { dev.GetImmediateContext().expect("immediate context") };
+        if GpuColorConverter::new_scaled_with_fps(
+            &dev,
+            &ctx,
+            640,
+            360,
+            640,
+            360,
+            ColorConversionDirection::BgraToNv12,
+            144,
+        )
+        .is_err()
+        {
+            return;
+        }
+        let Ok(bgra) = create_gpu_texture(&dev, 640, 360, DXGI_FORMAT_B8G8R8A8_UNORM) else {
+            return;
+        };
+        let pattern = vec![0x66u8; 640 * 360 * 4];
+        unsafe {
+            ctx.UpdateSubresource(&bgra, 0, None, pattern.as_ptr().cast(), 640 * 4, 0);
+        }
+
+        for target_fps in [120u32, 144u32] {
+            let enc_res = MfHardwareEncoder::new(
+                dev.clone(),
+                ctx.clone(),
+                VideoCodec::Hevc,
+                640,
+                360,
+                target_fps,
+                35_000,
+            )
+            .or_else(|_| {
+                MfHardwareEncoder::new(
+                    dev.clone(),
+                    ctx.clone(),
+                    VideoCodec::H264,
+                    640,
+                    360,
+                    target_fps,
+                    35_000,
+                )
+            });
+            let Ok(mut enc) = enc_res else {
+                if std::env::var_os("CI").is_some() {
+                    return;
+                }
+                panic!("MF hardware encoder failed to initialize at {target_fps}fps");
+            };
+            assert_eq!(enc.target_fps(), target_fps);
+            let mut got_packet = false;
+            for i in 0..8 {
+                let pkts = enc
+                    .encode_bgra(&bgra, i == 0)
+                    .expect("high-refresh encode_bgra must succeed");
+                if pkts.iter().any(|p| !p.bytes.is_empty()) {
+                    got_packet = true;
+                    break;
+                }
+            }
+            assert!(got_packet, "encoder must emit frames at {target_fps}fps");
+        }
     }
 }

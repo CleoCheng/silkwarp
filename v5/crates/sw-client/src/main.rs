@@ -18,6 +18,7 @@ use sw_audio_win::{list_audio_output_devices, WasapiAudioPlayer};
 use sw_codec_win::{create_hardware_d3d11_device, MfHardwareDecoder};
 use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
+    clipboard_image::{ClipboardImageAssembler, ClipboardImageChunk},
     cursor::{CursorShape, CursorState},
     fec::{FecFrameAssembler, ReassembledFrame},
     file_transfer::{
@@ -30,17 +31,19 @@ use sw_proto::{
 use sw_render_win::{
     hotkeys::{
         format_conflict_summary, load_hotkey_overrides, probe_hotkey_conflicts_with_overrides,
-        HotkeyOverrides, ResolvedHotkeys,
+        HotkeyFileWatcher, HotkeyOverrides, ResolvedHotkeys,
     },
-    HudAction, HudTelemetry, NativeViewerWindow, StreamScaleReason, ViewerEvent,
+    HudAction, HudFileTransferProgress, HudTelemetry, NativeViewerWindow, StreamScaleReason,
+    ViewerEvent,
 };
 use sw_transport::{
-    clipboard::ClipboardSync, connect_client_smart, connect_client_smart_with_relay_hint, now_us,
-    resolve_ipv4_endpoints, EncryptedUdpSession, ReceiverTelemetry,
+    clipboard::{ClipboardImageTxQueue, ClipboardPayload, ClipboardSync},
+    connect_client_smart, connect_client_smart_with_relay_hint, now_us, resolve_ipv4_endpoints,
+    EncryptedUdpSession, ReceiverTelemetry,
 };
 use tokio::net::lookup_host;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "sw-client", about = "SilkWarp v5 Native Single-Process Remote Viewer")]
 struct Args {
     /// Optional direct Host UDP address (e.g. 127.0.0.1:19850 or 10.144.0.11:19850)
@@ -82,6 +85,33 @@ struct Args {
     /// Headless real-hardware end-to-end benchmark duration in seconds (0 = open GUI viewer)
     #[arg(long, default_value_t = 0)]
     bench_seconds: u64,
+}
+
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("connect", &self.connect)
+            .field("relay", &self.relay)
+            .field("host_id", &self.host_id)
+            .field(
+                "secret",
+                if self.secret.trim().is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("force_relay", &self.force_relay)
+            .field("codec", &self.codec)
+            .field("fps", &self.fps)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("no_audio", &self.no_audio)
+            .field("audio_device", &self.audio_device)
+            .field("audio_volume", &self.audio_volume)
+            .field("no_ars", &self.no_ars)
+            .field("bench_seconds", &self.bench_seconds)
+            .finish()
+    }
 }
 
 /// Derives display-friendly ARS scale percentage (`100` / `75` / `50`) from live stream width vs native width.
@@ -394,8 +424,50 @@ fn remote_action_toast(act: RemoteSystemAction) -> &'static str {
         RemoteSystemAction::LockScreen => "✓ 已发送远程锁屏",
         RemoteSystemAction::CtrlAltDel => "✓ 已发送安全注意序列 (Ctrl+Alt+Del)",
         RemoteSystemAction::PullClipboardFiles => "📥 正在向远端请求拉取剪贴板文件...",
+        RemoteSystemAction::TogglePrivacyCurtain => "正在切换远端防窥黑屏...",
+        RemoteSystemAction::EnablePrivacyCurtain => "正在开启远端防窥黑屏...",
+        RemoteSystemAction::DisablePrivacyCurtain => "正在关闭远端防窥黑屏...",
         _ => "✓ 快捷指令已发送",
     }
+}
+
+fn resolve_client_secret(cli_secret: &str) -> String {
+    if !cli_secret.trim().is_empty() {
+        return cli_secret.trim().to_string();
+    }
+    if let Ok(s) = std::env::var("SILKWARP_V5_SECRET") {
+        if !s.trim().is_empty() {
+            return s.trim().to_string();
+        }
+    }
+    std::env::var("SILKWARP_NETWORK_SECRET")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn capture_backend_label_from_flags(flags: u16, display_is_gdi: bool) -> String {
+    if (flags & frame_flags::CAPTURE_GDI_FALLBACK) != 0 || display_is_gdi {
+        "GDI兼容".to_string()
+    } else if (flags & frame_flags::CAPTURE_WGC_GPU) != 0 {
+        "WGC零拷贝".to_string()
+    } else {
+        "DXGI零拷贝".to_string()
+    }
+}
+
+fn build_hud_transfer_progress(
+    sender: &file_sender::FileSender,
+    receiver: &file_sender::FileReceiver,
+) -> Option<HudFileTransferProgress> {
+    let snap = sender
+        .active_progress()
+        .or_else(|| receiver.active_progress())?;
+    Some(HudFileTransferProgress {
+        file_name: snap.file_name,
+        is_upload: snap.is_upload,
+        progress_pct: snap.progress_pct,
+        speed_mbps: snap.speed_mbps,
+    })
 }
 
 /// Formats the viewer titlebar shortcut hint dynamically from user-configured `ResolvedHotkeys`.
@@ -525,28 +597,26 @@ async fn main() -> Result<()> {
         direct_addrs.push("127.0.0.1:19850".parse()?);
     }
 
-    let effective_secret = if args.secret.trim().is_empty() {
-        std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
-    } else {
-        args.secret.clone()
-    };
+    let effective_secret = resolve_client_secret(&args.secret);
+    let requested_fps = sw_proto::clamp_target_fps(args.fps);
     let t0 = Instant::now();
     let mut session = connect_client_smart(
         &direct_addrs,
         &relay_addrs,
         args.host_id.trim(),
-        effective_secret.trim(),
+        &effective_secret,
         args.force_relay,
         codec,
         3840,
         2160,
-        args.fps,
+        requested_fps,
         args.bitrate_kbps,
         Duration::from_secs(6),
     )
     .await?;
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let neg = session.negotiated.clone();
+    let active_codec_label = neg.preferred_codec.name().to_ascii_uppercase();
     tracing::info!(
         host = %session.peer_addr(),
         route = session.route_mode().label(),
@@ -556,6 +626,7 @@ async fn main() -> Result<()> {
         codec = neg.preferred_codec.name(),
         fps = neg.target_fps,
         bitrate_kbps = neg.target_bitrate_kbps,
+        psk_auth = !effective_secret.is_empty(),
         "Connected via SilkWarp v5 AEAD UDP"
     );
 
@@ -598,8 +669,10 @@ async fn main() -> Result<()> {
     } else {
         HotkeyOverrides::default()
     };
-    let resolved_hotkeys = ResolvedHotkeys::from_overrides(&hk_overrides);
-    let title_hotkey_hint = format_title_hotkey_hint(&resolved_hotkeys);
+    let mut resolved_hotkeys = ResolvedHotkeys::from_overrides(&hk_overrides);
+    let mut hotkey_watcher = HotkeyFileWatcher::new(resolved_hotkeys.clone());
+    let mut last_hotkey_watch = Instant::now();
+    let mut title_hotkey_hint = format_title_hotkey_hint(&resolved_hotkeys);
 
     let mut startup_hotkey_conflict = false;
     let mut viewer = if args.bench_seconds == 0 {
@@ -637,6 +710,14 @@ async fn main() -> Result<()> {
             scale_reason: StreamScaleReason::None,
             passthrough_active: false,
             resolution_overridden: false,
+            loss_permille: 0,
+            nack_recovered: 0,
+            fec_recovered: 0,
+            codec_name: active_codec_label.clone(),
+            capture_backend_tag: "DXGI零拷贝".to_string(),
+            rx_bitrate_kbps: 0,
+            privacy_curtain_active: false,
+            file_transfer: None,
         });
         let hk_report = probe_hotkey_conflicts_with_overrides(&hk_overrides);
         if hk_report.conflict_count > 0 {
@@ -782,7 +863,16 @@ async fn main() -> Result<()> {
     let mut last_rx_packet_at = Instant::now();
     let mut last_video_frame_at = Instant::now();
     let mut clipboard_sync = ClipboardSync::new();
+    let mut clip_img_asm = ClipboardImageAssembler::new();
+    let mut clip_img_tx = ClipboardImageTxQueue::new();
+    let mut clip_img_buf: Vec<u8> = Vec::with_capacity(1100);
     let mut last_clipboard_poll = Instant::now();
+    let mut last_loss_permille: u16 = 0;
+    let mut privacy_curtain_active = false;
+    let mut pending_curtain_enable_at: Option<Instant> = None;
+    let mut last_transfer_hud_refresh = Instant::now();
+    let mut last_transfer_active_hud = false;
+    let mut force_hud_refresh = false;
     let mut awaiting_keyframe = false;
     let mut awaiting_keyframe_since: Option<Instant> = None;
     let mut consecutive_decode_errors: u32 = 0;
@@ -856,7 +946,7 @@ async fn main() -> Result<()> {
         if let Some(v) = viewer.as_mut() {
             // 1. Handle floating HUD toolbar mouse actions (works even when remote app steals hotkeys!)
             let hud_actions = v.poll_hud_actions();
-            let mut hud_needs_refresh = false;
+            let mut hud_needs_refresh = std::mem::take(&mut force_hud_refresh);
             for hact in hud_actions {
                 match hact {
                     HudAction::ToggleFullscreen => {
@@ -1098,13 +1188,82 @@ async fn main() -> Result<()> {
                         hud_needs_refresh = true;
                     }
                     HudAction::SendClipboard => {
-                        if let Some(cp) = clipboard_sync.capture_current_now() {
-                            let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
-                            cp.encode(&mut cp_buf);
-                            let _ = session.send_packet(PacketKind::ClipboardText, 0, &cp_buf).await;
-                            v.show_hud_toast("✓ 已推送剪贴板至远程");
+                        match clipboard_sync.capture_current_payload_now() {
+                            Some(ClipboardPayload::Text(cp)) => {
+                                let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
+                                cp.encode(&mut cp_buf);
+                                let _ = session
+                                    .send_packet(PacketKind::ClipboardText, 0, &cp_buf)
+                                    .await;
+                                v.show_hud_toast("✓ 已推送剪贴板文字至远程");
+                            }
+                            Some(ClipboardPayload::Image {
+                                image_id,
+                                png_bytes,
+                                ..
+                            }) => {
+                                let chunks = clip_img_tx.enqueue(image_id, &png_bytes);
+                                if chunks > 0 {
+                                    v.show_hud_toast(&format!(
+                                        "✓ 正在推送剪贴板图片（{} KB）至远程",
+                                        (png_bytes.len() / 1024).max(1)
+                                    ));
+                                } else {
+                                    v.show_hud_toast("⚠ 剪贴板图片超过 4MB 上限，无法推送");
+                                }
+                            }
+                            None => {
+                                v.show_hud_toast("当前剪贴板无文字或图片内容");
+                            }
+                        }
+                    }
+                    HudAction::TogglePrivacyCurtain => {
+                        let gdi_now = (last_frame_flags & frame_flags::CAPTURE_GDI_FALLBACK) != 0
+                            || is_active_display_gdi(&display_list, active_display_index);
+                        if !privacy_curtain_active && gdi_now {
+                            pending_curtain_enable_at = None;
+                            v.show_hud_toast(
+                                "⚠ 远端为 GDI 兼容采集或系统不支持防窥黑屏，已安全拒绝开启",
+                            );
                         } else {
-                            v.show_hud_toast("当前剪贴板无文字内容");
+                            let target_act = if privacy_curtain_active {
+                                pending_curtain_enable_at = None;
+                                RemoteSystemAction::DisablePrivacyCurtain
+                            } else {
+                                pending_curtain_enable_at = Some(Instant::now());
+                                RemoteSystemAction::EnablePrivacyCurtain
+                            };
+                            let _ = session
+                                .send_packet(PacketKind::SystemAction, 0, &[target_act as u8])
+                                .await;
+                            v.show_hud_toast(if privacy_curtain_active {
+                                "正在关闭远端防窥黑屏..."
+                            } else {
+                                "正在开启远端防窥黑屏..."
+                            });
+                        }
+                    }
+                    HudAction::CancelFileTransfer => {
+                        let mut cancelled = false;
+                        if let Some(cancel) = file_sender.cancel_all() {
+                            ft_buf.clear();
+                            cancel.encode(&mut ft_buf);
+                            let _ = session
+                                .send_packet(PacketKind::FileTransfer, 0, &ft_buf)
+                                .await;
+                            cancelled = true;
+                        }
+                        if let Some(cancel) = file_receiver.cancel_active() {
+                            ft_buf.clear();
+                            cancel.encode(&mut ft_buf);
+                            let _ = session
+                                .send_packet(PacketKind::FileTransfer, 0, &ft_buf)
+                                .await;
+                            cancelled = true;
+                        }
+                        if cancelled {
+                            v.show_hud_toast("✓ 已取消当前文件传输");
+                            hud_needs_refresh = true;
                         }
                     }
                     HudAction::RemoteAction(act) => {
@@ -1287,10 +1446,37 @@ async fn main() -> Result<()> {
                         v.toggle_hud_expanded();
                     }
                     ViewerEvent::RemoteAction(act) => {
-                        let _ = session
-                            .send_packet(PacketKind::SystemAction, 0, &[act as u8])
-                            .await;
-                        v.show_hud_toast(remote_action_toast(act));
+                        if act == RemoteSystemAction::TogglePrivacyCurtain {
+                            let gdi_now = (last_frame_flags & frame_flags::CAPTURE_GDI_FALLBACK) != 0
+                                || is_active_display_gdi(&display_list, active_display_index);
+                            if !privacy_curtain_active && gdi_now {
+                                pending_curtain_enable_at = None;
+                                v.show_hud_toast(
+                                    "⚠ 远端为 GDI 兼容采集或系统不支持防窥黑屏，已安全拒绝开启",
+                                );
+                            } else {
+                                let target_act = if privacy_curtain_active {
+                                    pending_curtain_enable_at = None;
+                                    RemoteSystemAction::DisablePrivacyCurtain
+                                } else {
+                                    pending_curtain_enable_at = Some(Instant::now());
+                                    RemoteSystemAction::EnablePrivacyCurtain
+                                };
+                                let _ = session
+                                    .send_packet(PacketKind::SystemAction, 0, &[target_act as u8])
+                                    .await;
+                                v.show_hud_toast(if privacy_curtain_active {
+                                    "正在关闭远端防窥黑屏..."
+                                } else {
+                                    "正在开启远端防窥黑屏..."
+                                });
+                            }
+                        } else {
+                            let _ = session
+                                .send_packet(PacketKind::SystemAction, 0, &[act as u8])
+                                .await;
+                            v.show_hud_toast(remote_action_toast(act));
+                        }
                     }
                     ViewerEvent::DropFiles(paths) => {
                         dropped_files_batch.extend(paths);
@@ -1318,17 +1504,81 @@ async fn main() -> Result<()> {
                     let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                 }
             }
+            // Mid-stream lock-free hot reload of %APPDATA%\SilkWarpV5\hotkeys.json every 1.5s
+            if last_hotkey_watch.elapsed() >= Duration::from_millis(1500) {
+                last_hotkey_watch = Instant::now();
+                if let Some((new_overrides, new_hotkeys)) =
+                    hotkey_watcher.poll_if_changed_with_overrides()
+                {
+                    let exited_passthrough =
+                        passthrough_mode && !new_hotkeys.has_passthrough_toggle_binding();
+                    if exited_passthrough {
+                        passthrough_mode = false;
+                        v.set_passthrough_mode(false);
+                    }
+                    resolved_hotkeys = new_hotkeys.clone();
+                    title_hotkey_hint = format_title_hotkey_hint(&resolved_hotkeys);
+                    v.set_hotkeys(new_hotkeys);
+                    let hk_report = probe_hotkey_conflicts_with_overrides(&new_overrides);
+                    v.set_hotkey_conflicts(format_conflict_summary(&hk_report, 3));
+                    let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                    let gdi_disp = is_active_display_gdi(&display_list, active_display_index);
+                    let (scale_reason, scale_pct) = if decoded_frames > 0 {
+                        classify_stream_scale(
+                            last_frame_flags,
+                            stream_w,
+                            native_w,
+                            remote_res_modified,
+                            gdi_disp,
+                        )
+                    } else {
+                        (StreamScaleReason::None, 100)
+                    };
+                    let scale_tag = format_title_scale_tag(scale_reason, scale_pct);
+                    let fps_now = (window_frames_in_period as f64)
+                        / last_title_update.elapsed().as_secs_f64().max(0.1);
+                    v.set_title(&format!(
+                        "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
+                        route_cn,
+                        stream_w,
+                        stream_h,
+                        scale_tag,
+                        fps_now.min(144.0),
+                        current_rx_kbps as f64 / 1000.0,
+                        rtt_ms,
+                        title_hotkey_hint
+                    ));
+                    v.show_hud_toast(if exited_passthrough {
+                        "✓ 快捷键已热更新 · 透传热键已禁用，已自动退出全键透传"
+                    } else {
+                        "✓ 快捷键配置已热更新"
+                    });
+                    hud_needs_refresh = true;
+                }
+            }
+            let transfer_active_now = file_sender.is_active_or_queued() || file_receiver.is_active();
+            if transfer_active_now != last_transfer_active_hud {
+                last_transfer_active_hud = transfer_active_now;
+                last_transfer_hud_refresh = Instant::now();
+                hud_needs_refresh = true;
+            } else if transfer_active_now
+                && last_transfer_hud_refresh.elapsed() >= Duration::from_millis(250)
+            {
+                last_transfer_hud_refresh = Instant::now();
+                hud_needs_refresh = true;
+            }
             if hud_needs_refresh {
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
                 let fps_now = (window_frames_in_period as f64)
                     / last_title_update.elapsed().as_secs_f64().max(0.1);
+                let gdi_disp = is_active_display_gdi(&display_list, active_display_index);
                 let (scale_reason, scale_pct) = if decoded_frames > 0 {
                     classify_stream_scale(
                         last_frame_flags,
                         stream_w,
                         native_w,
                         remote_res_modified,
-                        is_active_display_gdi(&display_list, active_display_index),
+                        gdi_disp,
                     )
                 } else {
                     (StreamScaleReason::None, 100)
@@ -1348,6 +1598,17 @@ async fn main() -> Result<()> {
                     scale_reason,
                     passthrough_active: passthrough_mode,
                     resolution_overridden: remote_res_modified,
+                    loss_permille: last_loss_permille,
+                    nack_recovered: assembler.nack_recovered_frames,
+                    fec_recovered: assembler.total_recovered_shards,
+                    codec_name: active_codec_label.clone(),
+                    capture_backend_tag: capture_backend_label_from_flags(
+                        last_frame_flags,
+                        gdi_disp,
+                    ),
+                    rx_bitrate_kbps: current_rx_kbps,
+                    privacy_curtain_active,
+                    file_transfer: build_hud_transfer_progress(&file_sender, &file_receiver),
                 });
             }
             if v.is_closed() {
@@ -1415,16 +1676,52 @@ async fn main() -> Result<()> {
             send_receiver_outcome(&session, &mut viewer, &mut ft_buf, outcome).await;
         }
 
-        // Automatic bidirectional local -> remote UTF-8 clipboard sync (loop-free)
+        // Automatic bidirectional local -> remote UTF-8 text & PNG image clipboard sync (loop-free)
         if args.bench_seconds == 0
             && reconnect_rx.is_none()
             && last_clipboard_poll.elapsed() >= Duration::from_millis(450)
         {
             last_clipboard_poll = Instant::now();
-            if let Some(cp) = clipboard_sync.poll_local_change() {
-                let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
-                cp.encode(&mut cp_buf);
-                let _ = session.send_packet(PacketKind::ClipboardText, 0, &cp_buf).await;
+            clip_img_asm.gc_expired(Instant::now());
+            if let Some(payload) = clipboard_sync.poll_local_payload() {
+                match payload {
+                    ClipboardPayload::Text(cp) => {
+                        let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
+                        cp.encode(&mut cp_buf);
+                        let _ = session
+                            .send_packet(PacketKind::ClipboardText, 0, &cp_buf)
+                            .await;
+                    }
+                    ClipboardPayload::Image {
+                        image_id,
+                        png_bytes,
+                        ..
+                    } => {
+                        let chunks = clip_img_tx.enqueue(image_id, &png_bytes);
+                        tracing::info!(
+                            image_id,
+                            bytes = png_bytes.len(),
+                            chunks,
+                            "Queued local client clipboard PNG image for paced sync"
+                        );
+                    }
+                }
+            }
+        }
+        // Non-blocking route- & congestion-aware paced outbound clipboard image chunks (never stalls 0ms input/video!)
+        if args.bench_seconds == 0 && reconnect_rx.is_none() && !clip_img_tx.is_empty() {
+            let video_congested =
+                awaiting_keyframe || (current_rx_kbps > 0 && current_rx_kbps < 2_500);
+            for chunk in clip_img_tx.drain_paced_for_route(
+                Instant::now(),
+                session.route_mode(),
+                video_congested,
+            ) {
+                clip_img_buf.clear();
+                chunk.encode(&mut clip_img_buf);
+                let _ = session
+                    .send_packet(PacketKind::ClipboardImage, 0, &clip_img_buf)
+                    .await;
             }
         }
 
@@ -1472,6 +1769,11 @@ async fn main() -> Result<()> {
                         last_video_frame_at = Instant::now();
                         // Keep `target_bitrate_kbps: 0` so the host's gentle slow-start protects the
                         // first IDR after weak-link reconnect (ceiling is already in HandshakeHello).
+                        clip_img_asm = ClipboardImageAssembler::new();
+                        clip_img_tx.clear();
+                        privacy_curtain_active = false;
+                        pending_curtain_enable_at = None;
+                        force_hud_refresh = true;
                         let rc = ControlReconfig {
                             force_keyframe: true,
                             request_cursor_shape: true,
@@ -1590,7 +1892,7 @@ async fn main() -> Result<()> {
                         && consecutive_reconnect_attempts >= 2
                         && (consecutive_reconnect_attempts & 1) == 0);
                 let demoted_relay = last_failed_relay;
-                let fps_arg = args.fps;
+                let fps_arg = requested_fps;
                 let br_arg = active_bitrate_kbps;
                 std::thread::spawn(move || {
                     let res = tokio::runtime::Builder::new_current_thread()
@@ -1699,6 +2001,7 @@ async fn main() -> Result<()> {
             last_feedback = Instant::now();
             let report = telemetry.build_report(acked_frame_id, pending_pli);
             current_rx_kbps = report.rx_bitrate_kbps;
+            last_loss_permille = report.loss_permille;
             pending_pli = false;
             tracing::debug!(
                 acked = report.acked_frame_id,
@@ -1724,13 +2027,14 @@ async fn main() -> Result<()> {
                 window_frames_in_period = 0;
                 last_title_update = Instant::now();
                 let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                let gdi_disp = is_active_display_gdi(&display_list, active_display_index);
                 let (scale_reason, scale_pct) = if decoded_frames > 0 {
                     classify_stream_scale(
                         last_frame_flags,
                         stream_w,
                         native_w,
                         remote_res_modified,
-                        is_active_display_gdi(&display_list, active_display_index),
+                        gdi_disp,
                     )
                 } else {
                     (StreamScaleReason::None, 100)
@@ -1762,6 +2066,17 @@ async fn main() -> Result<()> {
                     scale_reason,
                     passthrough_active: passthrough_mode,
                     resolution_overridden: remote_res_modified,
+                    loss_permille: last_loss_permille,
+                    nack_recovered: assembler.nack_recovered_frames,
+                    fec_recovered: assembler.total_recovered_shards,
+                    codec_name: active_codec_label.clone(),
+                    capture_backend_tag: capture_backend_label_from_flags(
+                        last_frame_flags,
+                        gdi_disp,
+                    ),
+                    rx_bitrate_kbps: current_rx_kbps,
+                    privacy_curtain_active,
+                    file_transfer: build_hud_transfer_progress(&file_sender, &file_receiver),
                 });
             }
         }
@@ -1853,16 +2168,17 @@ async fn main() -> Result<()> {
                                             ));
                                         }
                                         let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
+                                        let gdi_disp = is_active_display_gdi(
+                                            &display_list,
+                                            active_display_index,
+                                        );
                                         let (dl_scale_reason, dl_scale_pct) =
                                             classify_stream_scale(
                                                 last_frame_flags,
                                                 new_w,
                                                 new_w,
                                                 remote_res_modified,
-                                                is_active_display_gdi(
-                                                    &display_list,
-                                                    active_display_index,
-                                                ),
+                                                gdi_disp,
                                             );
                                         v.update_hud_telemetry(HudTelemetry {
                                             route_label: route_cn.to_string(),
@@ -1883,6 +2199,20 @@ async fn main() -> Result<()> {
                                             scale_reason: dl_scale_reason,
                                             passthrough_active: passthrough_mode,
                                             resolution_overridden: remote_res_modified,
+                                            loss_permille: last_loss_permille,
+                                            nack_recovered: assembler.nack_recovered_frames,
+                                            fec_recovered: assembler.total_recovered_shards,
+                                            codec_name: active_codec_label.clone(),
+                                            capture_backend_tag: capture_backend_label_from_flags(
+                                                last_frame_flags,
+                                                gdi_disp,
+                                            ),
+                                            rx_bitrate_kbps: current_rx_kbps,
+                                            privacy_curtain_active,
+                                            file_transfer: build_hud_transfer_progress(
+                                                &file_sender,
+                                                &file_receiver,
+                                            ),
                                         });
                                     } else {
                                         let rtt_ms = (telemetry.last_rtt_us / 1000).max(4);
@@ -1948,6 +2278,28 @@ async fn main() -> Result<()> {
                             if clipboard_sync.apply_remote(&cp.text) {
                                 if let Some(v) = viewer.as_mut() {
                                     v.show_hud_toast("✓ 已同步远程剪贴板");
+                                }
+                            }
+                        }
+                    }
+                }
+                PacketKind::ClipboardImage => {
+                    if args.bench_seconds == 0 {
+                        if let Ok(chunk) = ClipboardImageChunk::decode(&body) {
+                            match clip_img_asm.push_chunk(&chunk) {
+                                Ok(Some(img)) => {
+                                    if clipboard_sync.apply_remote_image(&img.png_bytes) {
+                                        if let Some(v) = viewer.as_mut() {
+                                            v.show_hud_toast(&format!(
+                                                "✓ 已同步远程剪贴板图片（{} KB）",
+                                                (img.png_bytes.len() / 1024).max(1)
+                                            ));
+                                        }
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    tracing::debug!(%err, "Dropped malformed incoming clipboard image chunk");
                                 }
                             }
                         }
@@ -2077,6 +2429,30 @@ async fn main() -> Result<()> {
             acked_frame_id = frame.frame_id;
             let prev_frame_flags = last_frame_flags;
             last_frame_flags = frame.frame_flags;
+            let curtain_now = (frame.frame_flags & frame_flags::PRIVACY_CURTAIN_ACTIVE) != 0;
+            if curtain_now {
+                pending_curtain_enable_at = None;
+            } else if pending_curtain_enable_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(800))
+            {
+                pending_curtain_enable_at = None;
+                if let Some(v) = viewer.as_mut() {
+                    v.show_hud_toast(
+                        "⚠ 远端为 GDI 兼容采集或系统不支持防窥黑屏，已安全拒绝开启",
+                    );
+                }
+            }
+            if curtain_now != privacy_curtain_active {
+                privacy_curtain_active = curtain_now;
+                force_hud_refresh = true;
+                if let Some(v) = viewer.as_mut() {
+                    v.show_hud_toast(if privacy_curtain_active {
+                        "🛡 已开启远端防窥黑屏（物理屏已遮蔽，断开自动恢复）"
+                    } else {
+                        "✓ 已关闭远端防窥黑屏"
+                    });
+                }
+            }
             let is_kf = (frame.frame_flags & frame_flags::KEYFRAME) != 0;
             if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
                 cursor_separated_frames += 1;
@@ -2189,6 +2565,20 @@ async fn main() -> Result<()> {
                                 scale_reason: new_reason,
                                 passthrough_active: passthrough_mode,
                                 resolution_overridden: remote_res_modified,
+                                loss_permille: last_loss_permille,
+                                nack_recovered: assembler.nack_recovered_frames,
+                                fec_recovered: assembler.total_recovered_shards,
+                                codec_name: active_codec_label.clone(),
+                                capture_backend_tag: capture_backend_label_from_flags(
+                                    last_frame_flags,
+                                    gdi_display,
+                                ),
+                                rx_bitrate_kbps: current_rx_kbps,
+                                privacy_curtain_active,
+                                file_transfer: build_hud_transfer_progress(
+                                    &file_sender,
+                                    &file_receiver,
+                                ),
                             });
                         }
                     }

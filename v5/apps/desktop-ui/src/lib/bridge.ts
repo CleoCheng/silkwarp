@@ -32,13 +32,22 @@ export interface HotkeyConflictItem {
 export interface HotkeyConflictReport {
   /** Unix 时间戳（毫秒 UTC） */
   checkedAt: number;
-  /** 恒为 19 */
+  /** 恒为 20 */
   totalCount: number;
   /** items 中 conflicted === true 的数量 */
   conflictCount: number;
   /** items 中 customized === true 的数量 */
   customizedCount: number;
   items: HotkeyConflictItem[];
+}
+
+export type TargetFpsOption = 60 | 120 | 144;
+
+export function normalizeTargetFps(value: unknown): TargetFpsOption {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 60;
+  if (value >= 132) return 144;
+  if (value >= 90) return 120;
+  return 60;
 }
 
 export interface PersistedSession {
@@ -57,6 +66,7 @@ export interface PersistedSession {
   audioVolume: number;
   arsEnabled: boolean;
   clarityLock?: boolean;
+  targetFps?: number;
 }
 
 export interface HostServiceStatus {
@@ -171,6 +181,7 @@ export interface LaunchClientParams {
   forceRelay?: boolean;
   codec: 'hevc' | 'h264';
   fps: number;
+  targetFps?: number;
   bitrateKbps: number;
   audioDeviceId?: string;
   audioVolume?: number;
@@ -215,6 +226,7 @@ const EMPTY_SESSION: PersistedSession = {
   audioVolume: 100,
   arsEnabled: true,
   clarityLock: false,
+  targetFps: 60,
 };
 
 const MOCK_WEB_AUDIO_DEVICES: AudioOutputDevice[] = [
@@ -261,6 +273,7 @@ const WEB_PREVIEW_HOTKEYS: ReadonlyArray<DefaultHotkeySpec> = [
   { id: 'remote_lock_screen', defaultCombo: 'Ctrl+Alt+L', action: '锁定远程电脑', category: 'remote' },
   { id: 'remote_task_manager', defaultCombo: 'Ctrl+Alt+End', action: '打开远端任务管理器', category: 'remote' },
   { id: 'pull_clipboard_files', defaultCombo: 'Ctrl+Alt+Shift+V', action: '拉取远端剪贴板文件/文件夹', category: 'remote' },
+  { id: 'toggle_privacy_curtain', defaultCombo: 'Ctrl+Alt+B', action: '切换远端防窥黑屏', category: 'remote' },
   { id: 'disconnect_session', defaultCombo: 'Ctrl+Alt+Backspace', action: '断开当前远控会话', category: 'session' },
 ];
 
@@ -677,6 +690,7 @@ function readWebSession(): PersistedSession {
       audioVolume: clampAudioVolume(typeof parsed.audioVolume === 'number' ? parsed.audioVolume : 100),
       arsEnabled: parsed.arsEnabled !== false,
       clarityLock: Boolean(parsed.clarityLock),
+      targetFps: normalizeTargetFps(parsed.targetFps),
       autoUpdate: parsed.autoUpdate !== false,
     };
   } catch {
@@ -730,7 +744,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.23',
+    appVersion: '5.0.0-beta.24',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -905,6 +919,7 @@ export async function loginControlPlane(params: LoginParams): Promise<PersistedS
     audioVolume: prev.audioVolume,
     arsEnabled: prev.arsEnabled,
     clarityLock: Boolean(prev.clarityLock),
+    targetFps: normalizeTargetFps(prev.targetFps),
   };
   localStorage.setItem('sw5_web_session', JSON.stringify(sess));
   return sess;
@@ -1056,8 +1071,20 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
   }
   const session = readWebSession();
   const effectiveClarityLock = params.clarityLock ?? Boolean(session.clarityLock);
+  const rawFps = params.targetFps ?? params.fps;
+  const effectiveTargetFps = normalizeTargetFps(
+    typeof rawFps === 'number' && Number.isFinite(rawFps) ? rawFps : session.targetFps
+  );
+  let sessionChanged = false;
   if (params.clarityLock !== undefined && Boolean(session.clarityLock) !== params.clarityLock) {
     session.clarityLock = params.clarityLock;
+    sessionChanged = true;
+  }
+  if (normalizeTargetFps(session.targetFps) !== effectiveTargetFps) {
+    session.targetFps = effectiveTargetFps;
+    sessionChanged = true;
+  }
+  if (sessionChanged) {
     try {
       localStorage.setItem('sw5_web_session', JSON.stringify(session));
     } catch {
@@ -1065,7 +1092,7 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
     }
   }
   const vol = clampAudioVolume(params.audioVolume ?? session.audioVolume);
-  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${Math.round(params.bitrateKbps / 1000)}M${effectiveClarityLock ? ' · 原画锁定' : ''} · 音量 ${vol}%)`;
+  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${effectiveTargetFps}Hz ${Math.round(params.bitrateKbps / 1000)}M${effectiveClarityLock ? ' · 原画锁定' : ''} · 音量 ${vol}%)`;
 }
 
 export async function startNativeHost(params: StartHostParams): Promise<string> {
@@ -1116,8 +1143,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.23',
-    latestVersion: '5.0.0-beta.23',
+    currentVersion: '5.0.0-beta.24',
+    latestVersion: '5.0.0-beta.24',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

@@ -15,12 +15,14 @@ extern "C" {
 #define SW_CODEC_AV1  3
 
 /* Frame flags matching sw_proto::frame_flags */
-#define SW_FLAG_KEYFRAME             (1u << 0)
-#define SW_FLAG_YUV444               (1u << 1)
-#define SW_FLAG_CURSOR_SEPARATED     (1u << 2)
-#define SW_FLAG_ARS_SCALED           (1u << 4)
-#define SW_FLAG_CAPTURE_GDI_FALLBACK (1u << 5)
-#define SW_FLAG_MANUAL_GPU_SCALED    (1u << 6)
+#define SW_FLAG_KEYFRAME               (1u << 0)
+#define SW_FLAG_YUV444                 (1u << 1)
+#define SW_FLAG_CURSOR_SEPARATED       (1u << 2)
+#define SW_FLAG_ARS_SCALED             (1u << 4)
+#define SW_FLAG_CAPTURE_GDI_FALLBACK   (1u << 5)
+#define SW_FLAG_MANUAL_GPU_SCALED      (1u << 6)
+#define SW_FLAG_PRIVACY_CURTAIN_ACTIVE (1u << 7)
+#define SW_FLAG_CAPTURE_WGC_GPU        (1u << 8)
 
 /* Touch phases for Android & HarmonyOS touchscreens */
 #define SW_TOUCH_DOWN   1
@@ -29,15 +31,18 @@ extern "C" {
 #define SW_TOUCH_CANCEL 4
 
 /* System actions matching sw_proto::RemoteSystemAction */
-#define SW_ACTION_LOCK_SCREEN          1
-#define SW_ACTION_SHOW_DESKTOP         2
-#define SW_ACTION_TASK_MANAGER         3
-#define SW_ACTION_CTRL_ALT_DEL         4
-#define SW_ACTION_TOGGLE_MUTE          5
-#define SW_ACTION_NEXT_MONITOR         6
-#define SW_ACTION_ALT_TAB              7
-#define SW_ACTION_OPEN_EXPLORER        8
-#define SW_ACTION_PULL_CLIPBOARD_FILES 9
+#define SW_ACTION_LOCK_SCREEN             1
+#define SW_ACTION_SHOW_DESKTOP            2
+#define SW_ACTION_TASK_MANAGER            3
+#define SW_ACTION_CTRL_ALT_DEL            4
+#define SW_ACTION_TOGGLE_MUTE             5
+#define SW_ACTION_NEXT_MONITOR            6
+#define SW_ACTION_ALT_TAB                 7
+#define SW_ACTION_OPEN_EXPLORER           8
+#define SW_ACTION_PULL_CLIPBOARD_FILES    9
+#define SW_ACTION_TOGGLE_PRIVACY_CURTAIN  10
+#define SW_ACTION_ENABLE_PRIVACY_CURTAIN  11
+#define SW_ACTION_DISABLE_PRIVACY_CURTAIN 12
 
 /* Route modes returned by SwClientStats.route_mode */
 #define SW_ROUTE_DIRECT_LAN   0

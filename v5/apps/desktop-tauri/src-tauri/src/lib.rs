@@ -75,6 +75,13 @@ struct PersistedSession {
     ars_enabled: bool,
     #[serde(default)]
     clarity_lock: bool,
+    /// Preferred viewer streaming refresh rate ceiling in FPS (60 / 120 / 144, default 60)
+    #[serde(default = "default_target_fps")]
+    target_fps: u16,
+}
+
+fn default_target_fps() -> u16 {
+    60
 }
 
 impl Default for PersistedSession {
@@ -95,6 +102,7 @@ impl Default for PersistedSession {
             audio_volume: default_audio_volume(),
             ars_enabled: true,
             clarity_lock: false,
+            target_fps: default_target_fps(),
         }
     }
 }
@@ -351,6 +359,8 @@ struct LaunchClientParams {
     audio_volume: Option<u8>,
     #[serde(default)]
     clarity_lock: Option<bool>,
+    #[serde(default)]
+    target_fps: Option<u16>,
 }
 
 #[derive(Deserialize)]
@@ -456,6 +466,11 @@ fn load_persisted_session() -> PersistedSession {
     let clamped_vol = clamp_audio_volume(sess.audio_volume);
     if clamped_vol != sess.audio_volume {
         sess.audio_volume = clamped_vol;
+        needs_save = true;
+    }
+    let clamped_fps = sess.target_fps.clamp(MIN_HOST_FPS, MAX_HOST_FPS);
+    if clamped_fps != sess.target_fps {
+        sess.target_fps = clamped_fps;
         needs_save = true;
     }
     if needs_save {
@@ -596,6 +611,23 @@ fn resolve_viewer_clarity_args(params: &LaunchClientParams, sess: &PersistedSess
     }
 }
 
+fn effective_viewer_fps(params: &LaunchClientParams, sess: &PersistedSession) -> u16 {
+    let raw = params
+        .target_fps
+        .or_else(|| (params.fps > 0).then_some(params.fps))
+        .unwrap_or(sess.target_fps);
+    raw.clamp(MIN_HOST_FPS, MAX_HOST_FPS)
+}
+
+fn resolve_viewer_secret<'a>(params: &'a LaunchClientParams, sess: &'a PersistedSession) -> &'a str {
+    params
+        .secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sess.network_secret.trim())
+}
+
 fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Result<String, String> {
     let bin = resolve_native_bin("sw-host")
         .ok_or_else(|| "未找到 sw-host 原生核心可执行文件，请检查安装包完整性".to_string())?;
@@ -606,15 +638,24 @@ fn spawn_host_internal(state: &NativeAppState, params: &StartHostParams) -> Resu
     let log_path = logs_dir_path().join("sw-host.log");
     let mut cmd = Command::new(&bin);
     configure_hidden_cmd(&mut cmd);
-    if let Ok(log_file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
+    if let Ok(log_file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&log_path)
+    {
         if let Ok(err_file) = log_file.try_clone() {
             cmd.stdout(Stdio::from(log_file));
             cmd.stderr(Stdio::from(err_file));
         }
     }
     cmd.args(build_host_args(params, &sess));
-    if !sess.relay_endpoints.is_empty() && !sess.device_id.is_empty() && !sess.network_secret.is_empty() {
-        cmd.env("SILKWARP_NETWORK_SECRET", &sess.network_secret);
+    // Pass shared secret ONLY via environment variable (never CLI args, never logs) for BOTH
+    // direct LAN PSK mutual authentication and public relay authentication.
+    let secret = sess.network_secret.trim();
+    if !secret.is_empty() {
+        cmd.env("SILKWARP_V5_SECRET", secret);
+        cmd.env("SILKWARP_NETWORK_SECRET", secret);
     }
 
     let child = cmd
@@ -649,7 +690,7 @@ fn ensure_user_host_running_default(state: &NativeAppState) {
     let default_params = StartHostParams {
         bind: format!("0.0.0.0:{DEFAULT_SW_HOST_PORT}"),
         codec: "hevc".to_string(),
-        fps: 60,
+        fps: MAX_HOST_FPS,
         bitrate_kbps: 20_000,
         audio_enabled: true,
         mute_host_on_connect: false,
@@ -2227,6 +2268,7 @@ async fn v5_login(
         prev_audio_volume,
         prev_ars_enabled,
         prev_clarity_lock,
+        prev_target_fps,
     ) = {
         let s = state.session.lock().unwrap();
         (
@@ -2237,6 +2279,7 @@ async fn v5_login(
             clamp_audio_volume(s.audio_volume),
             s.ars_enabled,
             s.clarity_lock,
+            s.target_fps.clamp(MIN_HOST_FPS, MAX_HOST_FPS),
         )
     };
 
@@ -2340,6 +2383,7 @@ async fn v5_login(
         audio_volume: prev_audio_volume,
         ars_enabled: prev_ars_enabled,
         clarity_lock: prev_clarity_lock,
+        target_fps: prev_target_fps,
     };
 
     {
@@ -3079,6 +3123,7 @@ fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
             ("remote_lock_screen", "Ctrl+Alt+L", "锁定远程电脑", "remote"),
             ("remote_task_manager", "Ctrl+Alt+End", "打开远端任务管理器", "remote"),
             ("pull_clipboard_files", "Ctrl+Alt+Shift+V", "拉取远端剪贴板文件/文件夹", "remote"),
+            ("toggle_privacy_curtain", "Ctrl+Alt+B", "切换远端防窥黑屏", "remote"),
             ("disconnect_session", "Ctrl+Alt+Backspace", "断开当前远控会话", "session"),
         ];
         let items: Vec<HotkeyConflictItemDto> = FALLBACK_HOTKEYS
@@ -3190,14 +3235,24 @@ async fn v5_launch_viewer(
         .ok_or_else(|| "未找到 sw-client 原生渲染器可执行文件".to_string())?;
     let sess = {
         let mut s = state.session.lock().unwrap();
+        let mut dirty = false;
+        let resolved_fps = effective_viewer_fps(&params, &s);
+        if s.target_fps != resolved_fps {
+            s.target_fps = resolved_fps;
+            dirty = true;
+        }
         if let Some(lock) = params.clarity_lock {
             if s.clarity_lock != lock {
                 s.clarity_lock = lock;
-                save_persisted_session(&s);
+                dirty = true;
             }
+        }
+        if dirty {
+            save_persisted_session(&s);
         }
         s.clone()
     };
+    let effective_fps = effective_viewer_fps(&params, &sess);
 
     let mut cmd = Command::new(&bin);
     configure_hidden_cmd(&mut cmd);
@@ -3231,19 +3286,17 @@ async fn v5_launch_viewer(
         .filter(|s| !s.is_empty())
         .unwrap_or("");
 
-    let secret = params
-        .secret
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(sess.network_secret.as_str());
+    let secret = resolve_viewer_secret(&params, &sess);
 
     if !relay_csv.is_empty() && !target_host_id.is_empty() {
         cmd.args(["--relay", &relay_csv]);
         cmd.args(["--host-id", target_host_id]);
-        if !secret.is_empty() {
-            cmd.env("SILKWARP_NETWORK_SECRET", secret);
-        }
+    }
+    // Always forward shared secret ONLY via env var (NEVER CLI args, NEVER logs) for BOTH
+    // direct LAN PSK mutual authentication and public relay authentication.
+    if !secret.is_empty() {
+        cmd.env("SILKWARP_V5_SECRET", secret);
+        cmd.env("SILKWARP_NETWORK_SECRET", secret);
     }
     if params.force_relay.unwrap_or(false) {
         cmd.arg("--force-relay");
@@ -3253,7 +3306,7 @@ async fn v5_launch_viewer(
         "--codec",
         &params.codec,
         "--fps",
-        &params.fps.to_string(),
+        &effective_fps.to_string(),
         "--bitrate-kbps",
         &params.bitrate_kbps.to_string(),
     ]);
@@ -3635,6 +3688,7 @@ mod tests {
             audio_device_id: None,
             audio_volume: None,
             clarity_lock: None,
+            target_fps: None,
         };
         assert_eq!(
             resolve_viewer_audio_args(&params_fallback, &sess),
@@ -4078,8 +4132,15 @@ mod tests {
         let iso_path = dir.join("hotkeys.json");
 
         let dto = probe_hotkey_conflicts_dto_at(&iso_path);
-        assert_eq!(dto.total_count, 19);
-        assert_eq!(dto.items.len(), 19);
+        assert_eq!(dto.total_count, 20);
+        assert_eq!(dto.items.len(), 20);
+        let curtain = dto
+            .items
+            .iter()
+            .find(|i| i.id == "toggle_privacy_curtain")
+            .expect("toggle_privacy_curtain must be present");
+        assert_eq!(curtain.default_combo, "Ctrl+Alt+B");
+        assert_eq!(curtain.category, "remote");
         assert_eq!(dto.customized_count, 0);
         let counted_conflicts = dto.items.iter().filter(|x| x.conflicted).count();
         assert_eq!(dto.conflict_count, counted_conflicts);
@@ -4200,7 +4261,7 @@ mod tests {
 
         // 1. Baseline check without creating file
         let base = probe_hotkey_conflicts_dto_at(&iso_path);
-        assert_eq!(base.total_count, 19);
+        assert_eq!(base.total_count, 20);
         assert_eq!(base.customized_count, 0);
         assert!(!iso_path.exists());
 
@@ -4213,7 +4274,7 @@ mod tests {
                 "shift+alt+ctrl+p",
             )
             .expect("save custom hotkey must succeed");
-            assert_eq!(after_custom.total_count, 19);
+            assert_eq!(after_custom.total_count, 20);
             assert_eq!(after_custom.customized_count, 1);
             let pt = after_custom
                 .items
@@ -4308,10 +4369,10 @@ mod tests {
                     .disabled
             );
 
-            // 6. Full reset restores all 19 items and writes clean `{version:1, overrides:{}}`
+            // 6. Full reset restores all 20 items and writes clean `{version:1, overrides:{}}`
             let after_full = reset_hotkey_overrides_dto_at(&iso_path, None)
                 .expect("full reset must succeed");
-            assert_eq!(after_full.total_count, 19);
+            assert_eq!(after_full.total_count, 20);
             assert_eq!(after_full.customized_count, 0);
             assert!(after_full.items.iter().all(|i| !i.customized && !i.disabled));
             let persisted: serde_json::Value =
@@ -4349,5 +4410,79 @@ mod tests {
                 "signal_user_host_stop_event must wake Local\\SilkWarpV5UserHostStop_<pid> via OpenEventW+SetEvent"
             );
         }
+    }
+
+    #[test]
+    fn t_fps_01_target_fps_persistence_clamping_and_direct_lan_secret_forwarding() {
+        // 1. Backward compatibility: legacy beta.23 session JSON without targetFps defaults to 60
+        let legacy: PersistedSession = serde_json::from_str(
+            r#"{
+                "apiUrl": "https://example.invalid",
+                "token": "tok",
+                "username": "alice",
+                "displayName": "Alice",
+                "role": "admin",
+                "deviceId": "sw5-legacy",
+                "deviceName": "Workstation",
+                "meshIp": "10.0.0.2",
+                "relayEndpoints": [],
+                "networkSecret": "lan-psk-42"
+            }"#,
+        )
+        .expect("legacy session JSON must deserialize");
+        assert_eq!(legacy.target_fps, 60);
+
+        // 2. targetFps camelCase serialization roundtrip
+        let sess_144 = PersistedSession {
+            target_fps: 144,
+            network_secret: "lan-psk-42".to_string(),
+            ..PersistedSession::default()
+        };
+        let val = serde_json::to_value(&sess_144).expect("serialize PersistedSession");
+        assert_eq!(val["targetFps"], 144);
+
+        // 3. LaunchClientParams supports both fps and targetFps (with 30..=144 clamping)
+        let p_120: LaunchClientParams = serde_json::from_str(
+            r#"{"host":"192.168.1.50","port":19850,"codec":"hevc","fps":60,"targetFps":120,"bitrateKbps":25000}"#,
+        )
+        .expect("deserialize LaunchClientParams with targetFps");
+        assert_eq!(effective_viewer_fps(&p_120, &legacy), 120);
+
+        let p_over: LaunchClientParams = serde_json::from_str(
+            r#"{"host":"192.168.1.50","port":19850,"codec":"hevc","fps":60,"targetFps":360,"bitrateKbps":25000}"#,
+        )
+        .expect("deserialize LaunchClientParams with >144 targetFps");
+        assert_eq!(effective_viewer_fps(&p_over, &legacy), 144);
+
+        let p_low: LaunchClientParams = serde_json::from_str(
+            r#"{"host":"192.168.1.50","port":19850,"codec":"hevc","fps":10,"bitrateKbps":25000}"#,
+        )
+        .expect("deserialize LaunchClientParams with <30 fps");
+        assert_eq!(effective_viewer_fps(&p_low, &legacy), 30);
+
+        // 4. Direct LAN session (no relay_csv, no host_id) STILL resolves PSK from session
+        //    and NEVER puts secret into host CLI arguments!
+        assert_eq!(resolve_viewer_secret(&p_120, &legacy), "lan-psk-42");
+        let p_override_sec: LaunchClientParams = serde_json::from_str(
+            r#"{"host":"192.168.1.50","port":19850,"codec":"hevc","fps":144,"bitrateKbps":25000,"secret":"  explicit-psk  "}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_viewer_secret(&p_override_sec, &legacy), "explicit-psk");
+        let host_args = build_host_args(
+            &StartHostParams {
+                bind: "0.0.0.0:19850".to_string(),
+                codec: "hevc".to_string(),
+                fps: 144,
+                bitrate_kbps: 20_000,
+                audio_enabled: true,
+                mute_host_on_connect: false,
+                ars_enabled: true,
+            },
+            &sess_144,
+        );
+        assert!(
+            !host_args.iter().any(|a| a.contains("lan-psk-42")),
+            "host CLI args must NEVER contain plaintext secret"
+        );
     }
 }

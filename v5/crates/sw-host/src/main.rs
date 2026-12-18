@@ -9,6 +9,7 @@
 //!   - Multi-Platform Control: Multi-monitor live switch, Android/HarmonyOS multi-touch translation, bidirectional clipboard, remote system actions
 
 mod file_receiver;
+mod privacy_curtain;
 mod service;
 
 use anyhow::Result;
@@ -24,6 +25,7 @@ use sw_capture_win::{DxgiCapture, ResolutionSwitchOutcome};
 use sw_codec_win::MfHardwareEncoder;
 use sw_proto::{
     abr::{AbrConfig, AbrController, CongestionState, ResolutionScale},
+    clipboard_image::{ClipboardImageAssembler, ClipboardImageChunk},
     cursor::CursorShapeCache,
     file_transfer::FileTransferPacket,
     frame_flags,
@@ -33,8 +35,9 @@ use sw_proto::{
     TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
-    accept_client_with_relay, bind_udp_socket, clipboard::ClipboardSync,
-    complete_pending_host_handshake, now_us, resolve_ipv4_endpoints, EncryptedUdpSession,
+    accept_client_with_auth, bind_udp_socket,
+    clipboard::{ClipboardImageTxQueue, ClipboardPayload, ClipboardSync},
+    complete_pending_host_handshake_with_auth, now_us, resolve_ipv4_endpoints, EncryptedUdpSession,
     HostRecvEvent, HostRelayConfig, PendingHostHandshake,
 };
 use tokio::sync::{mpsc, Semaphore};
@@ -70,7 +73,7 @@ fn spawn_nack_retransmit(
     true
 }
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(name = "sw-host", about = "SilkWarp v5 Native Hardware Streaming Host")]
 struct Args {
     /// UDP bind address (default 0.0.0.0:19850)
@@ -135,15 +138,72 @@ struct Args {
     service_status: bool,
 }
 
+impl std::fmt::Debug for Args {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Args")
+            .field("bind", &self.bind)
+            .field("codec", &self.codec)
+            .field("fps", &self.fps)
+            .field("bitrate_kbps", &self.bitrate_kbps)
+            .field("monitor", &self.monitor)
+            .field("no_input_inject", &self.no_input_inject)
+            .field("no_audio", &self.no_audio)
+            .field("mute_host", &self.mute_host)
+            .field("no_ars", &self.no_ars)
+            .field("relay", &self.relay)
+            .field("host_id", &self.host_id)
+            .field(
+                "secret",
+                if self.secret.trim().is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("oneshot", &self.oneshot)
+            .field("service_run", &self.service_run)
+            .field("service_worker", &self.service_worker)
+            .finish()
+    }
+}
+
 static SERVICE_WORKER_MODE: AtomicBool = AtomicBool::new(false);
 
 enum HostControlMsg {
     Feedback(FeedbackReport),
     Reconfig(ControlReconfig),
     Clipboard(ClipboardTextPacket),
+    ClipboardImage(ClipboardImageChunk),
     SystemAction(RemoteSystemAction),
     Preempted(PendingHostHandshake),
     Disconnected,
+}
+
+fn host_on_secure_desktop() -> bool {
+    #[cfg(windows)]
+    {
+        sw_capture_win::desktop::current_input_desktop_name()
+            .as_deref()
+            .is_none_or(sw_capture_win::desktop::is_secure_desktop_name)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn resolve_host_secret(cli_secret: &str) -> String {
+    if !cli_secret.trim().is_empty() {
+        return cli_secret.trim().to_string();
+    }
+    if let Ok(s) = std::env::var("SILKWARP_V5_SECRET") {
+        if !s.trim().is_empty() {
+            return s.trim().to_string();
+        }
+    }
+    std::env::var("SILKWARP_NETWORK_SECRET")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -569,7 +629,11 @@ fn execute_system_action(action: RemoteSystemAction, host_muted: &mut bool) {
                 );
             }
         }
-        RemoteSystemAction::SwitchNextMonitor | RemoteSystemAction::PullClipboardFiles => {}
+        RemoteSystemAction::SwitchNextMonitor
+        | RemoteSystemAction::PullClipboardFiles
+        | RemoteSystemAction::TogglePrivacyCurtain
+        | RemoteSystemAction::EnablePrivacyCurtain
+        | RemoteSystemAction::DisablePrivacyCurtain => {}
     }
 }
 
@@ -916,16 +980,12 @@ fn init_tracing(service_worker: bool) {
 }
 
 fn build_fallback_service_config(args: &Args) -> service::ServiceHostConfig {
-    let secret = if args.secret.trim().is_empty() {
-        std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
-    } else {
-        args.secret.clone()
-    };
+    let secret = resolve_host_secret(&args.secret);
     service::ServiceHostConfig {
         schema_version: 1,
         bind: args.bind.to_string(),
         codec: args.codec.clone(),
-        fps: args.fps,
+        fps: sw_proto::clamp_target_fps(args.fps),
         bitrate_kbps: args.bitrate_kbps,
         monitor: args.monitor,
         audio_enabled: !args.no_audio,
@@ -940,7 +1000,7 @@ fn build_fallback_service_config(args: &Args) -> service::ServiceHostConfig {
 fn apply_service_config_to_args(args: &mut Args, cfg: &service::ServiceHostConfig) -> Result<()> {
     args.bind = cfg.bind.parse()?;
     args.codec = cfg.codec.clone();
-    args.fps = cfg.fps;
+    args.fps = sw_proto::clamp_target_fps(cfg.fps);
     args.bitrate_kbps = cfg.bitrate_kbps;
     args.monitor = cfg.monitor;
     args.no_audio = !cfg.audio_enabled;
@@ -953,7 +1013,15 @@ fn apply_service_config_to_args(args: &mut Args, cfg: &service::ServiceHostConfi
 }
 
 fn main() -> Result<()> {
+    // Panic guard: guarantee any active privacy curtain HWND is destroyed immediately even on panic.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        privacy_curtain::PrivacyCurtain::emergency_destroy_global();
+        prev_hook(info);
+    }));
+
     let mut args = Args::parse();
+    args.fps = sw_proto::clamp_target_fps(args.fps);
     let svc_cfg_path = args
         .service_config
         .clone()
@@ -1093,11 +1161,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         tracing::warn!(attempt = attempt + 1, "Waiting for DNS resolution of public sw-relay endpoint...");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let effective_secret = if args.secret.trim().is_empty() {
-        std::env::var("SILKWARP_NETWORK_SECRET").unwrap_or_default()
-    } else {
-        args.secret.clone()
-    };
+    let effective_secret = resolve_host_secret(&args.secret);
     let relay_cfg = if (!resolved_relays.is_empty() || !args.relay.is_empty())
         && !args.host_id.trim().is_empty()
     {
@@ -1105,7 +1169,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             relay_addrs: resolved_relays.clone(),
             relay_hostnames: args.relay.clone(),
             host_id: args.host_id.trim().to_string(),
-            secret: effective_secret.trim().to_string(),
+            secret: effective_secret.clone(),
         })
     } else {
         None
@@ -1120,6 +1184,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         bitrate_kbps = args.bitrate_kbps,
         audio = !args.no_audio,
         ars = !args.no_ars,
+        psk_auth = !effective_secret.is_empty(),
         public_relays = resolved_relays.len(),
         host_id = %args.host_id,
         "SilkWarp v5 native host ready; waiting for client handshake"
@@ -1137,6 +1202,8 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
          resources_active: &mut bool,
          orig_muted: &mut Option<bool>,
          cur_muted: &mut bool| {
+            // Unconditionally guarantee any active physical-screen privacy curtain is destroyed first!
+            privacy_curtain::PrivacyCurtain::emergency_destroy_global();
             // Mandatory display resolution restore BEFORE unplugging virtual display or early return!
             if capture.has_modified_resolution() {
                 capture.restore_display_resolution(false);
@@ -1189,13 +1256,14 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         height = cur_h;
 
         let session = if let Some(pending) = pending_handshake.take() {
-            match complete_pending_host_handshake(
+            match complete_pending_host_handshake_with_auth(
                 socket.clone(),
                 pending,
+                &effective_secret,
                 codec,
                 width as u16,
                 height as u16,
-                args.fps,
+                sw_proto::clamp_target_fps(args.fps),
                 args.bitrate_kbps,
             )
             .await
@@ -1213,13 +1281,14 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 }
             }
         } else {
-            let accept_fut = accept_client_with_relay(
+            let accept_fut = accept_client_with_auth(
                 socket.clone(),
                 relay_cfg.as_ref(),
+                &effective_secret,
                 codec,
                 width as u16,
                 height as u16,
-                args.fps,
+                sw_proto::clamp_target_fps(args.fps),
                 args.bitrate_kbps,
             );
             let stop_watch = async {
@@ -1450,7 +1519,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             shared_video_congested.clone(),
         ));
 
-        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(256);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(512);
         let rx_session = session.clone();
         let rx_relay_cfg = shared_relay_cfg.clone();
         let rx_no_input_inject = args.no_input_inject;
@@ -1511,6 +1580,11 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 let _ = ctrl_tx.try_send(HostControlMsg::Clipboard(cp));
                             }
                         }
+                        PacketKind::ClipboardImage => {
+                            if let Ok(chunk) = ClipboardImageChunk::decode(&body) {
+                                let _ = ctrl_tx.try_send(HostControlMsg::ClipboardImage(chunk));
+                            }
+                        }
                         PacketKind::SystemAction => {
                             if let Some(&code) = body.first() {
                                 if let Ok(act) = RemoteSystemAction::from_u8(code) {
@@ -1544,8 +1618,13 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         let mut cursor_cache = CursorShapeCache::new(64);
         let mut last_cursor_shape_payload: Option<Vec<u8>> = None;
         let mut clipboard_sync = ClipboardSync::new();
+        let mut clip_img_asm = ClipboardImageAssembler::new();
+        let mut clip_img_tx = ClipboardImageTxQueue::new();
+        let mut clip_img_buf = Vec::with_capacity(1100);
+        let mut privacy_curtain = privacy_curtain::PrivacyCurtain::new();
         let mut last_clipboard_poll = Instant::now();
-        let frame_interval = Duration::from_micros(1_000_000 / u64::from(neg.target_fps.max(1)));
+        let mut active_target_fps: u16 = sw_proto::clamp_target_fps(neg.target_fps);
+        let mut frame_interval = Duration::from_micros(1_000_000 / u64::from(active_target_fps));
         let mut frame_id: u32 = 1;
         let mut next_force_idr = true;
         let mut last_idr_at: Option<Instant> = None;
@@ -1592,10 +1671,45 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             }
             if last_clipboard_poll.elapsed() >= Duration::from_millis(450) {
                 last_clipboard_poll = Instant::now();
-                if let Some(cp) = clipboard_sync.poll_local_change() {
-                    let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
-                    cp.encode(&mut cp_buf);
-                    let _ = session.send_packet(PacketKind::ClipboardText, 0, &cp_buf).await;
+                clip_img_asm.gc_expired(Instant::now());
+                if let Some(payload) = clipboard_sync.poll_local_payload() {
+                    match payload {
+                        ClipboardPayload::Text(cp) => {
+                            let mut cp_buf = Vec::with_capacity(cp.text.len() + 12);
+                            cp.encode(&mut cp_buf);
+                            let _ = session
+                                .send_packet(PacketKind::ClipboardText, 0, &cp_buf)
+                                .await;
+                        }
+                        ClipboardPayload::Image {
+                            image_id,
+                            png_bytes,
+                            ..
+                        } => {
+                            let chunks = clip_img_tx.enqueue(image_id, &png_bytes);
+                            tracing::info!(
+                                image_id,
+                                bytes = png_bytes.len(),
+                                chunks,
+                                "Queued local host clipboard PNG image for paced sync"
+                            );
+                        }
+                    }
+                }
+            }
+            // Non-blocking route- & congestion-aware paced outbound clipboard image chunks (never stalls video/input!)
+            if !clip_img_tx.is_empty() {
+                let video_congested = shared_video_congested.load(Ordering::Relaxed);
+                for chunk in clip_img_tx.drain_paced_for_route(
+                    Instant::now(),
+                    session.route_mode(),
+                    video_congested,
+                ) {
+                    clip_img_buf.clear();
+                    chunk.encode(&mut clip_img_buf);
+                    let _ = session
+                        .send_packet(PacketKind::ClipboardImage, 0, &clip_img_buf)
+                        .await;
                 }
             }
             if let Some(cfg) = relay_cfg.as_ref() {
@@ -1679,7 +1793,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         height,
                                         enc_w,
                                         enc_h,
-                                        u32::from(neg.target_fps.max(1)),
+                                        u32::from(active_target_fps),
                                         decision.target_bitrate_kbps.max(800),
                                     ) {
                                         Ok(rebuilt) => {
@@ -1730,6 +1844,53 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         }
                     }
                     HostControlMsg::Reconfig(rc) => {
+                        if rc.target_fps > 0 {
+                            let req_fps = sw_proto::clamp_target_fps(rc.target_fps)
+                                .min(sw_proto::clamp_target_fps(args.fps));
+                            if req_fps != active_target_fps {
+                                let (enc_w, enc_h) = resolve_recovery_encode_dims(
+                                    manual_gpu_scale_override,
+                                    active_ars_scale,
+                                    width,
+                                    height,
+                                );
+                                match MfHardwareEncoder::new_scaled(
+                                    capture.device().clone(),
+                                    capture.context().clone(),
+                                    neg.preferred_codec,
+                                    width,
+                                    height,
+                                    enc_w,
+                                    enc_h,
+                                    u32::from(req_fps),
+                                    abr.current_bitrate_kbps().max(800),
+                                ) {
+                                    Ok(rebuilt) => {
+                                        encoder = rebuilt;
+                                        active_target_fps = req_fps;
+                                        frame_interval = Duration::from_micros(
+                                            1_000_000 / u64::from(active_target_fps),
+                                        );
+                                        consecutive_encode_errors = 0;
+                                        next_force_idr = true;
+                                        last_idr_at = None;
+                                        tracing::info!(
+                                            target_fps = active_target_fps,
+                                            enc_w,
+                                            enc_h,
+                                            "Client requested live target_fps reconfigure; rebuilt hardware encoder"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            %err,
+                                            req_fps,
+                                            "Failed to rebuild encoder for live target_fps change; keeping current fps"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if rc.target_bitrate_kbps > 0 {
                             let d = abr.set_user_target_bitrate(rc.target_bitrate_kbps);
                             // When user explicitly raises bitrate >= 3500 kbps, bypass 6s cooldown and snap back to Full!
@@ -1745,7 +1906,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                     height,
                                     width,
                                     height,
-                                    u32::from(neg.target_fps.max(1)),
+                                    u32::from(active_target_fps),
                                     d.target_bitrate_kbps.max(800),
                                 ) {
                                     Ok(rebuilt) => {
@@ -1793,7 +1954,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 &capture,
                                 &session,
                                 neg.preferred_codec,
-                                neg.target_fps,
+                                active_target_fps,
                                 active_monitor_idx,
                                 &mut abr,
                                 &mut encoder,
@@ -1810,6 +1971,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 "monitor_select",
                             )
                             .await;
+                            privacy_curtain.refresh_geometry();
                             tracing::info!(
                                 monitor = active_monitor_idx,
                                 rebuilt_ok,
@@ -1830,7 +1992,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         &capture,
                                         &session,
                                         neg.preferred_codec,
-                                        neg.target_fps,
+                                        active_target_fps,
                                         active_monitor_idx,
                                         &mut abr,
                                         &mut encoder,
@@ -1847,6 +2009,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         "resolution_restore",
                                     )
                                     .await;
+                                    privacy_curtain.refresh_geometry();
                                     tracing::info!(
                                         restored_os,
                                         width,
@@ -1881,7 +2044,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                             &capture,
                                             &session,
                                             neg.preferred_codec,
-                                            neg.target_fps,
+                                            active_target_fps,
                                             active_monitor_idx,
                                             &mut abr,
                                             &mut encoder,
@@ -1912,7 +2075,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                                     &capture,
                                                     &session,
                                                     neg.preferred_codec,
-                                                    neg.target_fps,
+                                                    active_target_fps,
                                                     active_monitor_idx,
                                                     &mut abr,
                                                     &mut encoder,
@@ -1929,6 +2092,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                                     "resolution_switch_rollback",
                                                 )
                                                 .await;
+                                            privacy_curtain.refresh_geometry();
                                             tracing::warn!(
                                                 rollback_ok,
                                                 width,
@@ -1936,6 +2100,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                                 "Rolled back host display resolution after encoder rebuild failure"
                                             );
                                         } else {
+                                            privacy_curtain.refresh_geometry();
                                             tracing::info!(
                                                 req_w,
                                                 req_h,
@@ -1956,7 +2121,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                                 &capture,
                                                 &session,
                                                 neg.preferred_codec,
-                                                neg.target_fps,
+                                                active_target_fps,
                                                 active_monitor_idx,
                                                 &mut abr,
                                                 &mut encoder,
@@ -2003,7 +2168,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                                 live_h,
                                                 sw,
                                                 sh,
-                                                u32::from(neg.target_fps.max(1)),
+                                                u32::from(active_target_fps),
                                                 abr.current_bitrate_kbps().max(800),
                                             ) {
                                                 Ok(rebuilt) => {
@@ -2080,7 +2245,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                     height,
                                     width,
                                     height,
-                                    u32::from(neg.target_fps.max(1)),
+                                    u32::from(active_target_fps),
                                     abr.current_bitrate_kbps().max(800),
                                 ) {
                                     Ok(rebuilt) => {
@@ -2148,10 +2313,73 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             "Synced incoming remote clipboard text to host"
                         );
                     }
+                    HostControlMsg::ClipboardImage(chunk) => {
+                        match clip_img_asm.push_chunk(&chunk) {
+                            Ok(Some(img)) => {
+                                let applied = clipboard_sync.apply_remote_image(&img.png_bytes);
+                                tracing::info!(
+                                    image_id = img.image_id,
+                                    bytes = img.png_bytes.len(),
+                                    applied,
+                                    "Synced incoming remote clipboard PNG image to host"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                tracing::debug!(%err, "Dropped malformed clipboard image chunk");
+                            }
+                        }
+                    }
                     HostControlMsg::SystemAction(act) => {
                         if act == RemoteSystemAction::PullClipboardFiles {
                             let _ = ft_tx.try_send(HostFileTransferCmd::PullClipboardFiles);
+                        } else if matches!(
+                            act,
+                            RemoteSystemAction::TogglePrivacyCurtain
+                                | RemoteSystemAction::EnablePrivacyCurtain
+                                | RemoteSystemAction::DisablePrivacyCurtain
+                        ) {
+                            let sec_desktop = host_on_secure_desktop();
+                            let res = match act {
+                                RemoteSystemAction::TogglePrivacyCurtain => {
+                                    privacy_curtain.toggle(capture.backend_name, sec_desktop)
+                                }
+                                RemoteSystemAction::EnablePrivacyCurtain => privacy_curtain
+                                    .enable(capture.backend_name, sec_desktop)
+                                    .map(|()| true),
+                                RemoteSystemAction::DisablePrivacyCurtain => {
+                                    privacy_curtain.disable();
+                                    Ok(false)
+                                }
+                                _ => unreachable!(),
+                            };
+                            match res {
+                                Ok(active) => {
+                                    tracing::info!(
+                                        active,
+                                        backend = capture.backend_name,
+                                        "Handled remote privacy curtain action"
+                                    );
+                                }
+                                Err(reason) => {
+                                    tracing::warn!(
+                                        %reason,
+                                        backend = capture.backend_name,
+                                        sec_desktop,
+                                        "Rejected privacy curtain activation safely"
+                                    );
+                                }
+                            }
+                            // Force an immediate frame so the client HUD receives updated PRIVACY_CURTAIN_ACTIVE flag.
+                            next_force_idr = true;
                         } else if !args.no_input_inject {
+                            if matches!(
+                                act,
+                                RemoteSystemAction::CtrlAltDel | RemoteSystemAction::LockScreen
+                            ) {
+                                // Safety invariant: ALWAYS destroy physical-screen curtain BEFORE entering SAS/Lock/Secure Desktop!
+                                privacy_curtain.disable();
+                            }
                             if act == RemoteSystemAction::SwitchNextMonitor {
                                 displays = capture.list_displays();
                                 if displays.len() > 1 {
@@ -2163,7 +2391,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                             &capture,
                                             &session,
                                             neg.preferred_codec,
-                                            neg.target_fps,
+                                            active_target_fps,
                                             active_monitor_idx,
                                             &mut abr,
                                             &mut encoder,
@@ -2180,6 +2408,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                             "switch_next_monitor",
                                         )
                                         .await;
+                                        privacy_curtain.refresh_geometry();
                                         tracing::info!(
                                             monitor = active_monitor_idx,
                                             rebuilt_ok,
@@ -2222,14 +2451,35 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             #[cfg(windows)]
             capture.observe_input_seq(INPUT_ACTIVITY_SEQ.load(Ordering::Relaxed));
 
+            let mut capture_errored = false;
             let mut captured = match capture.capture_next(timeout_ms) {
                 Ok(c) => c,
                 Err(err) => {
+                    capture_errored = true;
                     tracing::warn!(%err, "Transient capture error; guarded capture self-heal");
                     capture.handle_dxgi_failure(u32::from(active_monitor_idx), 0x8000_4005);
                     None
                 }
             };
+
+            // Privacy curtain continuous safety circuit breaker:
+            // Auto-destroys the curtain if capture degrades to Tier-3 GDI, switches to Secure Desktop,
+            // or suffers 3 consecutive capture errors / likely-black frames.
+            if privacy_curtain.is_active() {
+                let sec_desktop = host_on_secure_desktop();
+                #[cfg(windows)]
+                let black_detected = capture.is_likely_black_screen();
+                #[cfg(not(windows))]
+                let black_detected = false;
+                let frame_healthy = !capture_errored && !black_detected;
+                if privacy_curtain.record_capture_health(
+                    capture.backend_name,
+                    sec_desktop,
+                    frame_healthy,
+                ) {
+                    next_force_idr = true;
+                }
+            }
 
             // Live hot-plug resilience: whenever UU 超级屏 attaches/detaches, monitor resolution changes,
             // or DXGI <-> GDI switches adapters, immediately rebuild the hardware encoder on the new device & size!
@@ -2261,7 +2511,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     &capture,
                     &session,
                     neg.preferred_codec,
-                    neg.target_fps,
+                    active_target_fps,
                     active_monitor_idx,
                     &mut abr,
                     &mut encoder,
@@ -2278,6 +2528,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     "topology_change",
                 )
                 .await;
+                privacy_curtain.refresh_geometry();
             } else if capture.backend_name != last_backend_name {
                 last_backend_name = capture.backend_name;
                 displays = capture.list_displays();
@@ -2304,7 +2555,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         u32::from(active_monitor_idx),
                         width,
                         height,
-                        neg.target_fps,
+                        active_target_fps,
                     );
                 }
                 if capture.virtual_display_active() {
@@ -2324,7 +2575,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             &capture,
                             &session,
                             neg.preferred_codec,
-                            neg.target_fps,
+                            active_target_fps,
                             active_monitor_idx,
                             &mut abr,
                             &mut encoder,
@@ -2390,7 +2641,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 // keep 10s interval on WAN/P2P/Relay/high-RTT Mesh to preserve zero-stutter pacing!
                 let is_fast_lan = session.route_mode() == sw_transport::RouteMode::DirectLan
                     && shared_rtt_ms.load(Ordering::Relaxed) < 35;
-                let idr_interval = periodic_idr_interval_frames(neg.target_fps, is_fast_lan);
+                let idr_interval = periodic_idr_interval_frames(active_target_fps, is_fast_lan);
                 let periodic_idr = frame_id == 1 || frame_id % idr_interval == 0;
                 let idr_cooldown_ms =
                     u64::from(shared_rtt_ms.load(Ordering::Relaxed)).clamp(160, 450);
@@ -2427,7 +2678,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 height,
                                 enc_w,
                                 enc_h,
-                                u32::from(neg.target_fps.max(1)),
+                                u32::from(active_target_fps),
                                 abr.current_bitrate_kbps().max(800),
                             ) {
                                 encoder = rebuilt;
@@ -2451,9 +2702,14 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     }
                     if capture.backend_name == "gdi_gpu_fallback" {
                         flags |= frame_flags::CAPTURE_GDI_FALLBACK;
+                    } else if capture.backend_name == "wgc_gpu_capture" {
+                        flags |= frame_flags::CAPTURE_WGC_GPU;
                     }
                     if manual_gpu_scale_override.is_some() {
                         flags |= frame_flags::MANUAL_GPU_SCALED;
+                    }
+                    if privacy_curtain.is_active() {
+                        flags |= frame_flags::PRIVACY_CURTAIN_ACTIVE;
                     }
                     let mut frame_fec = abr.fec_ratio_permille();
                     if pkt.is_keyframe {
@@ -2486,6 +2742,11 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             }
         }
 
+        // CRITICAL safety invariant: ALWAYS destroy any active physical-screen privacy curtain on
+        // EVERY session exit (disconnect, preemption, graceful stop, error) so the host monitor
+        // can NEVER remain stranded black!
+        privacy_curtain.disable();
+
         audio_stop.store(true, Ordering::Relaxed);
         if let Some(t) = audio_task {
             let _ = t.join();
@@ -2516,6 +2777,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         }
     }
 
+    privacy_curtain::PrivacyCurtain::emergency_destroy_global();
     cleanup_session_resources(
         &mut capture,
         &mut session_resources_active,

@@ -38,6 +38,7 @@ pub enum HotkeyAction {
     RemoteLockScreen,
     RemoteTaskManager,
     PullClipboardFiles,
+    TogglePrivacyCurtain,
     DisconnectSession,
 }
 
@@ -101,7 +102,7 @@ pub struct HotkeyConflictItem {
 pub struct HotkeyConflictReport {
     /// Unix epoch milliseconds (UTC).
     pub checked_at: u64,
-    /// Always 19.
+    /// Always 20.
     pub total_count: usize,
     /// Count of `conflicted == true`.
     pub conflict_count: usize,
@@ -118,7 +119,7 @@ pub struct ResolvedHotkeys {
     passthrough_key: Option<(u32, u32)>,
 }
 
-/// Complete 19-entry deduplicated local viewer hotkey registry (1 action = 1 row).
+/// Complete 20-entry deduplicated local viewer hotkey registry (1 action = 1 row).
 ///
 /// Explicitly EXCLUDES:
 /// - Bare `F5`..`F9` (passed straight through to the remote host so browsers/IDEs/games work naturally)
@@ -303,6 +304,16 @@ pub const VIEWER_HOTKEYS: &[HotkeySpec] = &[
         category: "remote",
         hotkey_action: HotkeyAction::PullClipboardFiles,
         conflict_suggestion: "已被本机其他软件全局占用，可点击「修改」换键，或在悬浮工具条抽屉内点击「⬇ 拉取文件」",
+    },
+    HotkeySpec {
+        id: "toggle_privacy_curtain",
+        combo: "Ctrl+Alt+B",
+        mods: HK_MOD_CONTROL | HK_MOD_ALT,
+        vk: 0x42,
+        action: "切换远端防窥黑屏",
+        category: "remote",
+        hotkey_action: HotkeyAction::TogglePrivacyCurtain,
+        conflict_suggestion: "已被本机其他软件全局占用，可点击「修改」换键，或在悬浮工具条抽屉内点击「防窥黑屏」",
     },
     HotkeySpec {
         id: "disconnect_session",
@@ -995,7 +1006,7 @@ impl ResolvedHotkeys {
         Self::from_overrides(&HotkeyOverrides::default())
     }
 
-    /// Allocation-free hot-path key matcher (`O(N)`, `N <= 19`):
+    /// Allocation-free hot-path key matcher (`O(N)`, `N <= 20`):
     /// 1. If `passthrough_key == Some((mods, vk))`, returns `Some(TogglePassthrough)` in BOTH normal and passthrough modes.
     /// 2. If `passthrough_mode == true`, every other key returns `None` (passed straight through to remote).
     /// 3. Otherwise scans active bindings and returns the matched `HotkeyAction`.
@@ -1013,6 +1024,12 @@ impl ResolvedHotkeys {
             .map(|&(_, _, action)| action)
     }
 
+    /// Returns `true` if `toggle_passthrough` currently has an active key binding.
+    /// When `false`, callers MUST automatically exit passthrough mode to avoid trapping the user.
+    pub fn has_passthrough_toggle_binding(&self) -> bool {
+        self.passthrough_key.is_some()
+    }
+
     /// Returns the effective canonical combo for `id`, or `None` if disabled or unknown.
     pub fn combo_for(&self, id: &str) -> Option<&str> {
         self.combos
@@ -1024,6 +1041,62 @@ impl ResolvedHotkeys {
     /// Returns a UI-friendly combo string (`"已禁用"` when disabled or unknown).
     pub fn display_combo_for(&self, id: &str) -> &str {
         self.combo_for(id).unwrap_or("已禁用")
+    }
+}
+
+/// Lock-free, lightweight `(mtime, len)` file watcher for mid-stream hot-reloading of
+/// `%APPDATA%\SilkWarpV5\hotkeys.json` (zero file open / zero JSON parse when unchanged).
+#[derive(Debug, Clone)]
+pub struct HotkeyFileWatcher {
+    path: PathBuf,
+    last_stamp: Option<(SystemTime, u64)>,
+    last_resolved: ResolvedHotkeys,
+}
+
+impl HotkeyFileWatcher {
+    /// Creates a watcher targeting `default_hotkeys_file_path()` seeded with the initial bindings.
+    pub fn new(initial: ResolvedHotkeys) -> Self {
+        Self::from_path(default_hotkeys_file_path(), initial)
+    }
+
+    /// Creates a watcher targeting an arbitrary `hotkeys.json` path (used in unit tests).
+    pub fn from_path(path: PathBuf, initial: ResolvedHotkeys) -> Self {
+        let last_stamp = Self::stat_stamp(&path);
+        Self {
+            path,
+            last_stamp,
+            last_resolved: initial,
+        }
+    }
+
+    fn stat_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+        let meta = fs::metadata(path).ok()?;
+        let modified = meta.modified().ok()?;
+        Some((modified, meta.len()))
+    }
+
+    /// Polls file metadata (`mtime`, `len`) without locking or blocking.
+    ///
+    /// Returns `Some((overrides, resolved))` ONLY when the effective bindings genuinely changed
+    /// (handles edits, resets, deletions, and safely falls back to defaults on corrupted JSON).
+    pub fn poll_if_changed_with_overrides(&mut self) -> Option<(HotkeyOverrides, ResolvedHotkeys)> {
+        let stamp = Self::stat_stamp(&self.path);
+        if stamp == self.last_stamp {
+            return None;
+        }
+        self.last_stamp = stamp;
+        let overrides = load_hotkey_overrides_from(&self.path);
+        let resolved = ResolvedHotkeys::from_overrides(&overrides);
+        if resolved == self.last_resolved {
+            return None;
+        }
+        self.last_resolved = resolved.clone();
+        Some((overrides, resolved))
+    }
+
+    /// Convenience wrapper returning only the newly resolved bindings when changed.
+    pub fn poll_if_changed(&mut self) -> Option<ResolvedHotkeys> {
+        self.poll_if_changed_with_overrides().map(|(_, r)| r)
     }
 }
 
@@ -1267,7 +1340,7 @@ mod tests {
 
     #[test]
     fn t_hk_01_deduplicated_19_registry_invariants_and_roundtrip() {
-        assert_eq!(VIEWER_HOTKEYS.len(), 19);
+        assert_eq!(VIEWER_HOTKEYS.len(), 20);
         let mut ids = HashSet::new();
         let mut actions = HashSet::new();
         let mut combos = HashSet::new();
@@ -1714,9 +1787,9 @@ mod tests {
             },
         };
 
-        // 1. Baseline 19-item scan
+        // 1. Baseline 20-item scan
         let baseline = probe_hotkey_conflicts();
-        assert_eq!(baseline.total_count, 19);
+        assert_eq!(baseline.total_count, 20);
         assert_eq!(baseline.customized_count, 0);
         assert_eq!(
             baseline.conflict_count,
@@ -1788,7 +1861,7 @@ mod tests {
 
         // 3. Default probe detects conflict
         let during = probe_hotkey_conflicts();
-        assert_eq!(during.total_count, 19);
+        assert_eq!(during.total_count, 20);
         assert!(during.conflict_count >= 1);
         let item_during = during
             .items
@@ -1806,7 +1879,7 @@ mod tests {
             .overrides
             .insert(target_spec.id.to_string(), free_custom.canonical.clone());
         let rebound_report = probe_hotkey_conflicts_with_overrides(&ov_rebound);
-        assert_eq!(rebound_report.total_count, 19);
+        assert_eq!(rebound_report.total_count, 20);
         assert_eq!(rebound_report.customized_count, 1);
         let item_rebound = rebound_report
             .items
@@ -1826,7 +1899,7 @@ mod tests {
             .overrides
             .insert(target_spec.id.to_string(), String::new());
         let disabled_report = probe_hotkey_conflicts_with_overrides(&ov_disabled);
-        assert_eq!(disabled_report.total_count, 19);
+        assert_eq!(disabled_report.total_count, 20);
         assert_eq!(disabled_report.customized_count, 1);
         let item_disabled = disabled_report
             .items
@@ -1876,5 +1949,69 @@ mod tests {
             UnregisterHotKey(HWND::default(), 0x7F03)
                 .expect("post-check custom unregister must succeed");
         }
+    }
+
+    #[test]
+    fn t_hk_06_hot_reload_watcher_detects_edit_disable_delete_and_passthrough_safety() {
+        let unique = format!(
+            "sw_hk_watch_{}_{}",
+            std::process::id(),
+            HOTKEY_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hotkeys.json");
+
+        // 1. Initial watcher on missing file -> default 20 entries including toggle_privacy_curtain
+        let initial = ResolvedHotkeys::defaults();
+        assert_eq!(
+            initial.combo_for("toggle_privacy_curtain"),
+            Some("Ctrl+Alt+B")
+        );
+        assert_eq!(
+            initial.lookup(HK_MOD_CONTROL | HK_MOD_ALT, 0x42, false),
+            Some(HotkeyAction::TogglePrivacyCurtain)
+        );
+        assert!(initial.has_passthrough_toggle_binding());
+
+        let mut watcher = HotkeyFileWatcher::from_path(path.clone(), initial);
+        assert!(watcher.poll_if_changed().is_none());
+
+        // 2. Write custom override rebinding privacy curtain & disabling toggle_passthrough
+        let mut ov = HotkeyOverrides::default();
+        ov.overrides.insert(
+            "toggle_privacy_curtain".to_string(),
+            "Ctrl+Alt+Shift+B".to_string(),
+        );
+        ov.overrides
+            .insert("toggle_passthrough".to_string(), String::new());
+        save_hotkey_overrides_to(&path, &ov).unwrap();
+
+        let reloaded = watcher
+            .poll_if_changed()
+            .expect("watcher must detect newly written hotkeys.json");
+        assert_eq!(
+            reloaded.combo_for("toggle_privacy_curtain"),
+            Some("Ctrl+Alt+Shift+B")
+        );
+        assert!(
+            !reloaded.has_passthrough_toggle_binding(),
+            "disabled toggle_passthrough must signal passthrough escape guard"
+        );
+        // Immediate second poll with untouched file -> None (zero churn)
+        assert!(watcher.poll_if_changed().is_none());
+
+        // 3. Delete hotkeys.json (reset to defaults) -> watcher restores defaults cleanly
+        fs::remove_file(&path).unwrap();
+        let restored = watcher
+            .poll_if_changed()
+            .expect("watcher must detect deletion and revert to defaults");
+        assert_eq!(
+            restored.combo_for("toggle_privacy_curtain"),
+            Some("Ctrl+Alt+B")
+        );
+        assert!(restored.has_passthrough_toggle_binding());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

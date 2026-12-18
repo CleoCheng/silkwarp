@@ -31,6 +31,7 @@ import {
   ExternalLink,
   Lock,
   LockOpen,
+  EyeOff,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
@@ -57,6 +58,7 @@ import {
   loginControlPlane,
   logoutControlPlane,
   NativeRuntimeInfo,
+  normalizeTargetFps,
   resetHotkeyOverrides,
   restartElevatedHost,
   saveAudioPrefs,
@@ -66,6 +68,7 @@ import {
   startNativeHost,
   stopLegacyApollo,
   stopNativeHost,
+  TargetFpsOption,
   uninstallHostService,
   updateControlPlaneDevice,
   UpdateCheckResult,
@@ -147,6 +150,7 @@ export default function App() {
   const [directPort, setDirectPort] = useState('19850');
   const [directCodec, setDirectCodec] = useState<'hevc' | 'h264'>('hevc');
   const [defaultBitrate, setDefaultBitrate] = useState(20000);
+  const [targetFps, setTargetFps] = useState<TargetFpsOption>(60);
   const [clarityLock, setClarityLock] = useState(false);
   const [forceRelayMode, setForceRelayMode] = useState(false);
 
@@ -160,7 +164,7 @@ export default function App() {
   // Host daemon settings
   const [hostBind, setHostBind] = useState('0.0.0.0:19850');
   const [hostCodec, setHostCodec] = useState<'hevc' | 'h264'>('hevc');
-  const [hostFps, setHostFps] = useState(60);
+  const [hostFps, setHostFps] = useState(144);
   const [hostBitrate, setHostBitrate] = useState(20000);
   const [hostAudio, setHostAudio] = useState(true);
   const [hostAutoMute, setHostAutoMute] = useState(false);
@@ -744,6 +748,7 @@ export default function App() {
         );
         setHostArsEnabled(info.session.arsEnabled !== false);
         setClarityLock(Boolean(info.session.clarityLock));
+        setTargetFps(normalizeTargetFps(info.session.targetFps));
         if (info.suggestedApiUrl) {
           setLoginApiUrl(info.suggestedApiUrl);
         }
@@ -830,6 +835,7 @@ export default function App() {
       );
       setHostArsEnabled(sess.arsEnabled !== false);
       setClarityLock(Boolean(sess.clarityLock));
+      setTargetFps(normalizeTargetFps(sess.targetFps));
       setLoginPass('');
       setGuestMode(false);
       setBannerKind('ok');
@@ -852,6 +858,7 @@ export default function App() {
     const info = await getRuntimeInfo();
     setRuntime(info);
     setClarityLock(Boolean(info.session.clarityLock));
+    setTargetFps(normalizeTargetFps(info.session.targetFps));
     setDevices([]);
     setGuestMode(false);
     setBannerMsg('');
@@ -877,14 +884,15 @@ export default function App() {
           secret: sess?.networkSecret || '',
           forceRelay: useForceRelay,
           codec: directCodec,
-          fps: 60,
+          fps: targetFps,
+          targetFps,
           bitrateKbps: defaultBitrate,
           audioDeviceId,
           audioVolume,
           clarityLock,
         });
         setRuntime((prev) =>
-          prev ? { ...prev, session: { ...prev.session, clarityLock } } : prev
+          prev ? { ...prev, session: { ...prev.session, clarityLock, targetFps } } : prev
         );
         setBannerKind('ok');
         setBannerMsg(`${dev.name}：${msg}`);
@@ -907,7 +915,7 @@ export default function App() {
         setConnectingId(null);
       }
     },
-    [audioDeviceId, audioVolume, clarityLock, defaultBitrate, directCodec, forceRelayMode, runtime?.session]
+    [audioDeviceId, audioVolume, clarityLock, defaultBitrate, directCodec, forceRelayMode, runtime?.session, targetFps]
   );
 
   const openEditDeviceModal = useCallback((dev: ControlPlaneDevice) => {
@@ -981,6 +989,7 @@ export default function App() {
   const connectDirect = async () => {
     const cleanIp = directIp.trim() || '127.0.0.1';
     const port = Number(directPort) || 19850;
+    const sess = runtime?.session;
     setConnectingId('__direct__');
     setBannerKind('info');
     setBannerMsg(`正在连接 ${cleanIp}:${port}...`);
@@ -988,15 +997,17 @@ export default function App() {
       const msg = await launchNativeViewer({
         host: cleanIp,
         port,
+        secret: loggedIn ? sess?.networkSecret || '' : '',
         codec: directCodec,
-        fps: 60,
+        fps: targetFps,
+        targetFps,
         bitrateKbps: defaultBitrate,
         audioDeviceId,
         audioVolume,
         clarityLock,
       });
       setRuntime((prev) =>
-        prev ? { ...prev, session: { ...prev.session, clarityLock } } : prev
+        prev ? { ...prev, session: { ...prev.session, clarityLock, targetFps } } : prev
       );
       setBannerKind('ok');
       setBannerMsg(msg);
@@ -1434,7 +1445,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.23'}
+                v{runtime?.appVersion || '5.0.0-beta.24'}
               </span>
               <button
                 type="button"
@@ -1499,6 +1510,7 @@ export default function App() {
   const switchMonitorCombo = resolveEffectiveHotkey('switch_next_monitor');
   const cycleResCombo = resolveEffectiveHotkey('cycle_resolution');
   const passthroughCombo = resolveEffectiveHotkey('toggle_passthrough');
+  const privacyCurtainCombo = resolveEffectiveHotkey('toggle_privacy_curtain');
 
   return (
     <div className="sw-shell">
@@ -1580,7 +1592,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.23'}
+                v{runtime?.appVersion || '5.0.0-beta.24'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1644,10 +1656,10 @@ export default function App() {
               <div>
                 <h1 className="sw-page-title">我的设备（公网 / 局域网自动择优）</h1>
                 <p className="sw-page-sub">
-                  三路极速竞速：局域网自动发现直连（&lt;2ms）→ 公网 P2P 打洞 → 公网零知识高速中继 · 双向剪贴板 &amp; 断网自愈
+                  三路极速竞速：局域网直连（&lt;2ms）→ 公网 P2P 打洞 → 零知识加密中继 · PSK 双向鉴权 · 双向图文剪贴板 &amp; 悬浮条实时诊断
                 </p>
               </div>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <div className="sw-topbar-controls">
                 <div className="sw-seg" aria-label="默认画质档位">
                   {[
                     { label: '超清 35M', kbps: 35000 },
@@ -1662,6 +1674,24 @@ export default function App() {
                       onClick={() => setDefaultBitrate(item.kbps)}
                     >
                       {item.label}
+                    </button>
+                  ))}
+                </div>
+                <div
+                  className="sw-seg sw-fps-seg"
+                  role="group"
+                  aria-label="默认目标帧率"
+                  title="选择远控目标帧率（60Hz 省电均衡 / 120Hz 高刷丝滑 / 144Hz 电竞旗舰，发起连接时生效并自动记忆）"
+                >
+                  {([60, 120, 144] as const).map((fps) => (
+                    <button
+                      key={fps}
+                      type="button"
+                      aria-pressed={targetFps === fps}
+                      className={`sw-seg-btn sw-fps-btn ${targetFps === fps ? 'active' : ''}`}
+                      onClick={() => setTargetFps(fps)}
+                    >
+                      {fps}Hz
                     </button>
                   ))}
                 </div>
@@ -1859,19 +1889,37 @@ export default function App() {
                   原画锁定已开启：禁止远端 ARS 自动降分辨率，恒定原生清晰度
                 </span>
               )}
+              {targetFps > 60 && (
+                <span className="sw-tip-item sw-tip-fps-high">
+                  <Zap size={12} />
+                  {targetFps}Hz 高刷模式：发起连接后自动协商高帧率（零 VSync 零拷贝渲染）
+                </span>
+              )}
               <span className="sw-tip-item">
                 <FolderUp size={13} color="#38bdf8" />
-                拖入文件或文件夹自动打包直传桌面
+                拖入文件或文件夹直传桌面（悬浮条实时进度与取消）
               </span>
               <span className="sw-tip-item">
                 <Download size={13} color="#38bdf8" />
+                双向图文剪贴板同步 ·{' '}
                 {pullFilesCombo ? (
                   <>
                     <kbd className="sw-kbd">{pullFilesCombo}</kbd>
-                    或悬浮条拉取远端剪贴板文件
+                    拉取远端文件
                   </>
                 ) : (
-                  '悬浮工具条拉取远端剪贴板文件'
+                  '悬浮条拉取远端文件'
+                )}
+              </span>
+              <span className="sw-tip-item">
+                <EyeOff size={13} color="#a78bfa" />
+                {privacyCurtainCombo ? (
+                  <>
+                    <kbd className="sw-kbd">{privacyCurtainCombo}</kbd>
+                    远端防窥黑屏
+                  </>
+                ) : (
+                  '悬浮工具条开启防窥黑屏'
                 )}
               </span>
               <span className="sw-tip-item">
@@ -2506,11 +2554,12 @@ export default function App() {
                   </div>
                   <div className="sw-spec-row">
                     <span style={{ color: '#94a3b8' }}>目标帧率上限</span>
-                    <div className="sw-seg">
-                      {[60, 120].map((fps) => (
+                    <div className="sw-seg" role="group" aria-label="被控端目标帧率上限">
+                      {[60, 120, 144].map((fps) => (
                         <button
                           key={fps}
                           type="button"
+                          aria-pressed={hostFps === fps}
                           className={`sw-seg-btn ${hostFps === fps ? 'active' : ''}`}
                           onClick={() => setHostFps(fps)}
                         >

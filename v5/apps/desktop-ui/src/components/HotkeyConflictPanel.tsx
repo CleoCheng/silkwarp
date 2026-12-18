@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ArrowRight,
   Ban,
+  CheckCircle2,
+  EyeOff,
   Keyboard,
   Maximize2,
   Monitor,
@@ -203,6 +205,7 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
   const [recordPreview, setRecordPreview] = useState('');
   const [recordError, setRecordError] = useState('');
   const [actionError, setActionError] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
   const [mutatingOp, setMutatingOp] = useState<'save' | 'disable' | 'reset' | null>(null);
 
   const mutatingIdRef = useRef<string | null>(mutatingId);
@@ -211,8 +214,40 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
   const onSaveOverrideRef = useRef(onSaveOverride);
   onSaveOverrideRef.current = onSaveOverride;
 
+  const reportRef = useRef<HotkeyConflictReport | null>(report);
+  reportRef.current = report;
+
   const recordAttemptSeqRef = useRef(0);
   const savingRecordingRef = useRef(false);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showActionNotice = useCallback((text: string) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setActionNotice(text);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
+      setActionNotice('');
+    }, 5500);
+  }, []);
+
+  const clearActionNotice = useCallback(() => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setActionNotice('');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current !== null) {
+        window.clearTimeout(noticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const cancelRecording = useCallback(() => {
     recordAttemptSeqRef.current += 1;
@@ -223,17 +258,21 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
     setMutatingOp(null);
   }, []);
 
-  const startRecording = useCallback((id: string) => {
-    recordAttemptSeqRef.current += 1;
-    savingRecordingRef.current = false;
-    setActionError('');
-    setRecordPreview('');
-    setRecordError('');
-    setRecordingId(id);
-    if (document.activeElement instanceof HTMLElement) {
-      document.activeElement.blur();
-    }
-  }, []);
+  const startRecording = useCallback(
+    (id: string) => {
+      recordAttemptSeqRef.current += 1;
+      savingRecordingRef.current = false;
+      setActionError('');
+      clearActionNotice();
+      setRecordPreview('');
+      setRecordError('');
+      setRecordingId(id);
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+    },
+    [clearActionNotice]
+  );
 
   useEffect(() => {
     if (!recordingId) return;
@@ -311,6 +350,7 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       const combo = parts.join('+');
 
       const attemptSeq = ++recordAttemptSeqRef.current;
+      const targetId = recordingId;
       savingRecordingRef.current = true;
       setRecordPreview(combo);
       setRecordError('');
@@ -318,12 +358,18 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       setMutatingOp('save');
 
       onSaveOverrideRef
-        .current(recordingId, combo)
+        .current(targetId, combo)
         .then(() => {
           if (recordAttemptSeqRef.current !== attemptSeq) return;
+          const actionLabel = reportRef.current?.items.find((item) => item.id === targetId)?.action;
           setRecordingId(null);
           setRecordPreview('');
           setRecordError('');
+          showActionNotice(
+            actionLabel
+              ? `已将「${actionLabel}」快捷键更新为 ${combo}；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。`
+              : `已保存快捷键 ${combo}；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。`
+          );
         })
         .catch((err) => {
           if (recordAttemptSeqRef.current !== attemptSeq) return;
@@ -361,14 +407,21 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       window.removeEventListener('keyup', handleKeyUp, true);
       window.removeEventListener('blur', handleBlur);
     };
-  }, [recordingId, cancelRecording]);
+  }, [recordingId, cancelRecording, showActionNotice]);
 
   const handleDisable = async (id: string) => {
     cancelRecording();
     setActionError('');
+    clearActionNotice();
     setMutatingOp('disable');
+    const actionLabel = report?.items.find((item) => item.id === id)?.action;
     try {
       await onSaveOverride(id, '');
+      showActionNotice(
+        actionLabel
+          ? `已禁用「${actionLabel}」本地热键并透传远端；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。`
+          : '已禁用该本地热键并透传远端；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'
+      );
     } catch (err) {
       setActionError(formatErrorMessage(err));
     } finally {
@@ -379,9 +432,16 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
   const handleResetOne = async (id: string) => {
     cancelRecording();
     setActionError('');
+    clearActionNotice();
     setMutatingOp('reset');
+    const actionLabel = report?.items.find((item) => item.id === id)?.action;
     try {
       await onResetOverrides(id);
+      showActionNotice(
+        actionLabel
+          ? `已恢复「${actionLabel}」为默认快捷键；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。`
+          : '已恢复默认快捷键；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'
+      );
     } catch (err) {
       setActionError(formatErrorMessage(err));
     } finally {
@@ -392,9 +452,13 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
   const handleResetAll = async () => {
     cancelRecording();
     setActionError('');
+    clearActionNotice();
     setMutatingOp('reset');
     try {
       await onResetOverrides();
+      showActionNotice(
+        '已恢复全部 20 项默认快捷键；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'
+      );
     } catch (err) {
       setActionError(formatErrorMessage(err));
     } finally {
@@ -405,13 +469,14 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
   const handleRecheck = () => {
     cancelRecording();
     setActionError('');
+    clearActionNotice();
     onRecheck();
   };
 
   const hasConflicts = Boolean(report && report.conflictCount > 0);
   const isGlobalBusy = checking || mutatingId !== null;
 
-  // 三层稳定排序：冲突项置顶 -> 正常启用项居中 -> 已禁用项置底（组内保持 19 项注册表原序）
+  // 三层稳定排序：冲突项置顶 -> 正常启用项居中 -> 已禁用项置底（组内保持 20 项注册表原序）
   const sortedItems = report
     ? [
         ...report.items.filter((item) => item.conflicted),
@@ -433,6 +498,14 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       ? null
       : passthroughItem.combo
     : getDefaultHotkeyCombo('toggle_passthrough');
+
+  const privacyCurtainItem =
+    report?.items.find((item) => item.id === 'toggle_privacy_curtain') ?? null;
+  const privacyCurtainCombo = privacyCurtainItem
+    ? privacyCurtainItem.disabled || !privacyCurtainItem.combo
+      ? null
+      : privacyCurtainItem.combo
+    : getDefaultHotkeyCombo('toggle_privacy_curtain');
 
   return (
     <section
@@ -468,7 +541,7 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
             )}
           </div>
           <div className="sw-hotkey-sub">
-            实时检测本机第三方软件（微信 / QQ / 截图 / 显卡驱动等）是否全局占用了 SilkWarp 查看器热键；支持可视化录制修改组合键、一键禁用透传远端或恢复默认。
+            实时检测本机第三方软件（微信 / QQ / 截图 / 显卡驱动等）是否全局占用了 SilkWarp 查看器热键；支持可视化录制修改组合键、一键禁用透传远端或恢复默认，修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。
           </div>
         </div>
 
@@ -502,6 +575,22 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       </div>
 
       {error && <div className="sw-inline-note err">快捷键冲突检测失败：{error}</div>}
+      {actionNotice && (
+        <div className="sw-inline-note ok sw-hotkey-action-ok" role="status" aria-live="polite">
+          <span className="sw-hotkey-action-ok-text">
+            <CheckCircle2 size={14} />
+            <span>{actionNotice}</span>
+          </span>
+          <button
+            type="button"
+            className="sw-icon-btn sw-icon-btn-sm sw-hotkey-ok-dismiss"
+            aria-label="关闭成功提示"
+            onClick={clearActionNotice}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
       {actionError && (
         <div className="sw-inline-note err sw-hotkey-action-err" role="alert">
           <span className="sw-hotkey-action-err-text">
@@ -571,6 +660,27 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
             {passthroughCombo
               ? `开启后除退出键（${passthroughCombo}）外所有组合键全部透传给远端应用，顶部悬浮工具条同步琥珀高亮「透传中」，再次按下立即退出。`
               : '透传快捷键已禁用并交还远端，仍可在顶部悬浮工具条中一键开启或退出全键透传模式，绝不锁死。'}
+          </p>
+        </div>
+
+        <div className="sw-hotkey-highlight">
+          <div className="sw-hotkey-highlight-title">
+            <EyeOff size={14} color="#a78bfa" />
+            <span>
+              {privacyCurtainCombo ? (
+                <kbd className={`sw-kbd ${privacyCurtainItem?.conflicted ? 'warn' : ''}`}>
+                  {privacyCurtainCombo}
+                </kbd>
+              ) : (
+                <span className="sw-hotkey-disabled-pill sm">悬浮工具条</span>
+              )}{' '}
+              远端防窥黑屏保护
+            </span>
+          </div>
+          <p className="sw-hotkey-highlight-desc">
+            {privacyCurtainCombo
+              ? '一键遮蔽被控物理显示器防旁观（WDA 排除采集，主控画面正常显示）；断开连接、锁屏或切入安全桌面时 100% 自动恢复显示。'
+              : '防窥黑屏快捷键已禁用并交还远端，仍可在顶部悬浮工具条中随时开关；断开或切入安全桌面时自动恢复显示。'}
           </p>
         </div>
       </div>
@@ -785,8 +895,8 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
 
       <div className="sw-hotkey-footnote">
         {isDesktopTauri
-          ? '检测与生效机制：通过 Win32 全局热键瞬时探测并立即释放（零残留），已自动排除 Ctrl+Alt+Del / Alt+Tab / Alt+F4 / Win / F12 系统保留键；自定义快捷键自动持久化并于下次远控生效。'
-          : '当前处于 Web 预览模式（展示全部 19 项去重快捷键并支持本地模拟录制、校验、禁用与恢复默认）；Windows 桌面客户端将实时调用本机 Win32 全局热键零残留探测并持久化配置。'}
+          ? '检测与生效机制：通过 Win32 全局热键瞬时探测并立即释放（零残留），已自动排除 Ctrl+Alt+Del / Alt+Tab / Alt+F4 / Win / F12 系统保留键；自定义快捷键自动持久化，修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'
+          : '当前处于 Web 预览模式（展示全部 20 项去重快捷键并支持本地模拟录制、校验、禁用与恢复默认）；Windows 桌面客户端将实时调用本机 Win32 全局热键零残留探测并持久化配置，修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'}
       </div>
     </section>
   );

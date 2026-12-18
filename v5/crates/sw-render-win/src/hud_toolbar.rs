@@ -54,8 +54,9 @@ mod win_hud {
     const PILL_H: i32 = 26;
     const BAR_W: i32 = 816;
     const BAR_H: i32 = 44;
-    const BAR_WITH_SHORTCUTS_H: i32 = 198;
-    const BAR_WITH_SHORTCUTS_CONFLICT_H: i32 = 222;
+    const BAR_WITH_SHORTCUTS_H: i32 = 220;
+    const BAR_WITH_SHORTCUTS_CONFLICT_H: i32 = 244;
+    const TRANSFER_STRIP_H: i32 = 34;
 
     /// Dynamic user-configured shortcut labels displayed across the floating HUD pill,
     /// drawer buttons, and bottom hint row (`None` = shortcut disabled -> toolbar-only hint).
@@ -100,8 +101,19 @@ mod win_hud {
         TogglePassthrough,
         ToggleShortcuts,
         SendClipboard,
+        TogglePrivacyCurtain,
+        CancelFileTransfer,
         RemoteAction(RemoteSystemAction),
         Disconnect,
+    }
+
+    /// Compact active file-transfer progress state displayed in the HUD's dynamic progress strip.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct HudFileTransferProgress {
+        pub file_name: String,
+        pub is_upload: bool,
+        pub progress_pct: u8,
+        pub speed_mbps: f64,
     }
 
     /// Distinguishes why the live stream differs from native physical display dimensions or uses GDI capture
@@ -134,6 +146,14 @@ mod win_hud {
         pub scale_reason: StreamScaleReason,
         pub passthrough_active: bool,
         pub resolution_overridden: bool,
+        pub loss_permille: u16,
+        pub nack_recovered: u64,
+        pub fec_recovered: u64,
+        pub codec_name: String,
+        pub capture_backend_tag: String,
+        pub rx_bitrate_kbps: u32,
+        pub privacy_curtain_active: bool,
+        pub file_transfer: Option<HudFileTransferProgress>,
     }
 
     impl Default for HudTelemetry {
@@ -153,6 +173,14 @@ mod win_hud {
                 scale_reason: StreamScaleReason::None,
                 passthrough_active: false,
                 resolution_overridden: false,
+                loss_permille: 0,
+                nack_recovered: 0,
+                fec_recovered: 0,
+                codec_name: "HEVC".to_string(),
+                capture_backend_tag: "DXGI零拷贝".to_string(),
+                rx_bitrate_kbps: 0,
+                privacy_curtain_active: false,
+                file_transfer: None,
             }
         }
     }
@@ -363,6 +391,78 @@ mod win_hud {
         format!("⚠ 冲突键：{summary}（已被本机其他软件占用，可在控制台修改或用工具条）")
     }
 
+    /// Formats the real-time diagnostic strip inside the HUD drawer (`Row 4`, y = 168..190).
+    pub(crate) fn format_drawer_diag_line(t: &HudTelemetry) -> String {
+        let codec = if t.codec_name.trim().is_empty() {
+            "HEVC"
+        } else {
+            t.codec_name.trim()
+        };
+        let backend = if t.capture_backend_tag.trim().is_empty() {
+            "DXGI零拷贝"
+        } else {
+            t.capture_backend_tag.trim()
+        };
+        let loss_pct = f64::from(t.loss_permille.min(1000)) / 10.0;
+        let mbps = f64::from(t.rx_bitrate_kbps) / 1000.0;
+        let curtain_tag = if t.privacy_curtain_active {
+            " · 🛡防窥中"
+        } else {
+            ""
+        };
+        format!(
+            "{codec} · {backend} · 丢包 {loss_pct:.1}% · FEC/NACK自愈 {}/{} · 实收 {mbps:.1} Mbps{curtain_tag}",
+            t.fec_recovered, t.nack_recovered
+        )
+    }
+
+    /// Computes exact logical HUD height for collapsed, expanded bar, expanded drawer, conflict, and transfer states.
+    pub(crate) fn compute_hud_height(
+        expanded: bool,
+        shortcuts_open: bool,
+        has_conflict: bool,
+        has_transfer: bool,
+    ) -> i32 {
+        if !expanded {
+            return PILL_H;
+        }
+        let base_h = if shortcuts_open {
+            if has_conflict {
+                BAR_WITH_SHORTCUTS_CONFLICT_H
+            } else {
+                BAR_WITH_SHORTCUTS_H
+            }
+        } else {
+            BAR_H
+        };
+        if has_transfer {
+            base_h + TRANSFER_STRIP_H
+        } else {
+            base_h
+        }
+    }
+
+    /// Logical Y origin of the dynamic file-transfer strip when `expanded && has_transfer`.
+    pub(crate) fn transfer_strip_top_logical(shortcuts_open: bool, has_conflict: bool) -> i32 {
+        if shortcuts_open {
+            if has_conflict {
+                BAR_WITH_SHORTCUTS_CONFLICT_H
+            } else {
+                BAR_WITH_SHORTCUTS_H
+            }
+        } else {
+            BAR_H
+        }
+    }
+
+    fn effective_collapsed_pill_width(telemetry: &HudTelemetry, hints: &HudHotkeyHints) -> i32 {
+        if telemetry.file_transfer.is_some() {
+            PILL_W_WIDE
+        } else {
+            collapsed_pill_width(telemetry.passthrough_active, hints)
+        }
+    }
+
     /// Truncates a UTF-8 device label by visual width units (CJK = 2, ASCII = 1) so it fits cleanly inside HUD buttons.
     pub(crate) fn truncate_hud_label(raw: &str, max_units: usize) -> String {
         let trimmed = raw.trim();
@@ -443,7 +543,7 @@ mod win_hud {
         st.buttons.clear();
         let sc = st.dpi_scale;
         if !st.expanded {
-            let pill_w = collapsed_pill_width(st.telemetry.passthrough_active, &st.hotkey_hints);
+            let pill_w = effective_collapsed_pill_width(&st.telemetry, &st.hotkey_hints);
             st.buttons.push(HudButton {
                 rect: RECT {
                     left: 0,
@@ -539,7 +639,17 @@ mod win_hud {
         if st.shortcuts_open {
             let row_top = dp(sc, 50);
             let row_bottom = dp(sc, 82);
-            let items: [(&str, HudAction, ButtonAccent); 8] = [
+            let curtain_label = if st.telemetry.privacy_curtain_active {
+                "防窥中"
+            } else {
+                "防窥黑屏"
+            };
+            let curtain_accent = if st.telemetry.privacy_curtain_active {
+                ButtonAccent::Warning
+            } else {
+                ButtonAccent::Normal
+            };
+            let items: [(&str, HudAction, ButtonAccent); 9] = [
                 (
                     "显示桌面",
                     HudAction::RemoteAction(RemoteSystemAction::ShowDesktop),
@@ -567,6 +677,11 @@ mod win_hud {
                     ButtonAccent::Primary,
                 ),
                 (
+                    curtain_label,
+                    HudAction::TogglePrivacyCurtain,
+                    curtain_accent,
+                ),
+                (
                     "锁定远程",
                     HudAction::RemoteAction(RemoteSystemAction::LockScreen),
                     ButtonAccent::Warning,
@@ -580,7 +695,7 @@ mod win_hud {
             let pad_x = dp(sc, 12);
             let total_w = dp(sc, BAR_W) - pad_x * 2;
             let item_gap = dp(sc, 6);
-            let item_w = (total_w - item_gap * 7) / 8;
+            let item_w = (total_w - item_gap * 8) / 9;
             for (idx, (lbl, act, acc)) in items.into_iter().enumerate() {
                 let left = pad_x + (idx as i32) * (item_w + item_gap);
                 st.buttons.push(HudButton {
@@ -754,6 +869,24 @@ mod win_hud {
                 },
             });
         }
+
+        if st.telemetry.file_transfer.is_some() {
+            let strip_top = transfer_strip_top_logical(
+                st.shortcuts_open,
+                st.hotkey_conflict_summary.is_some(),
+            );
+            st.buttons.push(HudButton {
+                rect: RECT {
+                    left: dp(sc, 736),
+                    top: dp(sc, strip_top + 3),
+                    right: dp(sc, 804),
+                    bottom: dp(sc, strip_top + 27),
+                },
+                label: "取消".to_string(),
+                action: HudAction::CancelFileTransfer,
+                accent: ButtonAccent::Danger,
+            });
+        }
     }
 
     fn hit_test(buttons: &[HudButton], x: i32, y: i32) -> Option<usize> {
@@ -777,6 +910,22 @@ mod win_hud {
         let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
         let old_bmp = SelectObject(mem_dc, mem_bmp);
 
+        render_hud_to_dc(mem_dc, w, h);
+
+        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        let _ = DeleteObject(mem_bmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = EndPaint(hwnd, &ps);
+    }
+
+    unsafe fn render_hud_to_dc(mem_dc: windows::Win32::Graphics::Gdi::HDC, w: i32, h: i32) {
+        let rc = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
         let bg_brush = CreateSolidBrush(rgb(11, 18, 32));
         FillRect(mem_dc, &rc, bg_brush);
         let _ = DeleteObject(bg_brush);
@@ -825,7 +974,7 @@ mod win_hud {
                     let _ = DeleteObject(hp);
                 }
 
-                let dot_color = if toast.is_some() {
+                let dot_color = if toast.is_some() || st.telemetry.file_transfer.is_some() {
                     rgb(56, 189, 248)
                 } else if st.telemetry.passthrough_active
                     || is_scale_warning(&st.telemetry)
@@ -868,6 +1017,13 @@ mod win_hud {
                     msg.to_string()
                 } else if st.telemetry.passthrough_active {
                     format_collapsed_passthrough_pill(&st.hotkey_hints)
+                } else if let Some(ft) = &st.telemetry.file_transfer {
+                    let arrow = if ft.is_upload { "↑" } else { "↓" };
+                    format!(
+                        "{arrow} {}% · {:.1} MB/s · 展开 ▾",
+                        ft.progress_pct.min(100),
+                        ft.speed_mbps.max(0.0)
+                    )
                 } else {
                     format_collapsed_telemetry_pill(&st.telemetry)
                 };
@@ -965,7 +1121,166 @@ mod win_hud {
             };
             DrawTextW(mem_dc, &mut stat_w, &mut stat_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-            // Interactive buttons
+            if st.shortcuts_open {
+                SelectObject(mem_dc, st.font_small);
+                // Row 4 (y = 168..190): Real-time link & pipeline diagnostic strip (dark inset tray)
+                let tray_brush = CreateSolidBrush(rgb(9, 15, 28));
+                let tray_pen = CreatePen(PS_SOLID, 1, rgb(30, 41, 59));
+                let old_tp = SelectObject(mem_dc, tray_pen);
+                let old_tb = SelectObject(mem_dc, tray_brush);
+                let _ = RoundRect(
+                    mem_dc,
+                    dp(sc, 12),
+                    dp(sc, 168),
+                    w - dp(sc, 12),
+                    dp(sc, 190),
+                    dp(sc, 6),
+                    dp(sc, 6),
+                );
+                SelectObject(mem_dc, old_tb);
+                SelectObject(mem_dc, old_tp);
+                let _ = DeleteObject(tray_brush);
+                let _ = DeleteObject(tray_pen);
+
+                SetTextColor(
+                    mem_dc,
+                    if st.telemetry.loss_permille >= 30 {
+                        rgb(251, 191, 36)
+                    } else {
+                        rgb(125, 211, 252)
+                    },
+                );
+                let diag = format_drawer_diag_line(&st.telemetry);
+                let mut dw: Vec<u16> = HSTRING::from(&diag).as_wide().to_vec();
+                let mut drc = RECT {
+                    left: dp(sc, 16),
+                    top: dp(sc, 168),
+                    right: w - dp(sc, 16),
+                    bottom: dp(sc, 190),
+                };
+                DrawTextW(mem_dc, &mut dw, &mut drc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                SetTextColor(mem_dc, rgb(148, 163, 184));
+                let hint = format_drawer_hint_line(
+                    st.telemetry.stream_width,
+                    st.telemetry.stream_height,
+                    &st.hotkey_hints,
+                );
+                let mut hw: Vec<u16> = HSTRING::from(&hint).as_wide().to_vec();
+                let mut hrc = RECT {
+                    left: dp(sc, 12),
+                    top: dp(sc, 194),
+                    right: w - dp(sc, 12),
+                    bottom: dp(sc, 214),
+                };
+                DrawTextW(mem_dc, &mut hw, &mut hrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+                if let Some(summary) = st.hotkey_conflict_summary.as_deref() {
+                    SetTextColor(mem_dc, rgb(251, 191, 36));
+                    let warn_line = format_drawer_conflict_line(summary);
+                    let mut ww: Vec<u16> = HSTRING::from(&warn_line).as_wide().to_vec();
+                    let mut wrc = RECT {
+                        left: dp(sc, 12),
+                        top: dp(sc, 216),
+                        right: w - dp(sc, 12),
+                        bottom: dp(sc, 238),
+                    };
+                    DrawTextW(mem_dc, &mut ww, &mut wrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+            }
+
+            // Draw the bottom file-transfer inset tray & progress bar BEFORE interactive buttons
+            // so the right-hand "取消" (CancelFileTransfer) button always renders cleanly on top!
+            if let Some(ft) = &st.telemetry.file_transfer {
+                let strip_top = transfer_strip_top_logical(
+                    st.shortcuts_open,
+                    st.hotkey_conflict_summary.is_some(),
+                );
+                // Subtle inset frame for dynamic bottom transfer bar (y = strip_top + 2 .. strip_top + 28)
+                let frame_brush = CreateSolidBrush(rgb(9, 15, 28));
+                let frame_pen = CreatePen(PS_SOLID, 1, rgb(30, 41, 59));
+                let old_fp = SelectObject(mem_dc, frame_pen);
+                let old_fb = SelectObject(mem_dc, frame_brush);
+                let _ = RoundRect(
+                    mem_dc,
+                    dp(sc, 12),
+                    dp(sc, strip_top + 2),
+                    w - dp(sc, 12),
+                    dp(sc, strip_top + 28),
+                    dp(sc, 6),
+                    dp(sc, 6),
+                );
+                SelectObject(mem_dc, old_fb);
+                SelectObject(mem_dc, old_fp);
+                let _ = DeleteObject(frame_brush);
+                let _ = DeleteObject(frame_pen);
+
+                SelectObject(mem_dc, st.font_small);
+                SetTextColor(mem_dc, rgb(226, 232, 240));
+                let dir_prefix = if ft.is_upload { "↑ 上传" } else { "↓ 下载" };
+                let left_label = format!(
+                    "{dir_prefix} {} · {}% · {:.1} MB/s",
+                    truncate_hud_label(&ft.file_name, 16),
+                    ft.progress_pct.min(100),
+                    ft.speed_mbps.max(0.0)
+                );
+                let mut nw: Vec<u16> = HSTRING::from(&left_label).as_wide().to_vec();
+                let mut nrc = RECT {
+                    left: dp(sc, 16),
+                    top: dp(sc, strip_top + 2),
+                    right: dp(sc, 340),
+                    bottom: dp(sc, strip_top + 28),
+                };
+                DrawTextW(mem_dc, &mut nw, &mut nrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+                // Center blue progress bar (x = 348..728 logical, height 10dp, vertically centered)
+                let track_left = dp(sc, 348);
+                let track_right = dp(sc, 728);
+                let track_top = dp(sc, strip_top + 10);
+                let track_bottom = dp(sc, strip_top + 20);
+                let track_brush = CreateSolidBrush(rgb(30, 41, 59));
+                let track_pen = CreatePen(PS_SOLID, 1, rgb(51, 65, 85));
+                let old_p = SelectObject(mem_dc, track_pen);
+                let old_b = SelectObject(mem_dc, track_brush);
+                let _ = RoundRect(
+                    mem_dc,
+                    track_left,
+                    track_top,
+                    track_right,
+                    track_bottom,
+                    dp(sc, 5),
+                    dp(sc, 5),
+                );
+                SelectObject(mem_dc, old_b);
+                SelectObject(mem_dc, old_p);
+                let _ = DeleteObject(track_brush);
+                let _ = DeleteObject(track_pen);
+
+                let pct = i32::from(ft.progress_pct.min(100));
+                let fill_w = ((track_right - track_left) * pct) / 100;
+                if fill_w > 0 {
+                    let fill_col = rgb(14, 165, 233);
+                    let fill_brush = CreateSolidBrush(fill_col);
+                    let fill_pen = CreatePen(PS_SOLID, 1, fill_col);
+                    let old_p2 = SelectObject(mem_dc, fill_pen);
+                    let old_b2 = SelectObject(mem_dc, fill_brush);
+                    let _ = RoundRect(
+                        mem_dc,
+                        track_left,
+                        track_top,
+                        (track_left + fill_w).min(track_right),
+                        track_bottom,
+                        dp(sc, 5),
+                        dp(sc, 5),
+                    );
+                    SelectObject(mem_dc, old_b2);
+                    SelectObject(mem_dc, old_p2);
+                    let _ = DeleteObject(fill_brush);
+                    let _ = DeleteObject(fill_pen);
+                }
+            }
+
+            // Interactive buttons (painted LAST so every button & hover ring sits cleanly above inset trays)
             SelectObject(mem_dc, st.font_regular);
             for (idx, btn) in st.buttons.iter().enumerate() {
                 let is_hover = st.hover_idx == Some(idx);
@@ -1002,50 +1317,8 @@ mod win_hud {
                 let mut brc = btn.rect;
                 DrawTextW(mem_dc, &mut lbl_w, &mut brc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             }
-
-            if st.shortcuts_open {
-                SelectObject(mem_dc, st.font_small);
-                SetTextColor(mem_dc, rgb(148, 163, 184));
-                let hint = format_drawer_hint_line(
-                    st.telemetry.stream_width,
-                    st.telemetry.stream_height,
-                    &st.hotkey_hints,
-                );
-                let mut hw: Vec<u16> = HSTRING::from(&hint).as_wide().to_vec();
-                let hint_bottom = if st.hotkey_conflict_summary.is_some() {
-                    dp(sc, 190)
-                } else {
-                    dp(sc, 192)
-                };
-                let mut hrc = RECT {
-                    left: dp(sc, 12),
-                    top: dp(sc, 168),
-                    right: w - dp(sc, 12),
-                    bottom: hint_bottom,
-                };
-                DrawTextW(mem_dc, &mut hw, &mut hrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-
-                if let Some(summary) = st.hotkey_conflict_summary.as_deref() {
-                    SetTextColor(mem_dc, rgb(251, 191, 36));
-                    let warn_line = format_drawer_conflict_line(summary);
-                    let mut ww: Vec<u16> = HSTRING::from(&warn_line).as_wide().to_vec();
-                    let mut wrc = RECT {
-                        left: dp(sc, 12),
-                        top: dp(sc, 192),
-                        right: w - dp(sc, 12),
-                        bottom: dp(sc, 216),
-                    };
-                    DrawTextW(mem_dc, &mut ww, &mut wrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                }
-            }
             SelectObject(mem_dc, old_font);
         });
-
-        let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-        SelectObject(mem_dc, old_bmp);
-        let _ = DeleteObject(mem_bmp);
-        let _ = DeleteDC(mem_dc);
-        let _ = EndPaint(hwnd, &ps);
     }
 
     unsafe extern "system" fn hud_wnd_proc(
@@ -1507,6 +1780,8 @@ mod win_hud {
                         || st.telemetry.resolution_overridden != telemetry.resolution_overridden
                         || st.telemetry.stream_width != telemetry.stream_width
                         || st.telemetry.stream_height != telemetry.stream_height
+                        || st.telemetry.privacy_curtain_active != telemetry.privacy_curtain_active
+                        || st.telemetry.file_transfer.is_some() != telemetry.file_transfer.is_some()
                     {
                         layout_changed = true;
                     }
@@ -1583,10 +1858,8 @@ mod win_hud {
                     let sc = st.dpi_scale;
                     let margin = dp(sc, 8);
                     if !st.expanded {
-                        let pill_w = collapsed_pill_width(
-                            st.telemetry.passthrough_active,
-                            &st.hotkey_hints,
-                        );
+                        let pill_w =
+                            effective_collapsed_pill_width(&st.telemetry, &st.hotkey_hints);
                         (
                             dp(sc, pill_w),
                             dp(sc, PILL_H),
@@ -1594,23 +1867,16 @@ mod win_hud {
                             margin,
                             st.drag_offset_x,
                         )
-                    } else if st.shortcuts_open {
-                        let drawer_h = if st.hotkey_conflict_summary.is_some() {
-                            BAR_WITH_SHORTCUTS_CONFLICT_H
-                        } else {
-                            BAR_WITH_SHORTCUTS_H
-                        };
-                        (
-                            dp(sc, BAR_W),
-                            dp(sc, drawer_h),
-                            if st.telemetry.is_fullscreen { dp(sc, 6) } else { dp(sc, 10) },
-                            margin,
-                            st.drag_offset_x,
-                        )
                     } else {
+                        let logical_h = compute_hud_height(
+                            true,
+                            st.shortcuts_open,
+                            st.hotkey_conflict_summary.is_some(),
+                            st.telemetry.file_transfer.is_some(),
+                        );
                         (
                             dp(sc, BAR_W),
-                            dp(sc, BAR_H),
+                            dp(sc, logical_h),
                             if st.telemetry.is_fullscreen { dp(sc, 6) } else { dp(sc, 10) },
                             margin,
                             st.drag_offset_x,
@@ -1860,12 +2126,19 @@ mod win_hud {
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 );
 
-                // Trigger telemetry updates, toast & forced sync while `covering` sits above `owner`
+                // Trigger telemetry updates (including dynamic file transfer strip resize!), toast & forced sync while `covering` sits above `owner`
                 hud.show_toast("测试提示");
                 hud.update_telemetry(HudTelemetry {
                     bitrate_kbps: 8_000,
                     rtt_ms: 42.0,
                     fps: 60.0,
+                    privacy_curtain_active: true,
+                    file_transfer: Some(HudFileTransferProgress {
+                        file_name: "test.zip".to_string(),
+                        is_upload: true,
+                        progress_pct: 50,
+                        speed_mbps: 4.0,
+                    }),
                     ..HudTelemetry::default()
                 });
                 hud.sync_to_owner(true);
@@ -1934,21 +2207,21 @@ mod win_hud {
         }
 
         #[test]
-        fn drawer_row1_8_button_geometry_fits_bar_width_without_overflow() {
+        fn drawer_row1_9_button_geometry_fits_bar_width_without_overflow() {
             let pad_x = 12;
             let item_gap = 6;
             let total_w = BAR_W - pad_x * 2;
-            let item_w = (total_w - item_gap * 7) / 8;
-            assert_eq!(item_w, 93);
+            let item_w = (total_w - item_gap * 8) / 9;
+            assert_eq!(item_w, 82);
             let mut prev_right = pad_x - item_gap;
-            for idx in 0..8 {
+            for idx in 0..9 {
                 let left = pad_x + idx * (item_w + item_gap);
                 let right = left + item_w;
                 assert_eq!(left, prev_right + item_gap, "button {idx} spacing mismatch");
                 assert!(right <= BAR_W - pad_x, "button {idx} overflows BAR_W");
                 prev_right = right;
             }
-            assert_eq!(prev_right, pad_x + 8 * 93 + 7 * 6);
+            assert_eq!(prev_right, 798);
         }
 
         #[test]
@@ -1958,8 +2231,8 @@ mod win_hud {
             let gap = 16;
             let audio_group = 64 + 6 + 88 + 6 + 64 + 6 + 260; // 494
             assert_eq!(pad_x + mon_group + gap + audio_group + pad_x, BAR_W);
-            assert_eq!(BAR_WITH_SHORTCUTS_H, 198);
-            assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 222);
+            assert_eq!(BAR_WITH_SHORTCUTS_H, 220);
+            assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 244);
         }
 
         #[test]
@@ -1972,8 +2245,53 @@ mod win_hud {
             let group_gap = 16;
             let passthrough_w = 258;
             assert_eq!(pad_x + res_group + group_gap + passthrough_w + pad_x, BAR_W);
-            assert_eq!(BAR_WITH_SHORTCUTS_H, 198);
-            assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 222);
+            assert_eq!(BAR_WITH_SHORTCUTS_H, 220);
+            assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 244);
+        }
+
+        #[test]
+        fn t_hud_01_diagnostic_strip_and_transfer_progress_layout_no_overflow() {
+            let t = HudTelemetry {
+                route_label: "局域网直连".to_string(),
+                codec_name: "HEVC".to_string(),
+                capture_backend_tag: "DXGI零拷贝".to_string(),
+                stream_width: 2560,
+                stream_height: 1440,
+                fps: 144.0,
+                rx_bitrate_kbps: 18_400,
+                loss_permille: 0,
+                fec_recovered: 3,
+                nack_recovered: 1,
+                privacy_curtain_active: true,
+                file_transfer: Some(HudFileTransferProgress {
+                    file_name: "demo_build_v5.zip".to_string(),
+                    is_upload: true,
+                    progress_pct: 64,
+                    speed_mbps: 12.8,
+                }),
+                ..HudTelemetry::default()
+            };
+            assert_eq!(
+                format_drawer_diag_line(&t),
+                "HEVC · DXGI零拷贝 · 丢包 0.0% · FEC/NACK自愈 3/1 · 实收 18.4 Mbps · 🛡防窥中"
+            );
+
+            // Dynamic height matrix across all states
+            assert_eq!(compute_hud_height(false, false, false, false), 26);
+            assert_eq!(compute_hud_height(true, false, false, false), 44);
+            assert_eq!(compute_hud_height(true, false, false, true), 78);
+            assert_eq!(compute_hud_height(true, true, false, false), 220);
+            assert_eq!(compute_hud_height(true, true, false, true), 254);
+            assert_eq!(compute_hud_height(true, true, true, false), 244);
+            assert_eq!(compute_hud_height(true, true, true, true), 278);
+
+            // Transfer strip horizontal coordinates sit strictly inside BAR_W (816) with 12dp margins
+            const {
+                assert!(340 < 348 && 728 < 736 && 804 == BAR_W - 12);
+            }
+            assert_eq!(transfer_strip_top_logical(false, false), 44);
+            assert_eq!(transfer_strip_top_logical(true, false), 220);
+            assert_eq!(transfer_strip_top_logical(true, true), 244);
         }
 
         #[test]
@@ -2134,8 +2452,107 @@ mod win_hud {
             assert_eq!(format_expanded_telemetry_stat(&t_gdi_scaled), "GDI 75% · 1ms · 25fps");
             assert_eq!(format_collapsed_telemetry_pill(&t_gdi_scaled), "SilkWarp · GDI 75% · 1ms ▾");
         }
+
+        #[test]
+        fn file_transfer_cancel_button_paints_visibly_above_transfer_strip_background() {
+            use windows::Win32::Graphics::Gdi::{GetPixel, ReleaseDC};
+            use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+            unsafe extern "system" fn test_wnd_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let cls = w!("SilkWarpHudTransferBtnPaintTestCls");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(test_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let owner = CreateWindowExW(
+                    Default::default(),
+                    cls,
+                    w!("SW Transfer Paint Test"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    40,
+                    40,
+                    960,
+                    500,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap();
+
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let mut hud = FloatingHudToolbar::new(owner, tx, HudTelemetry::default()).unwrap();
+                hud.set_expanded(true);
+                hud.update_telemetry(HudTelemetry {
+                    file_transfer: Some(HudFileTransferProgress {
+                        file_name: "demo.zip".to_string(),
+                        is_upload: true,
+                        progress_pct: 52,
+                        speed_mbps: 18.4,
+                    }),
+                    ..HudTelemetry::default()
+                });
+                hud.sync_to_owner(true);
+
+                // Render HUD directly into an offscreen memory DC so pixel verification is 100%
+                // deterministic even on headless CI runners without a DWM desktop compositor!
+                let cancel_rect = HUD_STATE.with(|cell| {
+                    cell.borrow().as_ref().and_then(|st| {
+                        st.buttons
+                            .iter()
+                            .find(|b| b.action == HudAction::CancelFileTransfer)
+                            .map(|b| b.rect)
+                    })
+                });
+                let rc = cancel_rect.expect("CancelFileTransfer button must be present");
+                let sample_x = rc.left + 4;
+                let sample_y = rc.top + 4;
+
+                let screen_dc = windows::Win32::Graphics::Gdi::GetDC(HWND::default());
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                let mut client_rc = RECT::default();
+                let _ = GetClientRect(hud.hwnd, &mut client_rc);
+                let bmp_w = (client_rc.right - client_rc.left).max(1);
+                let bmp_h = (client_rc.bottom - client_rc.top).max(1);
+                let mem_bmp = CreateCompatibleBitmap(screen_dc, bmp_w, bmp_h);
+                let old_bmp = SelectObject(mem_dc, mem_bmp);
+                render_hud_to_dc(mem_dc, bmp_w, bmp_h);
+                let px_raw = GetPixel(mem_dc, sample_x, sample_y).0;
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(mem_bmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+                assert_ne!(px_raw, u32::MAX, "offscreen GetPixel must succeed");
+                let r = px_raw & 0xFF;
+                let g = (px_raw >> 8) & 0xFF;
+                let b = (px_raw >> 16) & 0xFF;
+                // Background tray is rgb(9,15,28) (b > r); Danger button fill is rgb(127,29,29) (r >> b)!
+                assert!(
+                    r >= 90 && r > b.saturating_add(40),
+                    "CancelFileTransfer button interior must render Danger red above transfer tray, got rgb({r},{g},{b})"
+                );
+
+                drop(hud);
+                let _ = DestroyWindow(owner);
+            }
+        }
     }
 }
 
 #[cfg(windows)]
-pub use win_hud::{FloatingHudToolbar, HudAction, HudHotkeyHints, HudTelemetry, StreamScaleReason};
+pub use win_hud::{
+    FloatingHudToolbar, HudAction, HudFileTransferProgress, HudHotkeyHints, HudTelemetry,
+    StreamScaleReason,
+};

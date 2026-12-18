@@ -19,7 +19,7 @@ use rand_core::{OsRng, RngCore};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sw_proto::{
@@ -96,6 +96,18 @@ pub async fn bind_udp_socket(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
 
 static MONO_EPOCH_ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
 
+/// Rate-limits warning logs on rejected unauthorized `HandshakeHello` packets to at most once
+/// every 3 seconds so a LAN flood of spoofed packets cannot spam `sw-host.log`.
+fn should_warn_unauth_handshake() -> bool {
+    static LAST_WARN_US: AtomicU64 = AtomicU64::new(0);
+    let now = now_us();
+    let prev = LAST_WARN_US.load(Ordering::Relaxed);
+    now.saturating_sub(prev) >= 3_000_000
+        && LAST_WARN_US
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 /// Strictly monotonic microsecond clock anchored to the initial Unix epoch at process startup.
 /// Immune to NTP wall-clock jumps while remaining comparable across loopback processes on one host.
 pub fn now_us() -> u64 {
@@ -157,13 +169,31 @@ enum PeerRoute {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HostRelayConfig {
     pub relay_addrs: Vec<SocketAddr>,
     /// Optional raw `host:port` endpoints for periodic DDNS re-resolution if relay IP rotates.
     pub relay_hostnames: Vec<String>,
     pub host_id: String,
     pub secret: String,
+}
+
+impl std::fmt::Debug for HostRelayConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostRelayConfig")
+            .field("relay_addrs", &self.relay_addrs)
+            .field("relay_hostnames", &self.relay_hostnames)
+            .field("host_id", &self.host_id)
+            .field(
+                "secret",
+                if self.secret.trim().is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .finish()
+    }
 }
 
 fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
@@ -276,6 +306,9 @@ pub struct EncryptedUdpSession {
     /// with `cached_ack_wire` instead of self-preempting and desynchronizing session keys!
     peer_hello_id: Option<([u8; 32], [u8; 16])>,
     cached_ack_wire: Option<Vec<u8>>,
+    /// Trimmed pre-shared network secret bound to this host session so unauthorized
+    /// `HandshakeHello` preemption packets are rejected in constant time inside `recv_packet_host`.
+    handshake_secret: String,
     shard_cache: Mutex<FrameShardCache>,
     pub negotiated: HandshakePayload,
 }
@@ -660,10 +693,34 @@ impl EncryptedUdpSession {
                     if !is_trusted_relay {
                         continue;
                     }
-                    // Check for a fresh relayed HandshakeHello (authorized via sw-relay secret)
+                    // Check for a fresh relayed HandshakeHello (defense-in-depth PSK auth check)
                     if let Ok((hdr, body)) = WireHeader::decode(inner) {
                         if hdr.kind == PacketKind::HandshakeHello {
                             if let Ok(hello) = HandshakePayload::decode(body) {
+                                let effective_secret = if !self.handshake_secret.is_empty() {
+                                    self.handshake_secret.as_str()
+                                } else {
+                                    relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
+                                };
+                                if !sw_proto::auth::verify_handshake_hello_tag(
+                                    effective_secret,
+                                    &hello.ephemeral_pubkey,
+                                    &hello.session_nonce,
+                                    hello.auth_tag.as_ref(),
+                                ) {
+                                    if should_warn_unauth_handshake() {
+                                        tracing::warn!(
+                                            %from,
+                                            "Rejected unauthorized relayed HandshakeHello preemption (PSK auth failed)"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            %from,
+                                            "Rejected unauthorized relayed HandshakeHello preemption (rate-limited)"
+                                        );
+                                    }
+                                    continue;
+                                }
                                 // CRITICAL (high-RTT >=220ms idempotency): if the current active
                                 // client retransmitted the EXACT SAME HandshakeHello while Ack #1
                                 // was still in flight, NEVER self-preempt / re-key — resend the
@@ -751,7 +808,8 @@ impl EncryptedUdpSession {
             }
 
             // 4. Direct reconnect HandshakeHello (allowed from same direct client IP or private LAN/Mesh;
-            //    rejects random unauthenticated public WAN IPs unless matching current direct peer IP).
+            //    rejects random unauthenticated public WAN IPs unless matching current direct peer IP,
+            //    and enforces constant-time PSK HMAC-SHA256 verification when a secret is configured).
             if let Ok((hdr, body)) = WireHeader::decode(raw) {
                 if hdr.kind == PacketKind::HandshakeHello {
                     let direct_mode = classify_direct_addr(from);
@@ -759,6 +817,30 @@ impl EncryptedUdpSession {
                         || direct_mode == RouteMode::DirectLan
                     {
                         if let Ok(hello) = HandshakePayload::decode(body) {
+                            let effective_secret = if !self.handshake_secret.is_empty() {
+                                self.handshake_secret.as_str()
+                            } else {
+                                relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
+                            };
+                            if !sw_proto::auth::verify_handshake_hello_tag(
+                                effective_secret,
+                                &hello.ephemeral_pubkey,
+                                &hello.session_nonce,
+                                hello.auth_tag.as_ref(),
+                            ) {
+                                if should_warn_unauth_handshake() {
+                                    tracing::warn!(
+                                        %from,
+                                        "Rejected unauthorized direct HandshakeHello preemption (PSK auth failed)"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        %from,
+                                        "Rejected unauthorized direct HandshakeHello preemption (rate-limited)"
+                                    );
+                                }
+                                continue;
+                            }
                             // CRITICAL (high-RTT >=220ms idempotency): ignore duplicate retransmits
                             // of the current session's HandshakeHello and resend the cached Ack!
                             if self.peer_hello_id
@@ -823,7 +905,18 @@ async fn perform_client_handshake_with_identity(
     target_fps: u16,
     target_bitrate_kbps: u32,
     timeout: Duration,
+    secret: &str,
 ) -> Result<EncryptedUdpSession> {
+    let trimmed_secret = secret.trim();
+    let auth_tag = if trimmed_secret.is_empty() {
+        None
+    } else {
+        Some(sw_proto::auth::compute_handshake_hello_tag(
+            trimmed_secret,
+            &kp.public,
+            &client_nonce,
+        ))
+    };
     let hello = HandshakePayload {
         ephemeral_pubkey: kp.public,
         session_nonce: client_nonce,
@@ -833,6 +926,7 @@ async fn perform_client_handshake_with_identity(
         target_fps,
         target_bitrate_kbps,
         supports_independent_cursor: true,
+        auth_tag,
     };
 
     let mut hello_pkt = Vec::with_capacity(128);
@@ -855,7 +949,10 @@ async fn perform_client_handshake_with_identity(
     loop {
         let remain = deadline.saturating_duration_since(Instant::now());
         if remain.is_zero() {
-            return Err(anyhow!("handshake timed out over {:?}", route_mode));
+            return Err(anyhow!(
+                "handshake timed out over {:?} (verify shared network secret)",
+                route_mode
+            ));
         }
         match route {
             PeerRoute::Direct(addr) => {
@@ -890,6 +987,18 @@ async fn perform_client_handshake_with_identity(
                     if let Ok((hdr, body)) = WireHeader::decode(inner) {
                         if hdr.kind == PacketKind::HandshakeAck {
                             if let Ok(ack) = HandshakePayload::decode(body) {
+                                if !sw_proto::auth::verify_handshake_ack_tag(
+                                    trimmed_secret,
+                                    &ack.ephemeral_pubkey,
+                                    &ack.session_nonce,
+                                    &client_nonce,
+                                    ack.auth_tag.as_ref(),
+                                ) {
+                                    tracing::warn!(
+                                        "Rejected HandshakeAck with invalid or missing PSK authentication tag"
+                                    );
+                                    continue;
+                                }
                                 let rtt_us = (handshake_started.elapsed().as_micros() as u32)
                                     .clamp(1_000, 1_500_000);
                                 let cipher = Arc::new(kp.derive_cipher(
@@ -908,6 +1017,7 @@ async fn perform_client_handshake_with_identity(
                                     initial_rtt_us: rtt_us,
                                     peer_hello_id: None,
                                     cached_ack_wire: None,
+                                    handshake_secret: String::new(),
                                     shard_cache: Mutex::new(FrameShardCache::new(48)),
                                     negotiated: ack,
                                 });
@@ -934,6 +1044,7 @@ async fn perform_client_handshake_on_route(
     target_fps: u16,
     target_bitrate_kbps: u32,
     timeout: Duration,
+    secret: &str,
 ) -> Result<EncryptedUdpSession> {
     let kp = Arc::new(EphemeralKeypair::generate());
     let mut client_nonce = [0u8; 16];
@@ -950,13 +1061,40 @@ async fn perform_client_handshake_on_route(
         target_fps,
         target_bitrate_kbps,
         timeout,
+        secret,
     )
     .await
 }
 
-/// Performs a 1-RTT X25519 handshake from client to host directly over UDP.
+/// Performs a 1-RTT X25519 handshake from client to host directly over UDP (no PSK).
 pub async fn connect_client(
     host_addr: SocketAddr,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    timeout: Duration,
+) -> Result<EncryptedUdpSession> {
+    connect_client_with_secret(
+        host_addr,
+        "",
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        timeout,
+    )
+    .await
+}
+
+/// Performs a 1-RTT X25519 handshake from client to host directly over UDP with optional
+/// mutual PSK HMAC-SHA256 authentication (`secret` empty = open/loopback compatibility mode).
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_client_with_secret(
+    host_addr: SocketAddr,
+    secret: &str,
     preferred_codec: VideoCodec,
     max_width: u16,
     max_height: u16,
@@ -980,6 +1118,7 @@ pub async fn connect_client(
         target_fps,
         target_bitrate_kbps,
         timeout,
+        secret,
     )
     .await
 }
@@ -1214,6 +1353,7 @@ pub async fn connect_client_smart_with_relay_hint(
                         target_fps,
                         target_bitrate_kbps,
                         rem,
+                        &secret_owned,
                     )
                     .await
                 });
@@ -1221,6 +1361,7 @@ pub async fn connect_client_smart_with_relay_hint(
 
             for addr in unique_direct {
                 let kp_direct = shared_kp.clone();
+                let secret_direct = secret.to_string();
                 // RFC 8305 style 25ms LAN head-start for non-loopback addresses when LAN discovery runs
                 let head_start = if has_lan_task && !addr.ip().is_loopback() {
                     Some(Duration::from_millis(25))
@@ -1253,6 +1394,7 @@ pub async fn connect_client_smart_with_relay_hint(
                         target_fps,
                         target_bitrate_kbps,
                         rem,
+                        &secret_direct,
                     )
                     .await
                 });
@@ -1464,6 +1606,7 @@ pub async fn connect_client_smart_with_relay_hint(
                         target_fps,
                         target_bitrate_kbps,
                         p2p_rem.min(Duration::from_millis(1200)),
+                        secret,
                     )
                     .await
                     {
@@ -1498,6 +1641,7 @@ pub async fn connect_client_smart_with_relay_hint(
                 target_fps,
                 target_bitrate_kbps,
                 hs_rem,
+                secret,
             )
             .await
             {
@@ -1524,7 +1668,7 @@ pub async fn connect_client_smart_with_relay_hint(
     Err(last_err)
 }
 
-/// Accepts one client handshake on a bound host UDP socket (direct LAN/Mesh only).
+/// Accepts one client handshake on a bound host UDP socket (direct LAN/Mesh only, no PSK).
 pub async fn accept_client(
     socket: Arc<UdpSocket>,
     host_codec: VideoCodec,
@@ -1533,9 +1677,34 @@ pub async fn accept_client(
     host_fps: u16,
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
-    accept_client_with_relay(
+    accept_client_with_auth(
         socket,
         None,
+        "",
+        host_codec,
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Accepts one client handshake on a bound host UDP socket with optional PSK authentication.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_client_with_secret(
+    socket: Arc<UdpSocket>,
+    host_codec: VideoCodec,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+    secret: &str,
+) -> Result<EncryptedUdpSession> {
+    accept_client_with_auth(
+        socket,
+        None,
+        secret,
         host_codec,
         host_width,
         host_height,
@@ -1546,6 +1715,7 @@ pub async fn accept_client(
 }
 
 /// Accepts a client handshake over Direct LAN/Mesh, Public P2P NAT Hole-Punch, OR Public `sw-relay`.
+/// Automatically enforces PSK authentication when `relay_cfg.secret` is non-empty.
 #[allow(clippy::too_many_arguments)]
 pub async fn accept_client_with_relay(
     socket: Arc<UdpSocket>,
@@ -1556,6 +1726,39 @@ pub async fn accept_client_with_relay(
     host_fps: u16,
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
+    let secret = relay_cfg.map(|c| c.secret.as_str()).unwrap_or("");
+    accept_client_with_auth(
+        socket,
+        relay_cfg,
+        secret,
+        host_codec,
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Accepts a client handshake over Direct LAN/Mesh, Public P2P NAT Hole-Punch, OR Public `sw-relay`,
+/// enforcing constant-time PSK HMAC-SHA256 authentication whenever `auth_secret` or `relay_cfg.secret`
+/// is non-empty.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_client_with_auth(
+    socket: Arc<UdpSocket>,
+    relay_cfg: Option<&HostRelayConfig>,
+    auth_secret: &str,
+    host_codec: VideoCodec,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
+    let effective_secret = if !auth_secret.trim().is_empty() {
+        auth_secret.trim()
+    } else {
+        relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
+    };
     let mut rx_buf = vec![0u8; 4096];
     let mut last_reg: Option<Instant> = None;
     let mut last_relay_ack = Instant::now();
@@ -1621,6 +1824,25 @@ pub async fn accept_client_with_relay(
                 if let Ok((hdr, body)) = WireHeader::decode(inner) {
                     if hdr.kind == PacketKind::HandshakeHello {
                         if let Ok(hello) = HandshakePayload::decode(body) {
+                            if !sw_proto::auth::verify_handshake_hello_tag(
+                                effective_secret,
+                                &hello.ephemeral_pubkey,
+                                &hello.session_nonce,
+                                hello.auth_tag.as_ref(),
+                            ) {
+                                if should_warn_unauth_handshake() {
+                                    tracing::warn!(
+                                        %peer,
+                                        "Rejected unauthorized relayed HandshakeHello (PSK auth failed)"
+                                    );
+                                } else {
+                                    tracing::debug!(
+                                        %peer,
+                                        "Rejected unauthorized relayed HandshakeHello (rate-limited)"
+                                    );
+                                }
+                                continue;
+                            }
                             return finish_host_handshake(
                                 socket,
                                 PeerRoute::Relayed {
@@ -1634,6 +1856,7 @@ pub async fn accept_client_with_relay(
                                 host_height,
                                 host_fps,
                                 host_bitrate_kbps,
+                                effective_secret,
                             )
                             .await;
                         }
@@ -1682,6 +1905,25 @@ pub async fn accept_client_with_relay(
         let Ok(hello) = HandshakePayload::decode(body) else {
             continue;
         };
+        if !sw_proto::auth::verify_handshake_hello_tag(
+            effective_secret,
+            &hello.ephemeral_pubkey,
+            &hello.session_nonce,
+            hello.auth_tag.as_ref(),
+        ) {
+            if should_warn_unauth_handshake() {
+                tracing::warn!(
+                    %peer,
+                    "Rejected unauthorized direct HandshakeHello (PSK auth failed)"
+                );
+            } else {
+                tracing::debug!(
+                    %peer,
+                    "Rejected unauthorized direct HandshakeHello (rate-limited)"
+                );
+            }
+            continue;
+        }
 
         return finish_host_handshake(
             socket,
@@ -1693,12 +1935,13 @@ pub async fn accept_client_with_relay(
             host_height,
             host_fps,
             host_bitrate_kbps,
+            effective_secret,
         )
         .await;
     }
 }
 
-/// Completes a `PendingHostHandshake` captured during an active session preemption.
+/// Completes a `PendingHostHandshake` captured during an active session preemption (no PSK).
 #[allow(clippy::too_many_arguments)]
 pub async fn complete_pending_host_handshake(
     socket: Arc<UdpSocket>,
@@ -1709,6 +1952,41 @@ pub async fn complete_pending_host_handshake(
     host_fps: u16,
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
+    complete_pending_host_handshake_with_auth(
+        socket,
+        pending,
+        "",
+        host_codec,
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Completes a `PendingHostHandshake` captured during an active session preemption,
+/// enforcing PSK verification and signing `HandshakeAck` when `auth_secret` is non-empty.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_pending_host_handshake_with_auth(
+    socket: Arc<UdpSocket>,
+    pending: PendingHostHandshake,
+    auth_secret: &str,
+    host_codec: VideoCodec,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
+    let trimmed = auth_secret.trim();
+    if !sw_proto::auth::verify_handshake_hello_tag(
+        trimmed,
+        &pending.hello.ephemeral_pubkey,
+        &pending.hello.session_nonce,
+        pending.hello.auth_tag.as_ref(),
+    ) {
+        return Err(anyhow!("pending handshake failed PSK authentication"));
+    }
     finish_host_handshake(
         socket,
         pending.route,
@@ -1719,6 +1997,7 @@ pub async fn complete_pending_host_handshake(
         host_height,
         host_fps,
         host_bitrate_kbps,
+        trimmed,
     )
     .await
 }
@@ -1734,6 +2013,7 @@ async fn finish_host_handshake(
     host_height: u16,
     host_fps: u16,
     host_bitrate_kbps: u32,
+    secret: &str,
 ) -> Result<EncryptedUdpSession> {
     let kp = EphemeralKeypair::generate();
     let mut host_nonce = [0u8; 16];
@@ -1755,6 +2035,17 @@ async fn finish_host_handshake(
         hello.target_bitrate_kbps
     };
     let target_bitrate_kbps = requested_kbps.clamp(2_500, negotiated_ceiling);
+    let trimmed_secret = secret.trim();
+    let ack_auth_tag = if trimmed_secret.is_empty() {
+        None
+    } else {
+        Some(sw_proto::auth::compute_handshake_ack_tag(
+            trimmed_secret,
+            &kp.public,
+            &host_nonce,
+            &hello.session_nonce,
+        ))
+    };
 
     let ack = HandshakePayload {
         ephemeral_pubkey: kp.public,
@@ -1762,9 +2053,11 @@ async fn finish_host_handshake(
         preferred_codec: negotiated_codec,
         max_width: host_width,
         max_height: host_height,
-        target_fps: host_fps.min(hello.target_fps.max(30)),
+        target_fps: sw_proto::clamp_target_fps(host_fps)
+            .min(sw_proto::clamp_target_fps(hello.target_fps)),
         target_bitrate_kbps,
         supports_independent_cursor: hello.supports_independent_cursor,
+        auth_tag: ack_auth_tag,
     };
 
     let mut ack_pkt = Vec::with_capacity(128);
@@ -1808,6 +2101,7 @@ async fn finish_host_handshake(
         initial_rtt_us: 10_000,
         peer_hello_id: Some((hello.ephemeral_pubkey, hello.session_nonce)),
         cached_ack_wire: Some(ack_pkt),
+        handshake_secret: trimmed_secret.to_string(),
         shard_cache: Mutex::new(FrameShardCache::new(48)),
         negotiated: ack,
     })
@@ -2463,6 +2757,7 @@ mod tests {
             target_fps: 60,
             target_bitrate_kbps: 20_000,
             supports_independent_cursor: true,
+            auth_tag: None,
         };
         let mut hello_pkt = Vec::with_capacity(128);
         WireHeader {
@@ -2702,6 +2997,7 @@ mod tests {
             target_fps: 60,
             target_bitrate_kbps: 10_000,
             supports_independent_cursor: true,
+            auth_tag: None,
         };
         let mut hello_pkt = Vec::with_capacity(128);
         WireHeader {
@@ -3332,5 +3628,220 @@ mod tests {
             assert_eq!(client.negotiated.target_bitrate_kbps, 60_000);
             assert_eq!(host.negotiated.target_bitrate_kbps, 60_000);
         }
+    }
+
+    #[tokio::test]
+    async fn t_auth_03_direct_psk_mutual_auth_and_preemption_protection() {
+        const SECRET: &str = "sw5-beta24-super-secret-psk";
+
+        // 0. HostRelayConfig Debug must NEVER print plaintext secret
+        let cfg_dbg = format!(
+            "{:?}",
+            HostRelayConfig {
+                relay_addrs: vec![],
+                relay_hostnames: vec![],
+                host_id: "host-a".to_string(),
+                secret: SECRET.to_string(),
+            }
+        );
+        assert!(!cfg_dbg.contains(SECRET));
+        assert!(cfg_dbg.contains("[REDACTED]"));
+
+        // 1. Wrong secret & empty secret rejected; matching secret succeeds; unauthorized preemption
+        //    during active session is dropped while active session stays healthy; authorized preemption succeeds.
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+
+        let host_sock_srv = host_sock.clone();
+        let host_task = tokio::spawn(async move {
+            let sess1 = accept_client_with_secret(
+                host_sock_srv.clone(),
+                VideoCodec::Hevc,
+                2560,
+                1440,
+                144,
+                35_000,
+                SECRET,
+            )
+            .await
+            .expect("host must accept client with matching PSK");
+            assert_eq!(sess1.negotiated.target_fps, 120);
+
+            // Receive Ping from client #1 AFTER an attacker fires forged preemption Hellos!
+            let mut rx = vec![0u8; 4096];
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                sess1.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .expect("active session must still receive Ping after forged preemption attempts")
+            .unwrap()
+            {
+                HostRecvEvent::Packet(hdr, body) => {
+                    assert_eq!(hdr.kind, PacketKind::Ping);
+                    assert_eq!(body, b"still-alive-under-attack");
+                }
+                HostRecvEvent::NewHandshake(_) => {
+                    panic!("forged/unauthenticated HandshakeHello must NEVER preempt an active session!");
+                }
+            }
+
+            // Now an authorized client with matching PSK MUST preempt cleanly!
+            let pending = match tokio::time::timeout(
+                Duration::from_secs(3),
+                sess1.recv_packet_host(&mut rx, None),
+            )
+            .await
+            .expect("authorized client must be able to preempt")
+            .unwrap()
+            {
+                HostRecvEvent::NewHandshake(p) => p,
+                HostRecvEvent::Packet(..) => panic!("expected authorized NewHandshake"),
+            };
+            let sess2 = complete_pending_host_handshake_with_auth(
+                host_sock_srv,
+                pending,
+                SECRET,
+                VideoCodec::Hevc,
+                2560,
+                1440,
+                144,
+                35_000,
+            )
+            .await
+            .expect("authorized preemption must complete");
+            assert_eq!(sess2.negotiated.target_fps, 144);
+        });
+
+        // 1a. Unauthenticated client (empty secret) MUST be rejected by PSK host
+        let err_empty = connect_client_with_secret(
+            host_addr,
+            "",
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            120,
+            20_000,
+            Duration::from_millis(550),
+        )
+        .await
+        .err()
+        .expect("empty secret client must be rejected by PSK host");
+        assert!(
+            !err_empty.to_string().contains(SECRET),
+            "error message must never leak PSK plaintext"
+        );
+
+        // 1b. Wrong-secret client MUST be rejected by PSK host
+        let err_wrong = connect_client_with_secret(
+            host_addr,
+            "wrong-psk-value",
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            120,
+            20_000,
+            Duration::from_millis(550),
+        )
+        .await
+        .err()
+        .expect("wrong secret client must be rejected by PSK host");
+        assert!(!err_wrong.to_string().contains("wrong-psk-value"));
+
+        // 1c. Matching-secret client succeeds (including whitespace trimming compatibility)
+        let client1 = connect_client_with_secret(
+            host_addr,
+            &format!("  {SECRET}  "),
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            120,
+            35_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("matching PSK client must connect");
+        assert_eq!(client1.negotiated.target_fps, 120);
+
+        // 1d. Attacker tries to preempt active session with wrong secret AND empty secret
+        assert!(connect_client_with_secret(
+            host_addr,
+            "attacker-wrong-secret",
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            10_000,
+            Duration::from_millis(450),
+        )
+        .await
+        .is_err());
+        assert!(connect_client_with_secret(
+            host_addr,
+            "",
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            10_000,
+            Duration::from_millis(450),
+        )
+        .await
+        .is_err());
+
+        // Active client #1 sends encrypted Ping -> host must still decrypt cleanly!
+        client1
+            .send_packet(PacketKind::Ping, 0, b"still-alive-under-attack")
+            .await
+            .unwrap();
+
+        // 1e. Authorized client #2 with matching secret preempts cleanly
+        let client2 = connect_client_with_secret(
+            host_addr,
+            SECRET,
+            VideoCodec::Hevc,
+            2560,
+            1440,
+            144,
+            35_000,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("authorized client #2 must preempt cleanly");
+        assert_eq!(client2.negotiated.target_fps, 144);
+
+        host_task.await.unwrap();
+
+        // 2. Mutual auth (Client verifies Host Ack tag): spoofed/legacy host with NO secret
+        //    or WRONG secret MUST be rejected by a client configured with a non-empty secret!
+        let rogue_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let rogue_addr = rogue_sock.local_addr().unwrap();
+        let rogue_task = tokio::spawn(async move {
+            let _ = accept_client_with_secret(
+                rogue_sock,
+                VideoCodec::Hevc,
+                1920,
+                1080,
+                60,
+                20_000,
+                "",
+            )
+            .await;
+        });
+        let err_mitm = connect_client_with_secret(
+            rogue_addr,
+            SECRET,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            Duration::from_millis(600),
+        )
+        .await
+        .err()
+        .expect("PSK client must reject unauthenticated HandshakeAck from rogue/legacy host");
+        assert!(!err_mitm.to_string().contains(SECRET));
+        rogue_task.abort();
     }
 }

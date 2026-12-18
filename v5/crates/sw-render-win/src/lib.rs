@@ -138,6 +138,9 @@ mod win_impl {
             HotkeyAction::PullClipboardFiles => {
                 ViewerEvent::RemoteAction(RemoteSystemAction::PullClipboardFiles)
             }
+            HotkeyAction::TogglePrivacyCurtain => {
+                ViewerEvent::RemoteAction(RemoteSystemAction::TogglePrivacyCurtain)
+            }
             HotkeyAction::DisconnectSession => ViewerEvent::Closed,
         }
     }
@@ -1298,4 +1301,6 @@ mod win_impl {
 #[cfg(windows)]
 pub use win_impl::{NativeViewerWindow, ViewerEvent};
 #[cfg(windows)]
-pub use hud_toolbar::{HudAction, HudHotkeyHints, HudTelemetry, StreamScaleReason};
+pub use hud_toolbar::{
+    HudAction, HudFileTransferProgress, HudHotkeyHints, HudTelemetry, StreamScaleReason,
+};
