@@ -13,6 +13,15 @@ const LAN_DISC_QUERY: u8 = 1;
 const LAN_DISC_REPLY: u8 = 2;
 const DEFAULT_HOST_UDP_PORT: u16 = 19850;
 
+/// 29-byte stateless PSK-authenticated direct-upgrade probe (`"SW5U"`).
+/// Layout: `magic[4] | op[1] | nonce_le[8] | hmac_tag_16[16]` = 29 bytes.
+const DIRECT_UPGRADE_MAGIC: [u8; 4] = *b"SW5U";
+const DIRECT_UPGRADE_QUERY: u8 = 1;
+const DIRECT_UPGRADE_REPLY: u8 = 2;
+const DIRECT_UPGRADE_PKT_LEN: usize = 29;
+const UPGRADE_PROBE_DOMAIN: &[u8] = b"SW5-UPG-PROBE-v1";
+const UPGRADE_REPLY_DOMAIN: &[u8] = b"SW5-UPG-REPLY-v1";
+
 use crate::crypto::{EphemeralKeypair, Role, SessionCipher};
 use anyhow::{anyhow, Context, Result};
 use rand_core::{OsRng, RngCore};
@@ -77,12 +86,26 @@ fn disable_windows_udp_connreset(_sock: &UdpSocket) {}
 /// Binds an async UDP socket with 4 MB OS send/recv buffers (preventing 2K/4K burst tail-drop)
 /// and hardened against Windows ICMP `WSAECONNRESET (10054)`.
 pub async fn bind_udp_socket(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
+    bind_udp_socket_inner(addr, false).await
+}
+
+/// Binds an IPv6-only (`IPV6_V6ONLY = true`) async UDP socket so IPv4 `0.0.0.0:<port>` and
+/// IPv6 `[::]:<port>` sockets coexist cleanly on Windows/Linux/macOS with zero IPv4 pollution.
+pub async fn bind_udp_socket_v6_only(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
+    bind_udp_socket_inner(addr, true).await
+}
+
+async fn bind_udp_socket_inner(addr: SocketAddr, v6_only: bool) -> Result<Arc<UdpSocket>> {
     let domain = match addr {
         SocketAddr::V4(_) => Domain::IPV4,
         SocketAddr::V6(_) => Domain::IPV6,
     };
     let raw = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
         .context("create UDP socket2 failed")?;
+    if v6_only && addr.is_ipv6() {
+        raw.set_only_v6(true)
+            .context("set IPV6_V6ONLY on UDP socket failed")?;
+    }
     let _ = raw.set_recv_buffer_size(4 * 1024 * 1024);
     let _ = raw.set_send_buffer_size(4 * 1024 * 1024);
     raw.bind(&addr.into()).context("UDP socket bind failed")?;
@@ -92,6 +115,84 @@ pub async fn bind_udp_socket(addr: SocketAddr) -> Result<Arc<UdpSocket>> {
     let sock = UdpSocket::from_std(std_sock).context("convert UDP socket to tokio failed")?;
     disable_windows_udp_connreset(&sock);
     Ok(Arc::new(sock))
+}
+
+async fn bind_client_udp_for_target(target: SocketAddr) -> Result<Arc<UdpSocket>> {
+    if target.is_ipv6() {
+        bind_udp_socket_v6_only("[::]:0".parse().unwrap()).await
+    } else {
+        bind_udp_socket("0.0.0.0:0".parse().unwrap()).await
+    }
+}
+
+/// Host hardware encoding capabilities advertised during 1-RTT codec & chroma negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostCapabilities {
+    pub default_codec: VideoCodec,
+    pub supports_av1: bool,
+    pub supports_hevc: bool,
+    pub supports_yuv444: bool,
+}
+
+impl HostCapabilities {
+    pub fn from_codec(host_codec: VideoCodec) -> Self {
+        Self {
+            default_codec: host_codec,
+            supports_av1: host_codec == VideoCodec::Av1,
+            supports_hevc: matches!(host_codec, VideoCodec::Hevc | VideoCodec::Av1),
+            supports_yuv444: false,
+        }
+    }
+}
+
+/// Negotiates the session video codec honoring the client's ceiling (`client_preferred`) and
+/// downgrading strictly downward (`AV1 -> HEVC -> H.264`) when the host lacks hardware encoding.
+/// When the host explicitly locks `default_codec == VideoCodec::H264`, always returns `H264`.
+/// Legacy clients requesting `Hevc` or `H264` are NEVER forced up to `Av1`.
+pub fn negotiate_codec(client_preferred: VideoCodec, host_caps: HostCapabilities) -> VideoCodec {
+    if host_caps.default_codec == VideoCodec::H264 {
+        return VideoCodec::H264;
+    }
+    match client_preferred {
+        VideoCodec::Av1 => {
+            if host_caps.supports_av1 {
+                VideoCodec::Av1
+            } else if host_caps.supports_hevc {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            }
+        }
+        VideoCodec::Hevc => {
+            if host_caps.supports_hevc {
+                VideoCodec::Hevc
+            } else {
+                VideoCodec::H264
+            }
+        }
+        VideoCodec::H264 => VideoCodec::H264,
+    }
+}
+
+/// Safely formats an IPv4 address, hostname, or bare/bracketed IPv6 literal with `:port`.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let h = host.trim();
+    if h.is_empty() {
+        return String::new();
+    }
+    if h.starts_with('[') {
+        if h.contains("]:") {
+            return h.to_string();
+        }
+        return format!("{h}:{port}");
+    }
+    if h.matches(':').count() >= 2 {
+        return format!("[{h}]:{port}");
+    }
+    if h.contains(':') {
+        return h.to_string();
+    }
+    format!("{h}:{port}")
 }
 
 static MONO_EPOCH_ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
@@ -140,6 +241,72 @@ pub async fn resolve_ipv4_endpoints(raw_list: &[String]) -> Vec<SocketAddr> {
         }
     }
     out
+}
+
+/// Orders dual-stack candidate addresses per RFC 8305 Happy Eyeballs v2:
+/// loopback / private / LAN / IPv6 ULA / link-local candidates first, followed by global
+/// candidates, strictly interleaving `[v6_0, v4_0, v6_1, v4_1, ...]` within each tier with zero duplicates.
+pub fn interleave_dual_stack_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen: HashSet<SocketAddr> = HashSet::with_capacity(addrs.len());
+    let mut local_v6 = Vec::new();
+    let mut local_v4 = Vec::new();
+    let mut global_v6 = Vec::new();
+    let mut global_v4 = Vec::new();
+    for addr in addrs {
+        if !seen.insert(addr) {
+            continue;
+        }
+        let is_local = classify_direct_addr(addr) == RouteMode::DirectLan;
+        match (is_local, addr.is_ipv6()) {
+            (true, true) => local_v6.push(addr),
+            (true, false) => local_v4.push(addr),
+            (false, true) => global_v6.push(addr),
+            (false, false) => global_v4.push(addr),
+        }
+    }
+    let mut out = Vec::with_capacity(seen.len());
+    let interleave = |v6: Vec<SocketAddr>, v4: Vec<SocketAddr>, dst: &mut Vec<SocketAddr>| {
+        let mut i6 = v6.into_iter();
+        let mut i4 = v4.into_iter();
+        loop {
+            let a = i6.next();
+            let b = i4.next();
+            if a.is_none() && b.is_none() {
+                break;
+            }
+            if let Some(x) = a {
+                dst.push(x);
+            }
+            if let Some(y) = b {
+                dst.push(y);
+            }
+        }
+    };
+    interleave(local_v6, local_v4, &mut out);
+    interleave(global_v6, global_v4, &mut out);
+    out
+}
+
+/// Resolves raw `host:port` / `[ipv6]:port` (or comma-separated) endpoint strings to deduplicated
+/// dual-stack (IPv6 AAAA + IPv4 A) `SocketAddr`s ordered by [`interleave_dual_stack_addrs`].
+pub async fn resolve_endpoints_dual_stack(raw_list: &[String]) -> Vec<SocketAddr> {
+    let mut raw_addrs = Vec::new();
+    for raw in raw_list {
+        for item in raw.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(iter) = lookup_host(trimmed).await {
+                for addr in iter {
+                    if !raw_addrs.contains(&addr) {
+                        raw_addrs.push(addr);
+                    }
+                }
+            }
+        }
+    }
+    interleave_dual_stack_addrs(raw_addrs)
 }
 
 #[repr(u8)]
@@ -196,7 +363,9 @@ impl std::fmt::Debug for HostRelayConfig {
     }
 }
 
-fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
+/// Classifies a direct socket address into `DirectLan` (loopback, RFC 1918, IPv4 link-local,
+/// IPv6 ULA `fc00::/7`, IPv6 link-local `fe80::/10`, IPv4-mapped local) vs `PublicP2P`.
+pub fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
     match addr.ip() {
         IpAddr::V4(v4) => {
             if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
@@ -206,13 +375,134 @@ fn classify_direct_addr(addr: SocketAddr) -> RouteMode {
             }
         }
         IpAddr::V6(v6) => {
-            if v6.is_loopback() {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return classify_direct_addr(SocketAddr::new(IpAddr::V4(v4), addr.port()));
+            }
+            let seg0 = v6.segments()[0];
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if v6.is_loopback() || is_ula || is_link_local {
                 RouteMode::DirectLan
             } else {
                 RouteMode::PublicP2P
             }
         }
     }
+}
+
+fn compute_direct_probe_tag(domain: &[u8], nonce: u64, secret: &str) -> [u8; 16] {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return [0u8; 16];
+    }
+    let mut msg = Vec::with_capacity(domain.len() + 8);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(&nonce.to_le_bytes());
+    let full = sw_proto::auth::hmac_sha256(trimmed.as_bytes(), &msg);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+fn encode_direct_probe_query(nonce: u64, secret: &str) -> [u8; DIRECT_UPGRADE_PKT_LEN] {
+    let mut buf = [0u8; DIRECT_UPGRADE_PKT_LEN];
+    buf[0..4].copy_from_slice(&DIRECT_UPGRADE_MAGIC);
+    buf[4] = DIRECT_UPGRADE_QUERY;
+    buf[5..13].copy_from_slice(&nonce.to_le_bytes());
+    let tag = compute_direct_probe_tag(UPGRADE_PROBE_DOMAIN, nonce, secret);
+    buf[13..29].copy_from_slice(&tag);
+    buf
+}
+
+fn encode_direct_probe_reply(nonce: u64, secret: &str) -> [u8; DIRECT_UPGRADE_PKT_LEN] {
+    let mut buf = [0u8; DIRECT_UPGRADE_PKT_LEN];
+    buf[0..4].copy_from_slice(&DIRECT_UPGRADE_MAGIC);
+    buf[4] = DIRECT_UPGRADE_REPLY;
+    buf[5..13].copy_from_slice(&nonce.to_le_bytes());
+    let tag = compute_direct_probe_tag(UPGRADE_REPLY_DOMAIN, nonce, secret);
+    buf[13..29].copy_from_slice(&tag);
+    buf
+}
+
+#[inline(never)]
+fn ct_eq_16(a: &[u8], b: &[u8; 16]) -> bool {
+    if a.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn verify_direct_probe_query(raw: &[u8], secret: &str) -> Option<u64> {
+    if raw.len() != DIRECT_UPGRADE_PKT_LEN
+        || raw[0..4] != DIRECT_UPGRADE_MAGIC
+        || raw[4] != DIRECT_UPGRADE_QUERY
+    {
+        return None;
+    }
+    let nonce = u64::from_le_bytes(raw[5..13].try_into().ok()?);
+    let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let expected = compute_direct_probe_tag(UPGRADE_PROBE_DOMAIN, nonce, trimmed);
+        if !ct_eq_16(&raw[13..29], &expected) {
+            return None;
+        }
+    }
+    Some(nonce)
+}
+
+fn verify_direct_probe_reply(raw: &[u8], expected_nonce: u64, secret: &str) -> bool {
+    if raw.len() != DIRECT_UPGRADE_PKT_LEN
+        || raw[0..4] != DIRECT_UPGRADE_MAGIC
+        || raw[4] != DIRECT_UPGRADE_REPLY
+    {
+        return false;
+    }
+    let Ok(nonce_bytes) = raw[5..13].try_into() else {
+        return false;
+    };
+    if u64::from_le_bytes(nonce_bytes) != expected_nonce {
+        return false;
+    }
+    let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let expected = compute_direct_probe_tag(UPGRADE_REPLY_DOMAIN, expected_nonce, trimmed);
+        if !ct_eq_16(&raw[13..29], &expected) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Deterministic backoff schedule for background Relay -> Direct upgrade probes:
+/// `0 -> 30s`, `1 -> 60s`, `>= 2 -> 120s` (never floods the network).
+pub fn direct_upgrade_backoff(consecutive_failures: u32) -> Duration {
+    match consecutive_failures {
+        0 => Duration::from_secs(30),
+        1 => Duration::from_secs(60),
+        _ => Duration::from_secs(120),
+    }
+}
+
+/// Decides whether a probed direct path (`direct_rtt_ms`) is materially better than the current
+/// relay path (`relay_rtt_ms`) and warrants committing Stage 2 full handshake preemption.
+/// Requires measured non-zero RTTs and either strictly >25% RTT reduction (`direct < 0.75 * relay`)
+/// or low-latency direct (`< 25ms`) over a higher-latency relay (`>= 35ms`).
+pub fn should_commit_direct_upgrade(relay_rtt_ms: u32, direct_rtt_ms: u32) -> bool {
+    if relay_rtt_ms == 0 || direct_rtt_ms == 0 {
+        return false;
+    }
+    direct_rtt_ms.saturating_mul(4) < relay_rtt_ms.saturating_mul(3)
+        || (direct_rtt_ms < 25 && relay_rtt_ms >= 35)
+}
+
+/// Result returned when a background Relay -> Direct upgrade probe succeeds and completes Stage 2 handshake.
+pub struct DirectUpgradeResult {
+    pub session: EncryptedUdpSession,
+    pub direct_rtt_ms: u32,
 }
 
 /// Cached encrypted/framed shard list for one video frame (`(shard_idx, body)`).
@@ -279,6 +569,7 @@ pub struct PendingHostHandshake {
     route: PeerRoute,
     route_mode: RouteMode,
     hello: HandshakePayload,
+    socket: Option<Arc<UdpSocket>>,
 }
 
 impl PendingHostHandshake {
@@ -649,27 +940,85 @@ impl EncryptedUdpSession {
     }
 
     /// Host-side receive loop that decrypts active-session packets while simultaneously
-    /// handling LAN discovery probes, relay hole-punch notifications, zero-downtime direct
-    /// NAT port rebinding (strictly AEAD-authenticated), and incoming `HandshakeHello` packets
-    /// so a reconnecting client preempts a stale session in <1 RTT instead of deadlocking!
+    /// handling LAN discovery probes, `SW5U` stateless direct-upgrade probes, relay hole-punch
+    /// notifications, zero-downtime direct NAT port rebinding (strictly AEAD-authenticated),
+    /// and incoming `HandshakeHello` packets so a reconnecting or upgrading client preempts cleanly!
     pub async fn recv_packet_host(
         &self,
         buf: &mut [u8],
         relay_cfg: Option<&HostRelayConfig>,
     ) -> Result<HostRecvEvent> {
+        self.recv_packet_host_dual_stack(buf, relay_cfg, None).await
+    }
+
+    /// Dual-stack host-side receive loop listening simultaneously on this session's active UDP
+    /// socket AND an optional companion UDP socket (e.g. IPv6 `[::]:19850` while active session
+    /// is IPv4/Relay, or IPv4 `0.0.0.0:19850` while active session is IPv6).
+    pub async fn recv_packet_host_dual_stack(
+        &self,
+        buf: &mut [u8],
+        relay_cfg: Option<&HostRelayConfig>,
+        companion_sock: Option<&Arc<UdpSocket>>,
+    ) -> Result<HostRecvEvent> {
         let local_port = self.socket.local_addr().map(|a| a.port()).unwrap_or(19850);
+        let extra_sock = companion_sock.filter(|c| !Arc::ptr_eq(&self.socket, c));
+        let mut comp_buf = if extra_sock.is_some() {
+            vec![0u8; buf.len().max(2048)]
+        } else {
+            Vec::new()
+        };
+        let effective_secret = if !self.handshake_secret.is_empty() {
+            self.handshake_secret.as_str()
+        } else {
+            relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
+        };
+
         loop {
             let current_route = self.active_route();
             let active_direct_peer_ip = match current_route {
                 PeerRoute::Direct(p) => Some(p.ip()),
                 PeerRoute::Relayed { .. } => None,
             };
-            let (n, from) = match self.socket.recv_from(buf).await {
-                Ok(pair) => pair,
-                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
-                Err(err) => return Err(err).context("UDP recv_from failed"),
+
+            let (from_companion, n, from) = if let Some(comp) = extra_sock {
+                tokio::select! {
+                    r1 = self.socket.recv_from(buf) => match r1 {
+                        Ok((n, from)) => (false, n, from),
+                        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Err(err) => return Err(err).context("UDP recv_from failed"),
+                    },
+                    r2 = comp.recv_from(&mut comp_buf) => match r2 {
+                        Ok((n, from)) => (true, n, from),
+                        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Err(err) => return Err(err).context("companion UDP recv_from failed"),
+                    },
+                }
+            } else {
+                match self.socket.recv_from(buf).await {
+                    Ok((n, from)) => (false, n, from),
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                    Err(err) => return Err(err).context("UDP recv_from failed"),
+                }
             };
-            let raw = &buf[..n];
+
+            let recv_sock: &Arc<UdpSocket> = if from_companion {
+                extra_sock.unwrap_or(&self.socket)
+            } else {
+                &self.socket
+            };
+            let raw: &[u8] = if from_companion {
+                &comp_buf[..n]
+            } else {
+                &buf[..n]
+            };
+
+            // 0. Answer stateless PSK-authenticated `SW5U` direct-upgrade RTT probes on EITHER
+            //    socket with ZERO preemption and ZERO impact on the active session!
+            if let Some(probe_nonce) = verify_direct_probe_query(raw, effective_secret) {
+                let reply = encode_direct_probe_reply(probe_nonce, effective_secret);
+                let _ = recv_sock.send_to(&reply, from).await;
+                continue;
+            }
 
             // 1. Answer authenticated same-LAN `SW5L` discovery probes even during an active session
             //    so a reconnecting LAN client immediately discovers this host.
@@ -679,7 +1028,7 @@ impl EncryptedUdpSession {
                         && q_auth_hash == hash_auth_secret(&cfg.secret)
                     {
                         let reply = encode_lan_reply(q_host_hash, local_port);
-                        let _ = self.socket.send_to(&reply, from).await;
+                        let _ = recv_sock.send_to(&reply, from).await;
                     }
                 }
                 continue;
@@ -697,11 +1046,6 @@ impl EncryptedUdpSession {
                     if let Ok((hdr, body)) = WireHeader::decode(inner) {
                         if hdr.kind == PacketKind::HandshakeHello {
                             if let Ok(hello) = HandshakePayload::decode(body) {
-                                let effective_secret = if !self.handshake_secret.is_empty() {
-                                    self.handshake_secret.as_str()
-                                } else {
-                                    relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
-                                };
                                 if !sw_proto::auth::verify_handshake_hello_tag(
                                     effective_secret,
                                     &hello.ephemeral_pubkey,
@@ -731,7 +1075,7 @@ impl EncryptedUdpSession {
                                     if let Some(ack_wire) = &self.cached_ack_wire {
                                         let mut wrapped = Vec::with_capacity(ack_wire.len() + 16);
                                         wrap_relay_forward(tok, ack_wire, &mut wrapped);
-                                        let _ = self.socket.send_to(&wrapped, from).await;
+                                        let _ = recv_sock.send_to(&wrapped, from).await;
                                     }
                                     continue;
                                 }
@@ -742,18 +1086,21 @@ impl EncryptedUdpSession {
                                     },
                                     route_mode: RouteMode::PublicRelay,
                                     hello,
+                                    socket: Some(recv_sock.clone()),
                                 }));
                             }
                         }
                     }
-                    if let PeerRoute::Relayed {
-                        relay_addr,
-                        route_token,
-                    } = current_route
-                    {
-                        if from == relay_addr && tok == route_token {
-                            if let Ok(pkt) = self.cipher.open(inner) {
-                                return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                    if !from_companion {
+                        if let PeerRoute::Relayed {
+                            relay_addr,
+                            route_token,
+                        } = current_route
+                        {
+                            if from == relay_addr && tok == route_token {
+                                if let Ok(pkt) = self.cipher.open(inner) {
+                                    return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                                }
                             }
                         }
                     }
@@ -774,14 +1121,14 @@ impl EncryptedUdpSession {
                                 let mut probe = Vec::with_capacity(16);
                                 RelayMessage::PunchProbe { route_token }.encode(&mut probe);
                                 for _ in 0..3 {
-                                    let _ = self.socket.send_to(&probe, target).await;
+                                    let _ = recv_sock.send_to(&probe, target).await;
                                 }
                             }
                         }
                         RelayMessage::PunchProbe { route_token } => {
                             let mut ack = Vec::with_capacity(16);
                             RelayMessage::PunchAck { route_token }.encode(&mut ack);
-                            let _ = self.socket.send_to(&ack, from).await;
+                            let _ = recv_sock.send_to(&ack, from).await;
                         }
                         _ => {}
                     }
@@ -792,36 +1139,35 @@ impl EncryptedUdpSession {
             // 3. Fast path for active direct-peer encrypted packets + zero-downtime NAT port rebinding:
             //    if the client's NAT rebinds to a new port on the same IP and the packet passes full
             //    ChaCha20-Poly1305 AEAD authentication, seamlessly migrate the active direct route!
-            if let PeerRoute::Direct(peer) = current_route {
-                if from == peer {
-                    if let Ok(pkt) = self.cipher.open(raw) {
-                        return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
-                    }
-                } else if from.ip() == peer.ip() {
-                    if let Ok(pkt) = self.cipher.open(raw) {
-                        if let Ok(mut w) = self.route.write() {
-                            *w = PeerRoute::Direct(from);
+            if !from_companion {
+                if let PeerRoute::Direct(peer) = current_route {
+                    if from == peer {
+                        if let Ok(pkt) = self.cipher.open(raw) {
+                            return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
                         }
-                        return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                    } else if from.ip() == peer.ip() {
+                        if let Ok(pkt) = self.cipher.open(raw) {
+                            if let Ok(mut w) = self.route.write() {
+                                *w = PeerRoute::Direct(from);
+                            }
+                            return Ok(HostRecvEvent::Packet(pkt.0, pkt.1));
+                        }
                     }
                 }
             }
 
-            // 4. Direct reconnect HandshakeHello (allowed from same direct client IP or private LAN/Mesh;
-            //    rejects random unauthenticated public WAN IPs unless matching current direct peer IP,
-            //    and enforces constant-time PSK HMAC-SHA256 verification when a secret is configured).
+            // 4. Direct reconnect / background Relay->Direct upgrade HandshakeHello:
+            //    - When PSK secret is configured: allow any direct source (LAN, IPv6 public, IPv4 public)
+            //      provided constant-time HMAC-SHA256 PSK auth passes.
+            //    - When open mode (empty secret): restrict to same active direct IP or DirectLan.
             if let Ok((hdr, body)) = WireHeader::decode(raw) {
                 if hdr.kind == PacketKind::HandshakeHello {
                     let direct_mode = classify_direct_addr(from);
-                    if active_direct_peer_ip == Some(from.ip())
-                        || direct_mode == RouteMode::DirectLan
-                    {
+                    let allow_direct_preempt = !effective_secret.is_empty()
+                        || active_direct_peer_ip == Some(from.ip())
+                        || direct_mode == RouteMode::DirectLan;
+                    if allow_direct_preempt {
                         if let Ok(hello) = HandshakePayload::decode(body) {
-                            let effective_secret = if !self.handshake_secret.is_empty() {
-                                self.handshake_secret.as_str()
-                            } else {
-                                relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
-                            };
                             if !sw_proto::auth::verify_handshake_hello_tag(
                                 effective_secret,
                                 &hello.ephemeral_pubkey,
@@ -847,7 +1193,7 @@ impl EncryptedUdpSession {
                                 == Some((hello.ephemeral_pubkey, hello.session_nonce))
                             {
                                 if let Some(ack_wire) = &self.cached_ack_wire {
-                                    let _ = self.socket.send_to(ack_wire, from).await;
+                                    let _ = recv_sock.send_to(ack_wire, from).await;
                                 }
                                 continue;
                             }
@@ -855,6 +1201,7 @@ impl EncryptedUdpSession {
                                 route: PeerRoute::Direct(from),
                                 route_mode: direct_mode,
                                 hello,
+                                socket: Some(recv_sock.clone()),
                             }));
                         }
                     }
@@ -904,6 +1251,7 @@ async fn perform_client_handshake_with_identity(
     max_height: u16,
     target_fps: u16,
     target_bitrate_kbps: u32,
+    prefer_yuv444: bool,
     timeout: Duration,
     secret: &str,
 ) -> Result<EncryptedUdpSession> {
@@ -926,6 +1274,7 @@ async fn perform_client_handshake_with_identity(
         target_fps,
         target_bitrate_kbps,
         supports_independent_cursor: true,
+        prefer_yuv444,
         auth_tag,
     };
 
@@ -1043,6 +1392,7 @@ async fn perform_client_handshake_on_route(
     max_height: u16,
     target_fps: u16,
     target_bitrate_kbps: u32,
+    prefer_yuv444: bool,
     timeout: Duration,
     secret: &str,
 ) -> Result<EncryptedUdpSession> {
@@ -1060,6 +1410,7 @@ async fn perform_client_handshake_on_route(
         max_height,
         target_fps,
         target_bitrate_kbps,
+        prefer_yuv444,
         timeout,
         secret,
     )
@@ -1102,12 +1453,37 @@ pub async fn connect_client_with_secret(
     target_bitrate_kbps: u32,
     timeout: Duration,
 ) -> Result<EncryptedUdpSession> {
-    let bind_addr: SocketAddr = if host_addr.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let socket = bind_udp_socket(bind_addr).await.context("bind client UDP socket")?;
+    connect_client_with_options(
+        host_addr,
+        secret,
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        false,
+        timeout,
+    )
+    .await
+}
+
+/// Performs a 1-RTT X25519 direct UDP handshake with optional PSK authentication and YUV 4:4:4 preference.
+/// Uses `IPV6_V6ONLY` on `[::]:0` for IPv6 targets so IPv4 paths are never polluted.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_client_with_options(
+    host_addr: SocketAddr,
+    secret: &str,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    prefer_yuv444: bool,
+    timeout: Duration,
+) -> Result<EncryptedUdpSession> {
+    let socket = bind_client_udp_for_target(host_addr)
+        .await
+        .context("bind client UDP socket")?;
     perform_client_handshake_on_route(
         socket,
         PeerRoute::Direct(host_addr),
@@ -1117,6 +1493,7 @@ pub async fn connect_client_with_secret(
         max_height,
         target_fps,
         target_bitrate_kbps,
+        prefer_yuv444,
         timeout,
         secret,
     )
@@ -1279,25 +1656,65 @@ pub async fn connect_client_smart_with_relay_hint(
     timeout: Duration,
     demoted_relay: Option<SocketAddr>,
 ) -> Result<EncryptedUdpSession> {
+    connect_client_smart_with_options(
+        direct_addrs,
+        relay_addrs,
+        host_id,
+        secret,
+        force_relay_only,
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        false,
+        timeout,
+        demoted_relay,
+    )
+    .await
+}
+
+/// Full-featured smart dual-stack 3-path connector supporting RFC 8305 IPv6+IPv4 Happy Eyeballs,
+/// YUV 4:4:4 chroma negotiation, PSK authentication, and relay demotion failover.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_client_smart_with_options(
+    direct_addrs: &[SocketAddr],
+    relay_addrs: &[SocketAddr],
+    host_id: &str,
+    secret: &str,
+    force_relay_only: bool,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    prefer_yuv444: bool,
+    timeout: Duration,
+    demoted_relay: Option<SocketAddr>,
+) -> Result<EncryptedUdpSession> {
     // Anchor the entire smart-connect budget at function entry so total elapsed time never
     // silently expands beyond `timeout` across Phase 1 + Phase 2-4.
     let overall_deadline = Instant::now() + timeout;
 
-    // Phase 1: Concurrent Happy-Eyeballs race (LAN discovery + deduplicated direct candidates)
+    // Phase 2-4 public sw-relay (`SWR5` protocol + `0.0.0.0:0` socket) is strictly IPv4-only.
+    // Filter out any IPv6 relay entries up front so they never shorten direct_budget, halve
+    // dial_cap, or burn a demoted-relay failover batch on guaranteed-failing IPv4->IPv6 sends.
+    let ipv4_relays: Vec<SocketAddr> = relay_addrs
+        .iter()
+        .copied()
+        .filter(SocketAddr::is_ipv4)
+        .collect();
+
+    // Phase 1: Concurrent Happy-Eyeballs race (LAN discovery + RFC 8305 dual-stack direct candidates)
     // sharing ONE (EphemeralKeypair, client_nonce) so a slower path arriving at the same host
     // is idempotently absorbed by `peer_hello_id` and NEVER self-preempts the winning session!
     if !force_relay_only {
-        let mut unique_direct: Vec<SocketAddr> = Vec::with_capacity(direct_addrs.len());
-        let mut known_direct: HashSet<SocketAddr> = HashSet::with_capacity(direct_addrs.len());
-        for &a in direct_addrs {
-            if known_direct.insert(a) {
-                unique_direct.push(a);
-            }
-        }
+        let unique_direct = interleave_dual_stack_addrs(direct_addrs.to_vec());
+        let known_direct: HashSet<SocketAddr> = unique_direct.iter().copied().collect();
         let has_lan_task = !host_id.trim().is_empty();
         let phase1_rem = overall_deadline.saturating_duration_since(Instant::now());
         if (has_lan_task || !unique_direct.is_empty()) && !phase1_rem.is_zero() {
-            let direct_budget = if relay_addrs.is_empty() {
+            let direct_budget = if ipv4_relays.is_empty() {
                 phase1_rem
             } else {
                 phase1_rem.min(Duration::from_millis(700))
@@ -1335,12 +1752,7 @@ pub async fn connect_client_smart_with_relay_hint(
                     if rem.is_zero() {
                         return Err(anyhow!("Phase 1 direct budget expired"));
                     }
-                    let bind_addr: SocketAddr = if lan_addr.is_ipv6() {
-                        "[::]:0".parse().unwrap()
-                    } else {
-                        "0.0.0.0:0".parse().unwrap()
-                    };
-                    let sock = bind_udp_socket(bind_addr).await?;
+                    let sock = bind_client_udp_for_target(lan_addr).await?;
                     perform_client_handshake_with_identity(
                         sock,
                         PeerRoute::Direct(lan_addr),
@@ -1352,6 +1764,7 @@ pub async fn connect_client_smart_with_relay_hint(
                         max_height,
                         target_fps,
                         target_bitrate_kbps,
+                        prefer_yuv444,
                         rem,
                         &secret_owned,
                     )
@@ -1376,12 +1789,7 @@ pub async fn connect_client_smart_with_relay_hint(
                     if rem.is_zero() {
                         return Err(anyhow!("Phase 1 direct budget expired"));
                     }
-                    let bind_addr: SocketAddr = if addr.is_ipv6() {
-                        "[::]:0".parse().unwrap()
-                    } else {
-                        "0.0.0.0:0".parse().unwrap()
-                    };
-                    let sock = bind_udp_socket(bind_addr).await?;
+                    let sock = bind_client_udp_for_target(addr).await?;
                     perform_client_handshake_with_identity(
                         sock,
                         PeerRoute::Direct(addr),
@@ -1393,6 +1801,7 @@ pub async fn connect_client_smart_with_relay_hint(
                         max_height,
                         target_fps,
                         target_bitrate_kbps,
+                        prefer_yuv444,
                         rem,
                         &secret_direct,
                     )
@@ -1409,7 +1818,7 @@ pub async fn connect_client_smart_with_relay_hint(
         }
     }
 
-    if relay_addrs.is_empty() || host_id.trim().is_empty() {
+    if ipv4_relays.is_empty() || host_id.trim().is_empty() {
         return Err(anyhow!(
             "Direct connection failed and no public sw-relay configured"
         ));
@@ -1417,9 +1826,10 @@ pub async fn connect_client_smart_with_relay_hint(
 
     // Phase 2-4: Multi-relay prioritized batch dialing + P2P punch + RelayForward failover.
     // Every Phase 2-4 handshake generates a brand-new EphemeralKeypair + client_nonce (never reuses Phase 1 keys).
-    let ordered = prioritize_relays(relay_addrs, demoted_relay);
+    let demoted_ipv4 = demoted_relay.filter(SocketAddr::is_ipv4);
+    let ordered = prioritize_relays(&ipv4_relays, demoted_ipv4);
     let mut batches: Vec<Vec<SocketAddr>> = Vec::with_capacity(2);
-    if demoted_relay.is_some() && ordered.len() > 1 && ordered.last().copied() == demoted_relay {
+    if demoted_ipv4.is_some() && ordered.len() > 1 && ordered.last().copied() == demoted_ipv4 {
         batches.push(ordered[..ordered.len() - 1].to_vec());
         batches.push(ordered[ordered.len() - 1..].to_vec());
     } else {
@@ -1605,6 +2015,7 @@ pub async fn connect_client_smart_with_relay_hint(
                         max_height,
                         target_fps,
                         target_bitrate_kbps,
+                        prefer_yuv444,
                         p2p_rem.min(Duration::from_millis(1200)),
                         secret,
                     )
@@ -1640,6 +2051,7 @@ pub async fn connect_client_smart_with_relay_hint(
                 max_height,
                 target_fps,
                 target_bitrate_kbps,
+                prefer_yuv444,
                 hs_rem,
                 secret,
             )
@@ -1666,6 +2078,167 @@ pub async fn connect_client_smart_with_relay_hint(
     }
 
     Err(last_err)
+}
+
+async fn run_single_sw5u_probe(
+    addr: SocketAddr,
+    secret: &str,
+    deadline: Instant,
+) -> Option<(SocketAddr, u32)> {
+    let sock = bind_client_udp_for_target(addr).await.ok()?;
+    let mut rx = [0u8; 64];
+    for attempt in 0..2 {
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        // Generate a fresh nonce per attempt to prevent Karn's algorithm RTT distortion
+        // (a delayed attempt-0 reply must never be misattributed to attempt-1's `sent_at`!).
+        let nonce = OsRng.next_u64();
+        let pkt = encode_direct_probe_query(nonce, secret);
+        let sent_at = Instant::now();
+        if sock.send_to(&pkt, addr).await.is_err() {
+            return None;
+        }
+        let step_cap = if attempt == 0 {
+            Duration::from_millis(260)
+        } else {
+            Duration::from_millis(540)
+        };
+        let step_deadline = (sent_at + step_cap).min(deadline);
+        while Instant::now() < step_deadline {
+            let wait = step_deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(wait, sock.recv_from(&mut rx)).await {
+                Ok(Ok((n, from))) if from == addr => {
+                    if verify_direct_probe_reply(&rx[..n], nonce, secret) {
+                        let rtt_ms = sent_at.elapsed().as_millis().max(1) as u32;
+                        return Some((addr, rtt_ms));
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+/// Two-stage zero-side-effect background Relay -> Direct seamless upgrade prober:
+/// - **Stage 1 (800ms, ZERO host preemption)**: races stateless PSK-authenticated 29B `SW5U`
+///   probes over dual-stack IPv6/IPv4 candidates (+ optional 150ms LAN discovery). If no reply
+///   arrives or `should_commit_direct_upgrade(relay_rtt_ms, direct_rtt_ms)` is `false`, returns
+///   `Ok(None)` immediately and drops all temporary sockets with zero effect on the active relay.
+/// - **Stage 2 (1500ms)**: only after Stage 1 proves direct connectivity & superior RTT, binds
+///   one fresh socket for the winning candidate and executes full 1-RTT PSK handshake.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_direct_upgrade_session(
+    direct_addrs: &[SocketAddr],
+    host_id: &str,
+    secret: &str,
+    relay_rtt_ms: u32,
+    preferred_codec: VideoCodec,
+    max_width: u16,
+    max_height: u16,
+    target_fps: u16,
+    target_bitrate_kbps: u32,
+    prefer_yuv444: bool,
+) -> Result<Option<DirectUpgradeResult>> {
+    let unique_direct = interleave_dual_stack_addrs(direct_addrs.to_vec());
+    let has_lan_task = !host_id.trim().is_empty();
+    if unique_direct.is_empty() && !has_lan_task {
+        return Ok(None);
+    }
+
+    let stage1_deadline = Instant::now() + Duration::from_millis(800);
+    let known: HashSet<SocketAddr> = unique_direct.iter().copied().collect();
+    let mut join_set: tokio::task::JoinSet<Option<(SocketAddr, u32)>> = tokio::task::JoinSet::new();
+
+    if has_lan_task {
+        let probe_port = unique_direct
+            .first()
+            .map(|a| a.port())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_HOST_UDP_PORT);
+        let host_id_owned = host_id.to_string();
+        let secret_owned = secret.to_string();
+        let known_clone = known.clone();
+        join_set.spawn(async move {
+            let lan_addr = discover_lan_host(
+                &host_id_owned,
+                &secret_owned,
+                probe_port,
+                Duration::from_millis(150),
+            )
+            .await?;
+            if known_clone.contains(&lan_addr) {
+                return None;
+            }
+            run_single_sw5u_probe(lan_addr, &secret_owned, stage1_deadline).await
+        });
+    }
+
+    for addr in unique_direct {
+        let secret_owned = secret.to_string();
+        join_set.spawn(async move {
+            run_single_sw5u_probe(addr, &secret_owned, stage1_deadline).await
+        });
+    }
+
+    let mut winner: Option<(SocketAddr, u32)> = None;
+    while let Some(joined) = join_set.join_next().await {
+        if let Ok(Some(hit)) = joined {
+            winner = Some(hit);
+            join_set.abort_all();
+            break;
+        }
+    }
+
+    let Some((best_addr, best_rtt_ms)) = winner else {
+        return Ok(None);
+    };
+    if !should_commit_direct_upgrade(relay_rtt_ms, best_rtt_ms) {
+        tracing::debug!(
+            %best_addr,
+            best_rtt_ms,
+            relay_rtt_ms,
+            "Direct SW5U probe succeeded but RTT does not beat relay threshold; keeping active relay session"
+        );
+        return Ok(None);
+    }
+
+    let sock = match bind_client_udp_for_target(best_addr).await {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    match perform_client_handshake_on_route(
+        sock,
+        PeerRoute::Direct(best_addr),
+        classify_direct_addr(best_addr),
+        preferred_codec,
+        max_width,
+        max_height,
+        target_fps,
+        target_bitrate_kbps,
+        prefer_yuv444,
+        Duration::from_millis(1500),
+        secret,
+    )
+    .await
+    {
+        Ok(session) => Ok(Some(DirectUpgradeResult {
+            session,
+            direct_rtt_ms: best_rtt_ms,
+        })),
+        Err(err) => {
+            tracing::debug!(
+                %best_addr,
+                %err,
+                "Stage 2 direct-upgrade handshake failed; keeping active relay session untouched"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// Accepts one client handshake on a bound host UDP socket (direct LAN/Mesh only, no PSK).
@@ -1754,12 +2327,73 @@ pub async fn accept_client_with_auth(
     host_fps: u16,
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
+    accept_client_dual_stack(
+        socket,
+        None,
+        relay_cfg,
+        auth_secret,
+        HostCapabilities::from_codec(host_codec),
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Accepts a client handshake with explicit [`HostCapabilities`] (AV1/HEVC/H.264 + YUV 4:4:4 negotiation).
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_client_with_capabilities(
+    socket: Arc<UdpSocket>,
+    relay_cfg: Option<&HostRelayConfig>,
+    auth_secret: &str,
+    host_caps: HostCapabilities,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
+    accept_client_dual_stack(
+        socket,
+        None,
+        relay_cfg,
+        auth_secret,
+        host_caps,
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Dual-stack host acceptor listening simultaneously on `primary_socket` (typically IPv4 `0.0.0.0:19850`)
+/// and an optional `companion_socket` (typically IPv6-only `[::]:19850`), answering `SW5U` probes,
+/// LAN discovery, Relay registration/forwarding, and full codec/chroma capability negotiation.
+#[allow(clippy::too_many_arguments)]
+pub async fn accept_client_dual_stack(
+    socket: Arc<UdpSocket>,
+    companion_socket: Option<Arc<UdpSocket>>,
+    relay_cfg: Option<&HostRelayConfig>,
+    auth_secret: &str,
+    host_caps: HostCapabilities,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
     let effective_secret = if !auth_secret.trim().is_empty() {
         auth_secret.trim()
     } else {
         relay_cfg.map(|c| c.secret.trim()).unwrap_or("")
     };
+    let extra_sock = companion_socket.filter(|c| !Arc::ptr_eq(&socket, c));
     let mut rx_buf = vec![0u8; 4096];
+    let mut comp_buf = if extra_sock.is_some() {
+        vec![0u8; 4096]
+    } else {
+        Vec::new()
+    };
     let mut last_reg: Option<Instant> = None;
     let mut last_relay_ack = Instant::now();
     let mut last_dns_refresh = Instant::now();
@@ -1799,11 +2433,44 @@ pub async fn accept_client_with_auth(
             }
         }
 
-        let wait_res = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut rx_buf)).await;
-        let Ok(Ok((n, peer))) = wait_res else {
-            continue;
+        let (from_companion, n, peer) = if let Some(comp) = extra_sock.as_ref() {
+            let wait_res = tokio::time::timeout(Duration::from_secs(2), async {
+                tokio::select! {
+                    r1 = socket.recv_from(&mut rx_buf) => r1.map(|(n, p)| (false, n, p)),
+                    r2 = comp.recv_from(&mut comp_buf) => r2.map(|(n, p)| (true, n, p)),
+                }
+            })
+            .await;
+            let Ok(Ok(triple)) = wait_res else {
+                continue;
+            };
+            triple
+        } else {
+            let wait_res =
+                tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut rx_buf)).await;
+            let Ok(Ok((n, peer))) = wait_res else {
+                continue;
+            };
+            (false, n, peer)
         };
-        let raw = &rx_buf[..n];
+
+        let recv_sock: Arc<UdpSocket> = if from_companion {
+            extra_sock.as_ref().cloned().unwrap_or_else(|| socket.clone())
+        } else {
+            socket.clone()
+        };
+        let raw = if from_companion {
+            &comp_buf[..n]
+        } else {
+            &rx_buf[..n]
+        };
+
+        // 0. Answer stateless PSK-authenticated `SW5U` direct-upgrade probes immediately
+        if let Some(probe_nonce) = verify_direct_probe_query(raw, effective_secret) {
+            let reply = encode_direct_probe_reply(probe_nonce, effective_secret);
+            let _ = recv_sock.send_to(&reply, peer).await;
+            continue;
+        }
 
         // Respond to authenticated same-LAN `SW5L` discovery probes (<1ms direct LAN upgrade!)
         if let Some((q_host_hash, q_auth_hash)) = parse_lan_query(raw) {
@@ -1812,7 +2479,7 @@ pub async fn accept_client_with_auth(
                     && q_auth_hash == hash_auth_secret(&cfg.secret)
                 {
                     let reply = encode_lan_reply(q_host_hash, local_port);
-                    let _ = socket.send_to(&reply, peer).await;
+                    let _ = recv_sock.send_to(&reply, peer).await;
                 }
             }
             continue;
@@ -1843,15 +2510,15 @@ pub async fn accept_client_with_auth(
                                 }
                                 continue;
                             }
-                            return finish_host_handshake(
-                                socket,
+                            return finish_host_handshake_with_caps(
+                                recv_sock,
                                 PeerRoute::Relayed {
                                     relay_addr: peer,
                                     route_token,
                                 },
                                 RouteMode::PublicRelay,
                                 hello,
-                                host_codec,
+                                host_caps,
                                 host_width,
                                 host_height,
                                 host_fps,
@@ -1873,18 +2540,19 @@ pub async fn accept_client_with_auth(
                         peer_port,
                     } => {
                         if peer_port != 0 {
-                            let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(peer_ip)), peer_port);
+                            let target =
+                                SocketAddr::new(IpAddr::V4(Ipv4Addr::from(peer_ip)), peer_port);
                             let mut probe = Vec::with_capacity(16);
                             RelayMessage::PunchProbe { route_token }.encode(&mut probe);
                             for _ in 0..3 {
-                                let _ = socket.send_to(&probe, target).await;
+                                let _ = recv_sock.send_to(&probe, target).await;
                             }
                         }
                     }
                     RelayMessage::PunchProbe { route_token } => {
                         let mut ack = Vec::with_capacity(16);
                         RelayMessage::PunchAck { route_token }.encode(&mut ack);
-                        let _ = socket.send_to(&ack, peer).await;
+                        let _ = recv_sock.send_to(&ack, peer).await;
                     }
                     RelayMessage::HostRegisterAck { .. } => {
                         last_relay_ack = Instant::now();
@@ -1925,12 +2593,12 @@ pub async fn accept_client_with_auth(
             continue;
         }
 
-        return finish_host_handshake(
-            socket,
+        return finish_host_handshake_with_caps(
+            recv_sock,
             PeerRoute::Direct(peer),
             classify_direct_addr(peer),
             hello,
-            host_codec,
+            host_caps,
             host_width,
             host_height,
             host_fps,
@@ -1978,6 +2646,32 @@ pub async fn complete_pending_host_handshake_with_auth(
     host_fps: u16,
     host_bitrate_kbps: u32,
 ) -> Result<EncryptedUdpSession> {
+    complete_pending_host_handshake_with_capabilities(
+        socket,
+        pending,
+        auth_secret,
+        HostCapabilities::from_codec(host_codec),
+        host_width,
+        host_height,
+        host_fps,
+        host_bitrate_kbps,
+    )
+    .await
+}
+
+/// Completes a `PendingHostHandshake` with full [`HostCapabilities`] (AV1/HEVC/H.264 + YUV 4:4:4)
+/// and binds the resulting session to whichever dual-stack socket received the handshake.
+#[allow(clippy::too_many_arguments)]
+pub async fn complete_pending_host_handshake_with_capabilities(
+    socket: Arc<UdpSocket>,
+    pending: PendingHostHandshake,
+    auth_secret: &str,
+    host_caps: HostCapabilities,
+    host_width: u16,
+    host_height: u16,
+    host_fps: u16,
+    host_bitrate_kbps: u32,
+) -> Result<EncryptedUdpSession> {
     let trimmed = auth_secret.trim();
     if !sw_proto::auth::verify_handshake_hello_tag(
         trimmed,
@@ -1987,12 +2681,13 @@ pub async fn complete_pending_host_handshake_with_auth(
     ) {
         return Err(anyhow!("pending handshake failed PSK authentication"));
     }
-    finish_host_handshake(
-        socket,
+    let target_socket = pending.socket.unwrap_or(socket);
+    finish_host_handshake_with_caps(
+        target_socket,
         pending.route,
         pending.route_mode,
         pending.hello,
-        host_codec,
+        host_caps,
         host_width,
         host_height,
         host_fps,
@@ -2003,12 +2698,12 @@ pub async fn complete_pending_host_handshake_with_auth(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn finish_host_handshake(
+async fn finish_host_handshake_with_caps(
     socket: Arc<UdpSocket>,
     route: PeerRoute,
     route_mode: RouteMode,
     hello: HandshakePayload,
-    host_codec: VideoCodec,
+    host_caps: HostCapabilities,
     host_width: u16,
     host_height: u16,
     host_fps: u16,
@@ -2019,12 +2714,9 @@ async fn finish_host_handshake(
     let mut host_nonce = [0u8; 16];
     OsRng.fill_bytes(&mut host_nonce);
 
-    // Honor client fallback to H.264 (e.g. Windows PCs without HEVC Video Extensions installed).
-    let negotiated_codec = if hello.preferred_codec == VideoCodec::H264 {
-        VideoCodec::H264
-    } else {
-        host_codec
-    };
+    // Strictly honor client's codec ceiling and downgrade AV1 -> HEVC -> H.264 per host hardware caps.
+    let negotiated_codec = negotiate_codec(hello.preferred_codec, host_caps);
+    let negotiated_yuv444 = hello.prefer_yuv444 && host_caps.supports_yuv444;
 
     // Honor client requested bitrate ceiling above default 20 Mbps (e.g. 35 Mbps Ultra preset)
     // while still respecting explicit high-cap host ceilings up to 80 Mbps.
@@ -2057,6 +2749,7 @@ async fn finish_host_handshake(
             .min(sw_proto::clamp_target_fps(hello.target_fps)),
         target_bitrate_kbps,
         supports_independent_cursor: hello.supports_independent_cursor,
+        prefer_yuv444: negotiated_yuv444,
         auth_tag: ack_auth_tag,
     };
 
@@ -2773,6 +3466,7 @@ mod tests {
             target_fps: 60,
             target_bitrate_kbps: 20_000,
             supports_independent_cursor: true,
+            prefer_yuv444: false,
             auth_tag: None,
         };
         let mut hello_pkt = Vec::with_capacity(128);
@@ -3013,6 +3707,7 @@ mod tests {
             target_fps: 60,
             target_bitrate_kbps: 10_000,
             supports_independent_cursor: true,
+            prefer_yuv444: false,
             auth_tag: None,
         };
         let mut hello_pkt = Vec::with_capacity(128);
@@ -3859,5 +4554,653 @@ mod tests {
         .expect("PSK client must reject unauthenticated HandshakeAck from rogue/legacy host");
         assert!(!err_mitm.to_string().contains(SECRET));
         rogue_task.abort();
+    }
+
+    #[test]
+    fn dual_stack_format_resolve_interleave_and_ipv6_classify() {
+        // 1. format_host_port covering bare IPv6, bracketed IPv6, IPv4, hostnames, existing ports
+        assert_eq!(format_host_port("2001:db8::1", 19850), "[2001:db8::1]:19850");
+        assert_eq!(format_host_port("[2001:db8::1]", 19850), "[2001:db8::1]:19850");
+        assert_eq!(format_host_port("[2001:db8::1]:19999", 19850), "[2001:db8::1]:19999");
+        assert_eq!(format_host_port("::1", 19850), "[::1]:19850");
+        assert_eq!(format_host_port("10.0.0.1", 19850), "10.0.0.1:19850");
+        assert_eq!(format_host_port("10.0.0.1:20000", 19850), "10.0.0.1:20000");
+        assert_eq!(format_host_port("localhost", 19850), "localhost:19850");
+        assert_eq!(format_host_port("localhost:21000", 19850), "localhost:21000");
+        assert_eq!(format_host_port("   ", 19850), "");
+
+        // 2. IPv6 classification: loopback, ULA fc00::/7, link-local fe80::/10, IPv4-mapped vs Global
+        assert_eq!(
+            classify_direct_addr("[::1]:19850".parse().unwrap()),
+            RouteMode::DirectLan
+        );
+        assert_eq!(
+            classify_direct_addr("[fd12:3456::1]:19850".parse().unwrap()),
+            RouteMode::DirectLan
+        );
+        assert_eq!(
+            classify_direct_addr("[fc00::42]:19850".parse().unwrap()),
+            RouteMode::DirectLan
+        );
+        assert_eq!(
+            classify_direct_addr("[fe80::1]:19850".parse().unwrap()),
+            RouteMode::DirectLan
+        );
+        assert_eq!(
+            classify_direct_addr("[::ffff:192.168.1.10]:19850".parse().unwrap()),
+            RouteMode::DirectLan
+        );
+        assert_eq!(
+            classify_direct_addr("[::ffff:1.1.1.1]:19850".parse().unwrap()),
+            RouteMode::PublicP2P
+        );
+        assert_eq!(
+            classify_direct_addr("[2001:db8:8207::1]:19850".parse().unwrap()),
+            RouteMode::PublicP2P
+        );
+
+        // 3. RFC 8305 Happy-Eyeballs interleaving: local/LAN precedes global, alternating v6/v4, deduped
+        let g4_a: SocketAddr = "8.8.8.8:19850".parse().unwrap();
+        let g6_a: SocketAddr = "[2001:db8::1]:19850".parse().unwrap();
+        let g6_b: SocketAddr = "[2001:db8::2]:19850".parse().unwrap();
+        let g4_b: SocketAddr = "1.1.1.1:19850".parse().unwrap();
+        let l4_a: SocketAddr = "192.168.1.5:19850".parse().unwrap();
+        let l6_a: SocketAddr = "[fd00::5]:19850".parse().unwrap();
+        let ordered = interleave_dual_stack_addrs(vec![
+            g4_a, g6_a, l4_a, g6_b, l6_a, g4_b, g6_a, l4_a,
+        ]);
+        assert_eq!(ordered, vec![l6_a, l4_a, g6_a, g4_a, g6_b, g4_b]);
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_handshake_and_codec_negotiation_matrix() {
+        // 1. Exhaustive codec negotiation matrix (honors client ceiling; never pushes AV1 to legacy clients)
+        let full_caps = HostCapabilities {
+            default_codec: VideoCodec::Av1,
+            supports_av1: true,
+            supports_hevc: true,
+            supports_yuv444: true,
+        };
+        let hevc_caps = HostCapabilities {
+            default_codec: VideoCodec::Hevc,
+            supports_av1: false,
+            supports_hevc: true,
+            supports_yuv444: false,
+        };
+        let h264_caps = HostCapabilities {
+            default_codec: VideoCodec::H264,
+            supports_av1: false,
+            supports_hevc: false,
+            supports_yuv444: false,
+        };
+
+        let h264_locked_caps = HostCapabilities {
+            default_codec: VideoCodec::H264,
+            supports_av1: true,
+            supports_hevc: true,
+            supports_yuv444: false,
+        };
+
+        assert_eq!(negotiate_codec(VideoCodec::Av1, full_caps), VideoCodec::Av1);
+        assert_eq!(negotiate_codec(VideoCodec::Hevc, full_caps), VideoCodec::Hevc);
+        assert_eq!(negotiate_codec(VideoCodec::H264, full_caps), VideoCodec::H264);
+
+        assert_eq!(negotiate_codec(VideoCodec::Av1, hevc_caps), VideoCodec::Hevc);
+        assert_eq!(negotiate_codec(VideoCodec::Hevc, hevc_caps), VideoCodec::Hevc);
+        assert_eq!(negotiate_codec(VideoCodec::H264, hevc_caps), VideoCodec::H264);
+
+        assert_eq!(negotiate_codec(VideoCodec::Av1, h264_caps), VideoCodec::H264);
+        assert_eq!(negotiate_codec(VideoCodec::Hevc, h264_caps), VideoCodec::H264);
+        assert_eq!(negotiate_codec(VideoCodec::H264, h264_caps), VideoCodec::H264);
+
+        // Host explicitly locked to H.264 always negotiates H.264 even if GPU supports AV1/HEVC
+        assert_eq!(negotiate_codec(VideoCodec::Av1, h264_locked_caps), VideoCodec::H264);
+        assert_eq!(negotiate_codec(VideoCodec::Hevc, h264_locked_caps), VideoCodec::H264);
+        assert_eq!(negotiate_codec(VideoCodec::H264, h264_locked_caps), VideoCodec::H264);
+
+        // 2. Real IPv6-only loopback [::1] 1-RTT PSK handshake + AV1->HEVC downgrade & YUV444 bit
+        //    Gracefully skip if the runner OS disables IPv6 loopback.
+        let Ok(host_v6) = bind_udp_socket_v6_only("[::1]:0".parse().unwrap()).await else {
+            return;
+        };
+        let v6_addr = host_v6.local_addr().unwrap();
+        let resolved = resolve_endpoints_dual_stack(&[format_host_port("::1", v6_addr.port())]).await;
+        assert!(resolved.contains(&v6_addr));
+
+        const SECRET: &str = "ipv6-b25-psk";
+        let host_task = tokio::spawn(async move {
+            let sess = accept_client_with_capabilities(
+                host_v6,
+                None,
+                SECRET,
+                HostCapabilities {
+                    default_codec: VideoCodec::Hevc,
+                    supports_av1: false,
+                    supports_hevc: true,
+                    supports_yuv444: true,
+                },
+                2560,
+                1440,
+                144,
+                35_000,
+            )
+            .await
+            .expect("IPv6 host accept");
+            assert_eq!(sess.negotiated.preferred_codec, VideoCodec::Hevc);
+            assert!(sess.negotiated.prefer_yuv444);
+            let mut rx = [0u8; 512];
+            let (hdr, body) = sess.recv_packet(&mut rx).await.expect("IPv6 recv");
+            assert_eq!(hdr.kind, PacketKind::Ping);
+            assert_eq!(body, b"v6-ok");
+        });
+
+        let client = connect_client_with_options(
+            v6_addr,
+            SECRET,
+            VideoCodec::Av1,
+            2560,
+            1440,
+            144,
+            35_000,
+            true,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("IPv6 client connect");
+        assert_eq!(client.route_mode(), RouteMode::DirectLan);
+        assert_eq!(client.negotiated.preferred_codec, VideoCodec::Hevc);
+        assert!(client.negotiated.prefer_yuv444);
+        client
+            .send_packet(PacketKind::Ping, 0, b"v6-ok")
+            .await
+            .expect("IPv6 send");
+        host_task.await.unwrap();
+    }
+
+    #[test]
+    fn sw5u_probe_psk_auth_and_direct_upgrade_decision_and_backoff() {
+        const SECRET: &str = "sw5u-secret-b25";
+        let nonce = 0x1122_3344_5566_7788u64;
+
+        let q = encode_direct_probe_query(nonce, SECRET);
+        assert_eq!(q.len(), 29);
+        assert_eq!(verify_direct_probe_query(&q, SECRET), Some(nonce));
+        assert_eq!(verify_direct_probe_query(&q, "wrong-secret"), None);
+
+        // Domain separation: query must NOT verify as reply, nor reply as query
+        let r = encode_direct_probe_reply(nonce, SECRET);
+        assert_eq!(r.len(), 29);
+        assert!(verify_direct_probe_reply(&r, nonce, SECRET));
+        assert!(!verify_direct_probe_reply(&r, nonce ^ 1, SECRET));
+        assert!(!verify_direct_probe_reply(&r, nonce, "wrong-secret"));
+        assert!(!verify_direct_probe_reply(&q, nonce, SECRET));
+        assert_eq!(verify_direct_probe_query(&r, SECRET), None);
+
+        // Tampered tag byte rejected
+        let mut tampered = q;
+        tampered[28] ^= 0x01;
+        assert_eq!(verify_direct_probe_query(&tampered, SECRET), None);
+
+        // Decision threshold: non-zero RTTs, strictly < 0.75 * relay OR (direct < 25 && relay >= 35)
+        assert!(!should_commit_direct_upgrade(0, 10));
+        assert!(!should_commit_direct_upgrade(50, 0));
+        assert!(!should_commit_direct_upgrade(0, 0));
+        assert!(!should_commit_direct_upgrade(30, 35)); // direct slower than relay -> NEVER downgrade!
+        assert!(!should_commit_direct_upgrade(50, 50)); // equal RTT -> no pointless preemption
+        assert!(!should_commit_direct_upgrade(60, 55)); // < 25% gain -> keep relay
+        assert!(!should_commit_direct_upgrade(100, 75)); // exact 75% boundary -> not strictly < 75%
+        assert!(should_commit_direct_upgrade(100, 74)); // > 25% faster -> upgrade
+        assert!(should_commit_direct_upgrade(80, 59)); // > 25% faster -> upgrade
+        assert!(should_commit_direct_upgrade(35, 24)); // low-latency direct (<25) vs relay (>=35)
+        assert!(!should_commit_direct_upgrade(32, 24)); // relay already fast (<35) & 24*4 == 32*3 (not < 75%)
+        assert!(!should_commit_direct_upgrade(35, 27)); // direct not < 25 and 27*4 (108) >= 35*3 (105)
+
+        // Backoff schedule: 30s -> 60s -> 120s
+        assert_eq!(direct_upgrade_backoff(0), Duration::from_secs(30));
+        assert_eq!(direct_upgrade_backoff(1), Duration::from_secs(60));
+        assert_eq!(direct_upgrade_backoff(2), Duration::from_secs(120));
+        assert_eq!(direct_upgrade_backoff(99), Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn relay_to_direct_background_upgrade_zero_side_effect_and_preempt() {
+        const SECRET: &str = "b25-upgrade-psk";
+        const HOST_ID: &str = "host-upg-01";
+
+        let relay_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let mut host_map: HashMap<u64, SocketAddr> = HashMap::new();
+            let mut routes: HashMap<u64, (SocketAddr, SocketAddr)> = HashMap::new();
+            let mut next_tok: u64 = 700;
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let Ok((n, from)) = relay_sock.recv_from(&mut buf).await else {
+                    break;
+                };
+                let raw = &buf[..n];
+                if let Some((tok, payload)) = parse_relay_forward(raw) {
+                    if let Some(&(h_addr, c_addr)) = routes.get(&tok) {
+                        let target = if from == h_addr { c_addr } else { h_addr };
+                        let mut out = Vec::with_capacity(payload.len() + 16);
+                        wrap_relay_forward(tok, payload, &mut out);
+                        let _ = relay_sock.send_to(&out, target).await;
+                    }
+                    continue;
+                }
+                if let Ok(msg) = RelayMessage::decode(raw) {
+                    match msg {
+                        RelayMessage::HostRegister { host_id_hash, .. } => {
+                            host_map.insert(host_id_hash, from);
+                            let mut ack = Vec::new();
+                            RelayMessage::HostRegisterAck {
+                                observed_ip: [127, 0, 0, 1],
+                                observed_port: from.port(),
+                            }
+                            .encode(&mut ack);
+                            let _ = relay_sock.send_to(&ack, from).await;
+                        }
+                        RelayMessage::ClientDial { host_id_hash, .. } => {
+                            let mut resp = Vec::new();
+                            if let Some(&h_addr) = host_map.get(&host_id_hash) {
+                                let tok = next_tok;
+                                next_tok += 1;
+                                routes.insert(tok, (h_addr, from));
+                                RelayMessage::DialResponse {
+                                    status: DialStatus::Ok,
+                                    route_token: tok,
+                                    peer_ip: [0, 0, 0, 0],
+                                    peer_port: 0,
+                                }
+                                .encode(&mut resp);
+                            } else {
+                                RelayMessage::DialResponse {
+                                    status: DialStatus::HostOffline,
+                                    route_token: 0,
+                                    peer_ip: [0, 0, 0, 0],
+                                    peer_port: 0,
+                                }
+                                .encode(&mut resp);
+                            }
+                            let _ = relay_sock.send_to(&resp, from).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let host_direct_addr = host_sock.local_addr().unwrap();
+        let host_relay_cfg = HostRelayConfig {
+            relay_addrs: vec![relay_addr],
+            relay_hostnames: Vec::new(),
+            host_id: HOST_ID.to_string(),
+            secret: SECRET.to_string(),
+        };
+
+        let host_sock_clone = host_sock.clone();
+        let cfg_clone = host_relay_cfg.clone();
+        let host_task = tokio::spawn(async move {
+            let s1 = accept_client_with_capabilities(
+                host_sock_clone.clone(),
+                Some(&cfg_clone),
+                SECRET,
+                HostCapabilities::from_codec(VideoCodec::Hevc),
+                1920,
+                1080,
+                60,
+                20_000,
+            )
+            .await
+            .expect("host accept initial relay session");
+            assert_eq!(s1.route_mode(), RouteMode::PublicRelay);
+
+            let mut buf = [0u8; 2048];
+            let mut got_ping_after_wrong_probe = false;
+            let pending = loop {
+                match s1
+                    .recv_packet_host_dual_stack(&mut buf, Some(&cfg_clone), None)
+                    .await
+                    .expect("host recv")
+                {
+                    HostRecvEvent::Packet(hdr, body) => {
+                        if hdr.kind == PacketKind::Ping && body == b"relay-still-healthy" {
+                            got_ping_after_wrong_probe = true;
+                            let _ = s1.send_packet(PacketKind::Pong, 0, b"relay-pong").await;
+                        }
+                    }
+                    HostRecvEvent::NewHandshake(p) => break p,
+                }
+            };
+            assert!(
+                got_ping_after_wrong_probe,
+                "wrong-PSK probe must NEVER preempt or disrupt active relay session"
+            );
+            assert_eq!(pending.route_mode(), RouteMode::DirectLan);
+
+            let s2 = complete_pending_host_handshake_with_capabilities(
+                host_sock_clone,
+                pending,
+                SECRET,
+                HostCapabilities::from_codec(VideoCodec::Hevc),
+                1920,
+                1080,
+                60,
+                20_000,
+            )
+            .await
+            .expect("complete direct-upgrade preemption");
+            assert_eq!(s2.route_mode(), RouteMode::DirectLan);
+
+            let (hdr, body) = s2.recv_packet(&mut buf).await.expect("direct ping recv");
+            assert_eq!(hdr.kind, PacketKind::Ping);
+            assert_eq!(body, b"upgraded-direct");
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 1. Client connects via force_relay_only = true (simulating initial relay fallback)
+        let relay_client = connect_client_smart_with_options(
+            &[host_direct_addr],
+            &[relay_addr],
+            HOST_ID,
+            SECRET,
+            true,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            false,
+            Duration::from_secs(3),
+            None,
+        )
+        .await
+        .expect("initial relay connect");
+        assert_eq!(relay_client.route_mode(), RouteMode::PublicRelay);
+
+        // 2. Wrong-PSK SW5U upgrade probe returns Ok(None) with ZERO host preemption!
+        let bad_upg = probe_direct_upgrade_session(
+            &[host_direct_addr],
+            "",
+            "wrong-secret-zzz",
+            100,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            false,
+        )
+        .await
+        .expect("bad probe returns Ok(None)");
+        assert!(bad_upg.is_none());
+
+        // Verify the active relay session is 100% undisturbed after rejected probe!
+        relay_client
+            .send_packet(PacketKind::Ping, 0, b"relay-still-healthy")
+            .await
+            .unwrap();
+        let mut rx = [0u8; 512];
+        let (hdr, body) = tokio::time::timeout(Duration::from_secs(1), relay_client.recv_packet(&mut rx))
+            .await
+            .expect("relay pong timeout")
+            .expect("relay pong recv");
+        assert_eq!(hdr.kind, PacketKind::Pong);
+        assert_eq!(body, b"relay-pong");
+
+        // 3. Valid-PSK SW5U upgrade probe succeeds -> Stage 2 preempts seamlessly to DirectLan!
+        let upgraded = probe_direct_upgrade_session(
+            &[host_direct_addr],
+            "",
+            SECRET,
+            100,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            false,
+        )
+        .await
+        .expect("upgrade probe ok")
+        .expect("valid direct upgrade must return Some(DirectUpgradeResult)");
+        assert_eq!(upgraded.session.route_mode(), RouteMode::DirectLan);
+        assert!(upgraded.direct_rtt_ms <= 100);
+        upgraded
+            .session
+            .send_packet(PacketKind::Ping, 0, b"upgraded-direct")
+            .await
+            .unwrap();
+
+        host_task.await.unwrap();
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn smart_connect_filters_ipv6_relay_addrs_and_preserves_ipv4_budget() {
+        const HOST_ID: &str = "sw-relay-v4-filter-host";
+        const SECRET: &str = "sw-relay-v4-filter-secret";
+
+        // 1. IPv6-only relay list with no direct endpoints fails immediately (no timeout waste!).
+        let v6_dummy: SocketAddr = "[::1]:19999".parse().unwrap();
+        let t_err = Instant::now();
+        let err = connect_client_smart_with_options(
+            &[],
+            &[v6_dummy],
+            HOST_ID,
+            SECRET,
+            true,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            false,
+            Duration::from_secs(3),
+            None,
+        )
+        .await;
+        assert!(err.is_err(), "IPv6-only relay list must fail immediately");
+        assert!(
+            t_err.elapsed() < Duration::from_millis(500),
+            "IPv6-only relay rejection must not burn timeout budget (elapsed {:?})",
+            t_err.elapsed()
+        );
+
+        // 2. Mixed [v6, v4] relays + demoted_relay = Some(v4):
+        //    Before the fix, demoted_relay split batches into [[v6], [v4]] and burned 1.8s on v6!
+        //    After the fix, v6 is filtered out up front so v4 connects immediately and v6 receives 0 packets!
+        let v6_trap = bind_udp_socket_v6_only("[::1]:0".parse().unwrap()).await.ok();
+        let v6_addr = v6_trap
+            .as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .unwrap_or(v6_dummy);
+        let v6_rx_count = Arc::new(AtomicU64::new(0));
+        let v6_trap_task = v6_trap.map(|sock| {
+            let cnt = v6_rx_count.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while sock.recv_from(&mut buf).await.is_ok() {
+                    cnt.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        });
+
+        let relay_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let v4_relay_addr = relay_sock.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let mut host_map: HashMap<u64, SocketAddr> = HashMap::new();
+            let mut routes: HashMap<u64, (SocketAddr, SocketAddr)> = HashMap::new();
+            let mut next_tok: u64 = 7001;
+            let mut buf = vec![0u8; 4096];
+            while let Ok((n, from)) = relay_sock.recv_from(&mut buf).await {
+                let raw = &buf[..n];
+                if let Some((tok, payload)) = parse_relay_forward(raw) {
+                    if let Some(&(h_addr, c_addr)) = routes.get(&tok) {
+                        let target = if from == h_addr { c_addr } else { h_addr };
+                        let mut out = Vec::with_capacity(payload.len() + 16);
+                        wrap_relay_forward(tok, payload, &mut out);
+                        let _ = relay_sock.send_to(&out, target).await;
+                    }
+                    continue;
+                }
+                if let Ok(msg) = RelayMessage::decode(raw) {
+                    match msg {
+                        RelayMessage::HostRegister { host_id_hash, .. } => {
+                            host_map.insert(host_id_hash, from);
+                            let mut ack = Vec::new();
+                            RelayMessage::HostRegisterAck {
+                                observed_ip: [127, 0, 0, 1],
+                                observed_port: from.port(),
+                            }
+                            .encode(&mut ack);
+                            let _ = relay_sock.send_to(&ack, from).await;
+                        }
+                        RelayMessage::ClientDial { host_id_hash, .. } => {
+                            let mut resp = Vec::new();
+                            if let Some(&h_addr) = host_map.get(&host_id_hash) {
+                                let tok = next_tok;
+                                next_tok += 1;
+                                routes.insert(tok, (h_addr, from));
+                                RelayMessage::DialResponse {
+                                    status: DialStatus::Ok,
+                                    route_token: tok,
+                                    peer_ip: [0, 0, 0, 0],
+                                    peer_port: 0,
+                                }
+                                .encode(&mut resp);
+                            } else {
+                                RelayMessage::DialResponse {
+                                    status: DialStatus::HostOffline,
+                                    route_token: 0,
+                                    peer_ip: [0, 0, 0, 0],
+                                    peer_port: 0,
+                                }
+                                .encode(&mut resp);
+                            }
+                            let _ = relay_sock.send_to(&resp, from).await;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let host_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let host_relay_cfg = HostRelayConfig {
+            relay_addrs: vec![v4_relay_addr],
+            relay_hostnames: Vec::new(),
+            host_id: HOST_ID.to_string(),
+            secret: SECRET.to_string(),
+        };
+        let host_task = tokio::spawn(async move {
+            let sess = accept_client_with_capabilities(
+                host_sock,
+                Some(&host_relay_cfg),
+                SECRET,
+                HostCapabilities::from_codec(VideoCodec::Hevc),
+                1920,
+                1080,
+                60,
+                20_000,
+            )
+            .await
+            .expect("host accept via v4 relay");
+            assert_eq!(sess.route_mode(), RouteMode::PublicRelay);
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let t0 = Instant::now();
+        let mixed_relays = [v6_addr, v4_relay_addr];
+        let sess = connect_client_smart_with_options(
+            &[],
+            &mixed_relays,
+            HOST_ID,
+            SECRET,
+            true,
+            VideoCodec::Hevc,
+            1920,
+            1080,
+            60,
+            20_000,
+            false,
+            Duration::from_secs(4),
+            Some(v4_relay_addr),
+        )
+        .await
+        .expect("mixed [v6, v4] relays must connect cleanly via IPv4 relay");
+        let elapsed = t0.elapsed();
+        assert_eq!(sess.route_mode(), RouteMode::PublicRelay);
+        assert_eq!(sess.peer_addr(), v4_relay_addr);
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "IPv4 relay must connect immediately without wasting 1.8s on IPv6 batch (elapsed {elapsed:?})"
+        );
+        assert_eq!(
+            v6_rx_count.load(Ordering::Relaxed),
+            0,
+            "IPv6 relay candidate must NEVER be dialed on IPv4-only relay path"
+        );
+
+        host_task.await.unwrap();
+        relay_task.abort();
+        if let Some(t) = v6_trap_task {
+            t.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn sw5u_probe_uses_fresh_nonce_per_retry_to_prevent_karn_rtt_distortion() {
+        const SECRET: &str = "sw5u-karn-nonce-secret";
+        let peer_sock = bind_udp_socket("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let nonces_seen = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let nonces_bg = nonces_seen.clone();
+        let peer_task = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            // Receive attempt 0 query, intentionally withhold reply until attempt 1 arrives!
+            let (n0, from0) = peer_sock.recv_from(&mut buf).await.unwrap();
+            let nonce0 = verify_direct_probe_query(&buf[..n0], SECRET).expect("valid query 0");
+            nonces_bg.lock().unwrap().push(nonce0);
+
+            // Receive attempt 1 query (after 260ms step timeout)
+            let (n1, from1) = peer_sock.recv_from(&mut buf).await.unwrap();
+            let nonce1 = verify_direct_probe_query(&buf[..n1], SECRET).expect("valid query 1");
+            nonces_bg.lock().unwrap().push(nonce1);
+
+            // First send STALE reply for attempt 0's nonce -> client MUST reject it!
+            let stale_reply = encode_direct_probe_reply(nonce0, SECRET);
+            let _ = peer_sock.send_to(&stale_reply, from0).await;
+
+            // Then after a short delay send valid reply for attempt 1's nonce -> client accepts it!
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let fresh_reply = encode_direct_probe_reply(nonce1, SECRET);
+            let _ = peer_sock.send_to(&fresh_reply, from1).await;
+        });
+
+        let res = run_single_sw5u_probe(
+            peer_addr,
+            SECRET,
+            Instant::now() + Duration::from_millis(900),
+        )
+        .await;
+        peer_task.await.unwrap();
+
+        let (matched_addr, rtt_ms) = res.expect("probe must succeed on fresh attempt-1 reply");
+        assert_eq!(matched_addr, peer_addr);
+        let seen = nonces_seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "expected 2 probe attempts");
+        assert_ne!(
+            seen[0], seen[1],
+            "each SW5U retry attempt MUST generate a distinct nonce"
+        );
+        assert!(
+            rtt_ms >= 20,
+            "stale attempt-0 reply must be rejected so RTT reflects attempt-1's >=30ms delay (got {rtt_ms}ms)"
+        );
     }
 }

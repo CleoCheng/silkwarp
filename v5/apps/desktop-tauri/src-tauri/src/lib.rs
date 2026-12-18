@@ -75,6 +75,9 @@ struct PersistedSession {
     ars_enabled: bool,
     #[serde(default)]
     clarity_lock: bool,
+    /// Prefer YUV 4:4:4 lossless chroma subsampling (auto-fallback to BT.709 4:2:0 when unsupported)
+    #[serde(default)]
+    prefer_yuv444: bool,
     /// Preferred viewer streaming refresh rate ceiling in FPS (60 / 120 / 144, default 60)
     #[serde(default = "default_target_fps")]
     target_fps: u16,
@@ -102,6 +105,7 @@ impl Default for PersistedSession {
             audio_volume: default_audio_volume(),
             ars_enabled: true,
             clarity_lock: false,
+            prefer_yuv444: false,
             target_fps: default_target_fps(),
         }
     }
@@ -360,6 +364,8 @@ struct LaunchClientParams {
     #[serde(default)]
     clarity_lock: Option<bool>,
     #[serde(default)]
+    prefer_yuv444: Option<bool>,
+    #[serde(default)]
     target_fps: Option<u16>,
 }
 
@@ -553,12 +559,43 @@ fn logs_dir_path() -> PathBuf {
     dir
 }
 
+fn normalize_video_codec(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "av1" => "av1",
+        "h264" | "avc" => "h264",
+        _ => "hevc",
+    }
+}
+
+/// Formats IPv4, bare IPv6, bracketed `[IPv6]`, existing `host:port` / `[ipv6]:port`, or DNS
+/// hostname with a UDP port into valid `host:port` / `[ipv6]:port` notation without double-bracketing
+/// (100% isomorphic with `sw_transport::format_host_port` and `bridge.ts::formatHostPort`).
+fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            return trimmed.to_string();
+        }
+        return format!("{trimmed}:{port}");
+    }
+    if trimmed.matches(':').count() >= 2 {
+        return format!("[{trimmed}]:{port}");
+    }
+    if trimmed.contains(':') {
+        return trimmed.to_string();
+    }
+    format!("{trimmed}:{port}")
+}
+
 fn build_host_args(params: &StartHostParams, sess: &PersistedSession) -> Vec<String> {
     let mut args = vec![
         "--bind".to_string(),
         params.bind.clone(),
         "--codec".to_string(),
-        params.codec.clone(),
+        normalize_video_codec(&params.codec).to_string(),
         "--fps".to_string(),
         params.fps.to_string(),
         "--bitrate-kbps".to_string(),
@@ -606,6 +643,18 @@ fn effective_clarity_lock(params: &LaunchClientParams, sess: &PersistedSession) 
 fn resolve_viewer_clarity_args(params: &LaunchClientParams, sess: &PersistedSession) -> Vec<String> {
     if effective_clarity_lock(params, sess) {
         vec!["--no-ars".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn effective_prefer_yuv444(params: &LaunchClientParams, sess: &PersistedSession) -> bool {
+    params.prefer_yuv444.unwrap_or(sess.prefer_yuv444)
+}
+
+fn resolve_viewer_yuv444_args(params: &LaunchClientParams, sess: &PersistedSession) -> Vec<String> {
+    if effective_prefer_yuv444(params, sess) {
+        vec!["--yuv444".to_string()]
     } else {
         Vec::new()
     }
@@ -921,7 +970,8 @@ fn build_service_host_config(
         .parse()
         .map_err(|_| format!("监听地址格式无效（应为 IP:端口，例如 0.0.0.0:19850）：{bind_trimmed}"))?;
     let codec_norm = match params.codec.trim().to_ascii_lowercase().as_str() {
-        "h264" => "h264".to_string(),
+        "av1" => "av1".to_string(),
+        "h264" | "avc" => "h264".to_string(),
         "hevc" | "h265" | "" => "hevc".to_string(),
         other => return Err(format!("不支持的视频编码器：{other}")),
     };
@@ -2268,6 +2318,7 @@ async fn v5_login(
         prev_audio_volume,
         prev_ars_enabled,
         prev_clarity_lock,
+        prev_prefer_yuv444,
         prev_target_fps,
     ) = {
         let s = state.session.lock().unwrap();
@@ -2279,6 +2330,7 @@ async fn v5_login(
             clamp_audio_volume(s.audio_volume),
             s.ars_enabled,
             s.clarity_lock,
+            s.prefer_yuv444,
             s.target_fps.clamp(MIN_HOST_FPS, MAX_HOST_FPS),
         )
     };
@@ -2383,6 +2435,7 @@ async fn v5_login(
         audio_volume: prev_audio_volume,
         ars_enabled: prev_ars_enabled,
         clarity_lock: prev_clarity_lock,
+        prefer_yuv444: prev_prefer_yuv444,
         target_fps: prev_target_fps,
     };
 
@@ -3093,6 +3146,31 @@ fn hotkeys_file_path() -> PathBuf {
     }
 }
 
+#[cfg(any(not(windows), test))]
+const FALLBACK_HOTKEYS: &[(&str, &str, &str, &str)] = &[
+    ("toggle_fullscreen", "Alt+Enter", "切换无边框全屏", "view"),
+    ("toggle_hud", "Ctrl+Alt+T", "展开/收起顶部悬浮工具条", "view"),
+    ("toggle_passthrough", "Ctrl+Alt+P", "开启/退出全键透传模式", "view"),
+    ("toggle_relative_mouse", "Ctrl+Alt+G", "开启/退出相对鼠标模式 (3D/游戏)", "view"),
+    ("cycle_resolution", "Ctrl+Alt+R", "切换远程屏幕分辨率", "display"),
+    ("switch_next_monitor", "Ctrl+Alt+S", "切换下一块远程显示器", "display"),
+    ("select_monitor_1", "Ctrl+Alt+F1", "直切远程显示器 1", "display"),
+    ("select_monitor_2", "Ctrl+Alt+F2", "直切远程显示器 2", "display"),
+    ("select_monitor_3", "Ctrl+Alt+F3", "直切远程显示器 3", "display"),
+    ("select_monitor_4", "Ctrl+Alt+F4", "直切远程显示器 4", "display"),
+    ("bitrate_5m", "Ctrl+Alt+1", "画质切至 5M 省流", "quality"),
+    ("bitrate_10m", "Ctrl+Alt+2", "画质切至 10M 流畅", "quality"),
+    ("bitrate_20m", "Ctrl+Alt+3", "画质切至 20M 高清", "quality"),
+    ("bitrate_35m", "Ctrl+Alt+4", "画质切至 35M 超清", "quality"),
+    ("toggle_host_mute", "Ctrl+Alt+M", "切换被控端防打扰静音", "audio"),
+    ("remote_show_desktop", "Ctrl+Alt+D", "发送远端显示桌面 (Win+D)", "remote"),
+    ("remote_lock_screen", "Ctrl+Alt+L", "锁定远程电脑", "remote"),
+    ("remote_task_manager", "Ctrl+Alt+End", "打开远端任务管理器", "remote"),
+    ("pull_clipboard_files", "Ctrl+Alt+Shift+V", "拉取远端剪贴板文件/文件夹", "remote"),
+    ("toggle_privacy_curtain", "Ctrl+Alt+B", "切换远端防窥黑屏", "remote"),
+    ("disconnect_session", "Ctrl+Alt+Backspace", "断开当前远控会话", "session"),
+];
+
 fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
     #[cfg(windows)]
     {
@@ -3104,28 +3182,6 @@ fn empty_hotkey_conflict_report_dto() -> HotkeyConflictReportDto {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        const FALLBACK_HOTKEYS: &[(&str, &str, &str, &str)] = &[
-            ("toggle_fullscreen", "Alt+Enter", "切换无边框全屏", "view"),
-            ("toggle_hud", "Ctrl+Alt+T", "展开/收起顶部悬浮工具条", "view"),
-            ("toggle_passthrough", "Ctrl+Alt+P", "开启/退出全键透传模式", "view"),
-            ("cycle_resolution", "Ctrl+Alt+R", "切换远程屏幕分辨率", "display"),
-            ("switch_next_monitor", "Ctrl+Alt+S", "切换下一块远程显示器", "display"),
-            ("select_monitor_1", "Ctrl+Alt+F1", "直切远程显示器 1", "display"),
-            ("select_monitor_2", "Ctrl+Alt+F2", "直切远程显示器 2", "display"),
-            ("select_monitor_3", "Ctrl+Alt+F3", "直切远程显示器 3", "display"),
-            ("select_monitor_4", "Ctrl+Alt+F4", "直切远程显示器 4", "display"),
-            ("bitrate_5m", "Ctrl+Alt+1", "画质切至 5M 省流", "quality"),
-            ("bitrate_10m", "Ctrl+Alt+2", "画质切至 10M 流畅", "quality"),
-            ("bitrate_20m", "Ctrl+Alt+3", "画质切至 20M 高清", "quality"),
-            ("bitrate_35m", "Ctrl+Alt+4", "画质切至 35M 超清", "quality"),
-            ("toggle_host_mute", "Ctrl+Alt+M", "切换被控端防打扰静音", "audio"),
-            ("remote_show_desktop", "Ctrl+Alt+D", "发送远端显示桌面 (Win+D)", "remote"),
-            ("remote_lock_screen", "Ctrl+Alt+L", "锁定远程电脑", "remote"),
-            ("remote_task_manager", "Ctrl+Alt+End", "打开远端任务管理器", "remote"),
-            ("pull_clipboard_files", "Ctrl+Alt+Shift+V", "拉取远端剪贴板文件/文件夹", "remote"),
-            ("toggle_privacy_curtain", "Ctrl+Alt+B", "切换远端防窥黑屏", "remote"),
-            ("disconnect_session", "Ctrl+Alt+Backspace", "断开当前远控会话", "session"),
-        ];
         let items: Vec<HotkeyConflictItemDto> = FALLBACK_HOTKEYS
             .iter()
             .map(|&(id, combo, action, category)| HotkeyConflictItemDto {
@@ -3247,6 +3303,12 @@ async fn v5_launch_viewer(
                 dirty = true;
             }
         }
+        if let Some(yuv444) = params.prefer_yuv444 {
+            if s.prefer_yuv444 != yuv444 {
+                s.prefer_yuv444 = yuv444;
+                dirty = true;
+            }
+        }
         if dirty {
             save_persisted_session(&s);
         }
@@ -3261,7 +3323,7 @@ async fn v5_launch_viewer(
 
     let direct_clean = params.host.trim();
     if !direct_clean.is_empty() && params.port > 0 {
-        cmd.args(["--connect", &format!("{direct_clean}:{}", params.port)]);
+        cmd.args(["--connect", &format_host_port(direct_clean, params.port)]);
     }
 
     let raw_relay_csv = params
@@ -3304,7 +3366,7 @@ async fn v5_launch_viewer(
 
     cmd.args([
         "--codec",
-        &params.codec,
+        normalize_video_codec(&params.codec),
         "--fps",
         &effective_fps.to_string(),
         "--bitrate-kbps",
@@ -3312,6 +3374,7 @@ async fn v5_launch_viewer(
     ]);
     cmd.args(resolve_viewer_audio_args(&params, &sess));
     cmd.args(resolve_viewer_clarity_args(&params, &sess));
+    cmd.args(resolve_viewer_yuv444_args(&params, &sess));
 
     let mut child = cmd
         .spawn()
@@ -3688,6 +3751,7 @@ mod tests {
             audio_device_id: None,
             audio_volume: None,
             clarity_lock: None,
+            prefer_yuv444: None,
             target_fps: None,
         };
         assert_eq!(
@@ -4132,8 +4196,8 @@ mod tests {
         let iso_path = dir.join("hotkeys.json");
 
         let dto = probe_hotkey_conflicts_dto_at(&iso_path);
-        assert_eq!(dto.total_count, 20);
-        assert_eq!(dto.items.len(), 20);
+        assert_eq!(dto.total_count, 21);
+        assert_eq!(dto.items.len(), 21);
         let curtain = dto
             .items
             .iter()
@@ -4261,7 +4325,7 @@ mod tests {
 
         // 1. Baseline check without creating file
         let base = probe_hotkey_conflicts_dto_at(&iso_path);
-        assert_eq!(base.total_count, 20);
+        assert_eq!(base.total_count, 21);
         assert_eq!(base.customized_count, 0);
         assert!(!iso_path.exists());
 
@@ -4274,7 +4338,7 @@ mod tests {
                 "shift+alt+ctrl+p",
             )
             .expect("save custom hotkey must succeed");
-            assert_eq!(after_custom.total_count, 20);
+            assert_eq!(after_custom.total_count, 21);
             assert_eq!(after_custom.customized_count, 1);
             let pt = after_custom
                 .items
@@ -4369,10 +4433,10 @@ mod tests {
                     .disabled
             );
 
-            // 6. Full reset restores all 20 items and writes clean `{version:1, overrides:{}}`
+            // 6. Full reset restores all 21 items and writes clean `{version:1, overrides:{}}`
             let after_full = reset_hotkey_overrides_dto_at(&iso_path, None)
                 .expect("full reset must succeed");
-            assert_eq!(after_full.total_count, 20);
+            assert_eq!(after_full.total_count, 21);
             assert_eq!(after_full.customized_count, 0);
             assert!(after_full.items.iter().all(|i| !i.customized && !i.disabled));
             let persisted: serde_json::Value =
@@ -4484,5 +4548,99 @@ mod tests {
             !host_args.iter().any(|a| a.contains("lan-psk-42")),
             "host CLI args must NEVER contain plaintext secret"
         );
+    }
+
+    #[test]
+    fn tauri_launch_args_av1_yuv444_ipv6_and_21_fallback_hotkeys() {
+        // 1. Dual-stack IPv4 / bare IPv6 / bracketed IPv6 / full SocketAddr / DNS hostname formatting
+        //    (100% isomorphic with sw-transport::format_host_port & bridge.ts::formatHostPort)
+        assert_eq!(format_host_port("192.168.1.50", 19850), "192.168.1.50:19850");
+        assert_eq!(format_host_port("127.0.0.1:19850", 19850), "127.0.0.1:19850");
+        assert_eq!(format_host_port("::1", 19850), "[::1]:19850");
+        assert_eq!(format_host_port("[::1]:19850", 19850), "[::1]:19850");
+        assert_eq!(format_host_port("2001:db8::42", 19850), "[2001:db8::42]:19850");
+        assert_eq!(format_host_port("[2001:db8::42]", 19850), "[2001:db8::42]:19850");
+        assert_eq!(format_host_port("fe80::1%12", 19850), "[fe80::1%12]:19850");
+        assert_eq!(format_host_port("[fe80::1%12]:19999", 19850), "[fe80::1%12]:19999");
+        assert_eq!(format_host_port("host.example.com", 19850), "host.example.com:19850");
+        assert_eq!(format_host_port("host.example.com:19850", 19850), "host.example.com:19850");
+        assert_eq!(format_host_port("localhost:21000", 19850), "localhost:21000");
+        assert_eq!(format_host_port("   ", 19850), "");
+
+        // 2. Codec normalization & service config AV1 support
+        assert_eq!(normalize_video_codec("AV1"), "av1");
+        assert_eq!(normalize_video_codec("hevc"), "hevc");
+        assert_eq!(normalize_video_codec("h264"), "h264");
+        assert_eq!(normalize_video_codec("unknown"), "hevc");
+
+        let mut sess = PersistedSession::default();
+        assert!(!sess.prefer_yuv444);
+        let svc_cfg = build_service_host_config(
+            &StartHostParams {
+                bind: "0.0.0.0:19850".to_string(),
+                codec: "av1".to_string(),
+                fps: 60,
+                bitrate_kbps: 20_000,
+                audio_enabled: true,
+                mute_host_on_connect: false,
+                ars_enabled: true,
+            },
+            &sess,
+        )
+        .expect("service config must accept av1");
+        assert_eq!(svc_cfg.codec, "av1");
+
+        // 3. preferYuv444 persistence & --yuv444 CLI arg forwarding
+        let p_unset: LaunchClientParams = serde_json::from_str(
+            r#"{"host":"2001:db8::1","port":19850,"codec":"av1","fps":60,"bitrateKbps":20000}"#,
+        )
+        .expect("LaunchClientParams without preferYuv444");
+        assert_eq!(p_unset.prefer_yuv444, None);
+        assert!(resolve_viewer_yuv444_args(&p_unset, &sess).is_empty());
+
+        sess.prefer_yuv444 = true;
+        assert_eq!(
+            resolve_viewer_yuv444_args(&p_unset, &sess),
+            vec!["--yuv444".to_string()]
+        );
+
+        let p_explicit_false: LaunchClientParams = serde_json::from_str(
+            r#"{"host":"::1","port":19850,"codec":"av1","fps":60,"bitrateKbps":20000,"preferYuv444":false}"#,
+        )
+        .expect("LaunchClientParams with preferYuv444=false");
+        assert!(resolve_viewer_yuv444_args(&p_explicit_false, &sess).is_empty());
+
+        let json_sess = serde_json::to_value(&sess).expect("serialize PersistedSession");
+        assert_eq!(json_sess["preferYuv444"], true);
+
+        // 4. FALLBACK_HOTKEYS (21 items) MUST match sw-render-win VIEWER_HOTKEYS item-for-item!
+        assert_eq!(FALLBACK_HOTKEYS.len(), 21);
+        assert_eq!(
+            FALLBACK_HOTKEYS[3],
+            (
+                "toggle_relative_mouse",
+                "Ctrl+Alt+G",
+                "开启/退出相对鼠标模式 (3D/游戏)",
+                "view"
+            )
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                FALLBACK_HOTKEYS.len(),
+                sw_render_win::hotkeys::VIEWER_HOTKEYS.len()
+            );
+            for (idx, (fb, spec)) in FALLBACK_HOTKEYS
+                .iter()
+                .zip(sw_render_win::hotkeys::VIEWER_HOTKEYS.iter())
+                .enumerate()
+            {
+                assert_eq!(
+                    (fb.0, fb.1, fb.2, fb.3),
+                    (spec.id, spec.combo, spec.action, spec.category),
+                    "FALLBACK_HOTKEYS[{idx}] diverged from VIEWER_HOTKEYS"
+                );
+            }
+        }
     }
 }

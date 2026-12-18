@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Ban,
   CheckCircle2,
+  Crosshair,
   EyeOff,
   Keyboard,
   Maximize2,
@@ -456,8 +457,9 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
     setMutatingOp('reset');
     try {
       await onResetOverrides();
+      const totalCount = report?.totalCount ?? 21;
       showActionNotice(
-        '已恢复全部 20 项默认快捷键；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'
+        `已恢复全部 ${totalCount} 项默认快捷键；修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。`
       );
     } catch (err) {
       setActionError(formatErrorMessage(err));
@@ -476,7 +478,7 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
   const hasConflicts = Boolean(report && report.conflictCount > 0);
   const isGlobalBusy = checking || mutatingId !== null;
 
-  // 三层稳定排序：冲突项置顶 -> 正常启用项居中 -> 已禁用项置底（组内保持 20 项注册表原序）
+  // 三层稳定排序：冲突项置顶 -> 正常启用项居中 -> 已禁用项置底（组内保持 21 项注册表原序）
   const sortedItems = report
     ? [
         ...report.items.filter((item) => item.conflicted),
@@ -498,6 +500,14 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       ? null
       : passthroughItem.combo
     : getDefaultHotkeyCombo('toggle_passthrough');
+
+  const relativeMouseItem =
+    report?.items.find((item) => item.id === 'toggle_relative_mouse') ?? null;
+  const relativeMouseCombo = relativeMouseItem
+    ? relativeMouseItem.disabled || !relativeMouseItem.combo
+      ? null
+      : relativeMouseItem.combo
+    : getDefaultHotkeyCombo('toggle_relative_mouse');
 
   const privacyCurtainItem =
     report?.items.find((item) => item.id === 'toggle_privacy_curtain') ?? null;
@@ -681,6 +691,27 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
             {privacyCurtainCombo
               ? '一键遮蔽被控物理显示器防旁观（WDA 排除采集，主控画面正常显示）；断开连接、锁屏或切入安全桌面时 100% 自动恢复显示。'
               : '防窥黑屏快捷键已禁用并交还远端，仍可在顶部悬浮工具条中随时开关；断开或切入安全桌面时自动恢复显示。'}
+          </p>
+        </div>
+
+        <div className="sw-hotkey-highlight sw-hotkey-highlight-wide">
+          <div className="sw-hotkey-highlight-title">
+            <Crosshair size={14} color="#38bdf8" />
+            <span>
+              {relativeMouseCombo ? (
+                <kbd className={`sw-kbd ${relativeMouseItem?.conflicted ? 'warn' : ''}`}>
+                  {relativeMouseCombo}
+                </kbd>
+              ) : (
+                <span className="sw-hotkey-disabled-pill sm">悬浮工具条</span>
+              )}{' '}
+              3D / 游戏相对鼠标模式（全路径防锁死）
+            </span>
+          </div>
+          <p className="sw-hotkey-highlight-desc">
+            {relativeMouseCombo
+              ? `基于 Win32 Raw Input 捕获原生相对位移，3D 视角与游戏操控零边缘阻挡；即使开启全键透传仍强制拦截 ${relativeMouseCombo} 一键逃生，切窗失焦 / Alt+Tab / 最小化 100% 自动释放鼠标锁定。`
+              : '相对鼠标快捷键已禁用并交还远端，仍可在顶部悬浮工具条中一键开关；切窗失焦 / Alt+Tab / 最小化时 100% 自动释放鼠标锁定，绝不锁死。'}
           </p>
         </div>
       </div>
@@ -896,7 +927,7 @@ export const HotkeyConflictPanel: React.FC<HotkeyConflictPanelProps> = ({
       <div className="sw-hotkey-footnote">
         {isDesktopTauri
           ? '检测与生效机制：通过 Win32 全局热键瞬时探测并立即释放（零残留），已自动排除 Ctrl+Alt+Del / Alt+Tab / Alt+F4 / Win / F12 系统保留键；自定义快捷键自动持久化，修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'
-          : '当前处于 Web 预览模式（展示全部 20 项去重快捷键并支持本地模拟录制、校验、禁用与恢复默认）；Windows 桌面客户端将实时调用本机 Win32 全局热键零残留探测并持久化配置，修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。'}
+          : `当前处于 Web 预览模式（展示全部 ${report?.totalCount ?? 21} 项去重快捷键并支持本地模拟录制、校验、禁用与恢复默认）；Windows 桌面客户端将实时调用本机 Win32 全局热键零残留探测并持久化配置，修改后已打开的远控会话将在 1.5 秒内自动热生效，无需重连。`}
       </div>
     </section>
   );

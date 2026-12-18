@@ -32,7 +32,7 @@ export interface HotkeyConflictItem {
 export interface HotkeyConflictReport {
   /** Unix 时间戳（毫秒 UTC） */
   checkedAt: number;
-  /** 恒为 20 */
+  /** 恒为 21 */
   totalCount: number;
   /** items 中 conflicted === true 的数量 */
   conflictCount: number;
@@ -41,6 +41,8 @@ export interface HotkeyConflictReport {
   items: HotkeyConflictItem[];
 }
 
+export type VideoCodecOption = 'av1' | 'hevc' | 'h264';
+
 export type TargetFpsOption = 60 | 120 | 144;
 
 export function normalizeTargetFps(value: unknown): TargetFpsOption {
@@ -48,6 +50,25 @@ export function normalizeTargetFps(value: unknown): TargetFpsOption {
   if (value >= 132) return 144;
   if (value >= 90) return 120;
   return 60;
+}
+
+export function formatHostPort(host: string, port: number): string {
+  const trimmed = host.trim();
+  if (!trimmed) return '';
+  if (/^\[[^\]]+\]:\d+$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    return `${trimmed}:${port}`;
+  }
+  const colonCount = (trimmed.match(/:/g) ?? []).length;
+  if (colonCount >= 2) {
+    return `[${trimmed}]:${port}`;
+  }
+  if (/^[^:\s]+:\d+$/.test(trimmed)) {
+    return trimmed;
+  }
+  return `${trimmed}:${port}`;
 }
 
 export interface PersistedSession {
@@ -66,6 +87,7 @@ export interface PersistedSession {
   audioVolume: number;
   arsEnabled: boolean;
   clarityLock?: boolean;
+  preferYuv444?: boolean;
   targetFps?: number;
 }
 
@@ -179,18 +201,19 @@ export interface LaunchClientParams {
   relayCsv?: string;
   secret?: string;
   forceRelay?: boolean;
-  codec: 'hevc' | 'h264';
+  codec: VideoCodecOption;
   fps: number;
   targetFps?: number;
   bitrateKbps: number;
   audioDeviceId?: string;
   audioVolume?: number;
   clarityLock?: boolean;
+  preferYuv444?: boolean;
 }
 
 export interface StartHostParams {
   bind: string;
-  codec: 'hevc' | 'h264';
+  codec: VideoCodecOption;
   fps: number;
   bitrateKbps: number;
   audioEnabled: boolean;
@@ -226,6 +249,7 @@ const EMPTY_SESSION: PersistedSession = {
   audioVolume: 100,
   arsEnabled: true,
   clarityLock: false,
+  preferYuv444: false,
   targetFps: 60,
 };
 
@@ -258,6 +282,7 @@ const WEB_PREVIEW_HOTKEYS: ReadonlyArray<DefaultHotkeySpec> = [
   { id: 'toggle_fullscreen', defaultCombo: 'Alt+Enter', action: '切换无边框全屏', category: 'view' },
   { id: 'toggle_hud', defaultCombo: 'Ctrl+Alt+T', action: '展开/收起顶部悬浮工具条', category: 'view' },
   { id: 'toggle_passthrough', defaultCombo: 'Ctrl+Alt+P', action: '开启/退出全键透传模式', category: 'view' },
+  { id: 'toggle_relative_mouse', defaultCombo: 'Ctrl+Alt+G', action: '开启/退出相对鼠标模式 (3D/游戏)', category: 'view' },
   { id: 'cycle_resolution', defaultCombo: 'Ctrl+Alt+R', action: '切换远程屏幕分辨率', category: 'display' },
   { id: 'switch_next_monitor', defaultCombo: 'Ctrl+Alt+S', action: '切换下一块远程显示器', category: 'display' },
   { id: 'select_monitor_1', defaultCombo: 'Ctrl+Alt+F1', action: '直切远程显示器 1', category: 'display' },
@@ -690,6 +715,7 @@ function readWebSession(): PersistedSession {
       audioVolume: clampAudioVolume(typeof parsed.audioVolume === 'number' ? parsed.audioVolume : 100),
       arsEnabled: parsed.arsEnabled !== false,
       clarityLock: Boolean(parsed.clarityLock),
+      preferYuv444: Boolean(parsed.preferYuv444),
       targetFps: normalizeTargetFps(parsed.targetFps),
       autoUpdate: parsed.autoUpdate !== false,
     };
@@ -744,7 +770,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.24',
+    appVersion: '5.0.0-beta.25',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -919,6 +945,7 @@ export async function loginControlPlane(params: LoginParams): Promise<PersistedS
     audioVolume: prev.audioVolume,
     arsEnabled: prev.arsEnabled,
     clarityLock: Boolean(prev.clarityLock),
+    preferYuv444: Boolean(prev.preferYuv444),
     targetFps: normalizeTargetFps(prev.targetFps),
   };
   localStorage.setItem('sw5_web_session', JSON.stringify(sess));
@@ -1071,6 +1098,7 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
   }
   const session = readWebSession();
   const effectiveClarityLock = params.clarityLock ?? Boolean(session.clarityLock);
+  const effectivePreferYuv444 = params.preferYuv444 ?? Boolean(session.preferYuv444);
   const rawFps = params.targetFps ?? params.fps;
   const effectiveTargetFps = normalizeTargetFps(
     typeof rawFps === 'number' && Number.isFinite(rawFps) ? rawFps : session.targetFps
@@ -1078,6 +1106,10 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
   let sessionChanged = false;
   if (params.clarityLock !== undefined && Boolean(session.clarityLock) !== params.clarityLock) {
     session.clarityLock = params.clarityLock;
+    sessionChanged = true;
+  }
+  if (params.preferYuv444 !== undefined && Boolean(session.preferYuv444) !== params.preferYuv444) {
+    session.preferYuv444 = params.preferYuv444;
     sessionChanged = true;
   }
   if (normalizeTargetFps(session.targetFps) !== effectiveTargetFps) {
@@ -1092,7 +1124,8 @@ export async function launchNativeViewer(params: LaunchClientParams): Promise<st
     }
   }
   const vol = clampAudioVolume(params.audioVolume ?? session.audioVolume);
-  return `预览会话已建立 · ${params.hostId || params.host} (${params.codec.toUpperCase()} ${effectiveTargetFps}Hz ${Math.round(params.bitrateKbps / 1000)}M${effectiveClarityLock ? ' · 原画锁定' : ''} · 音量 ${vol}%)`;
+  const targetDisplay = params.hostId || formatHostPort(params.host, params.port) || params.host;
+  return `预览会话已建立 · ${targetDisplay} (${params.codec.toUpperCase()}${effectivePreferYuv444 ? ' 4:4:4' : ''} ${effectiveTargetFps}Hz ${Math.round(params.bitrateKbps / 1000)}M${effectiveClarityLock ? ' · 原画锁定' : ''} · 音量 ${vol}%)`;
 }
 
 export async function startNativeHost(params: StartHostParams): Promise<string> {
@@ -1143,8 +1176,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.24',
-    latestVersion: '5.0.0-beta.24',
+    currentVersion: '5.0.0-beta.25',
+    latestVersion: '5.0.0-beta.25',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

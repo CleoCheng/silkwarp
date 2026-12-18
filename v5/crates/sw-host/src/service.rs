@@ -106,6 +106,8 @@ pub struct ServiceHostConfig {
     pub host_id: String,
     #[serde(default)]
     pub network_secret: String,
+    #[serde(default)]
+    pub mic_device: String,
 }
 
 impl Default for ServiceHostConfig {
@@ -123,6 +125,7 @@ impl Default for ServiceHostConfig {
             relay_endpoints: Vec::new(),
             host_id: String::new(),
             network_secret: String::new(),
+            mic_device: String::new(),
         }
     }
 }
@@ -141,6 +144,7 @@ impl fmt::Debug for ServiceHostConfig {
             .field("ars_enabled", &self.ars_enabled)
             .field("relay_endpoints_count", &self.relay_endpoints.len())
             .field("host_id", &self.host_id)
+            .field("mic_device", &self.mic_device)
             .field("network_secret", &"[REDACTED]")
             .finish()
     }
@@ -156,6 +160,7 @@ impl ServiceHostConfig {
         self.bind = addr.to_string();
         self.schema_version = 1;
         self.codec = match self.codec.trim().to_ascii_lowercase().as_str() {
+            "av1" => "av1".to_string(),
             "h264" | "avc" => "h264".to_string(),
             _ => "hevc".to_string(),
         };
@@ -169,6 +174,7 @@ impl ServiceHostConfig {
             .collect();
         self.host_id = self.host_id.trim().to_string();
         self.network_secret = self.network_secret.trim().to_string();
+        self.mic_device = self.mic_device.trim().to_string();
         Ok(addr)
     }
 }

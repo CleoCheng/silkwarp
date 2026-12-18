@@ -51,6 +51,7 @@ mod win_hud {
 
     const PILL_W: i32 = 248;
     const PILL_W_WIDE: i32 = 288;
+    const PILL_W_REL_MOUSE: i32 = 312;
     const PILL_H: i32 = 26;
     const BAR_W: i32 = 816;
     const BAR_H: i32 = 44;
@@ -63,6 +64,7 @@ mod win_hud {
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct HudHotkeyHints {
         pub toggle_passthrough: Option<String>,
+        pub toggle_relative_mouse: Option<String>,
         pub cycle_resolution: Option<String>,
         pub toggle_fullscreen: Option<String>,
     }
@@ -71,6 +73,9 @@ mod win_hud {
         pub fn from_resolved(resolved: &crate::hotkeys::ResolvedHotkeys) -> Self {
             Self {
                 toggle_passthrough: resolved.combo_for("toggle_passthrough").map(str::to_string),
+                toggle_relative_mouse: resolved
+                    .combo_for("toggle_relative_mouse")
+                    .map(str::to_string),
                 cycle_resolution: resolved.combo_for("cycle_resolution").map(str::to_string),
                 toggle_fullscreen: resolved.combo_for("toggle_fullscreen").map(str::to_string),
             }
@@ -99,6 +104,8 @@ mod win_hud {
         MatchLocalResolution,
         SetResolution(u16, u16),
         TogglePassthrough,
+        ToggleRelativeMouse,
+        ToggleMic,
         ToggleShortcuts,
         SendClipboard,
         TogglePrivacyCurtain,
@@ -145,6 +152,8 @@ mod win_hud {
         pub ars_scale_pct: u8,
         pub scale_reason: StreamScaleReason,
         pub passthrough_active: bool,
+        pub relative_mouse_active: bool,
+        pub mic_active: bool,
         pub resolution_overridden: bool,
         pub loss_permille: u16,
         pub nack_recovered: u64,
@@ -172,6 +181,8 @@ mod win_hud {
                 ars_scale_pct: 100,
                 scale_reason: StreamScaleReason::None,
                 passthrough_active: false,
+                relative_mouse_active: false,
+                mic_active: false,
                 resolution_overridden: false,
                 loss_permille: 0,
                 nack_recovered: 0,
@@ -359,6 +370,35 @@ mod win_hud {
         }
     }
 
+    pub(crate) fn format_collapsed_relative_mouse_pill(hints: &HudHotkeyHints) -> String {
+        match hints
+            .toggle_relative_mouse
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(combo) if combo.len() <= 14 => format!("🎯 相对锁定 · {combo} 释放 ▾"),
+            Some(combo) => format!("🎯 相对锁定 · {} ▾", truncate_hud_label(combo, 14)),
+            None => "🎯 相对锁定 · Alt+Tab 释放 ▾".to_string(),
+        }
+    }
+
+    pub(crate) fn format_drawer_relative_mouse_button(
+        active: bool,
+        hints: &HudHotkeyHints,
+    ) -> String {
+        if active {
+            "🎯 锁定中 · 释放".to_string()
+        } else if let Some(combo) = hints
+            .toggle_relative_mouse
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            format!("🎯 相对鼠标 ({})", truncate_hud_label(combo, 12))
+        } else {
+            "🎯 相对鼠标".to_string()
+        }
+    }
+
     pub(crate) fn format_drawer_hint_line(
         stream_w: u16,
         stream_h: u16,
@@ -410,8 +450,13 @@ mod win_hud {
         } else {
             ""
         };
+        let mic_tag = if t.mic_active {
+            " · 🎙开麦"
+        } else {
+            ""
+        };
         format!(
-            "{codec} · {backend} · 丢包 {loss_pct:.1}% · FEC/NACK自愈 {}/{} · 实收 {mbps:.1} Mbps{curtain_tag}",
+            "{codec} · {backend} · 丢包 {loss_pct:.1}% · FEC/NACK自愈 {}/{} · 实收 {mbps:.1} Mbps{curtain_tag}{mic_tag}",
             t.fec_recovered, t.nack_recovered
         )
     }
@@ -456,7 +501,9 @@ mod win_hud {
     }
 
     fn effective_collapsed_pill_width(telemetry: &HudTelemetry, hints: &HudHotkeyHints) -> i32 {
-        if telemetry.file_transfer.is_some() {
+        if telemetry.relative_mouse_active {
+            PILL_W_REL_MOUSE
+        } else if telemetry.file_transfer.is_some() {
             PILL_W_WIDE
         } else {
             collapsed_pill_width(telemetry.passthrough_active, hints)
@@ -781,16 +828,23 @@ mod win_hud {
                 );
             }
             push_audio_btn(64, "音量 +".into(), HudAction::VolumeStep(10), ButtonAccent::Normal);
-            let dev_short = truncate_hud_label(&st.telemetry.audio_device_label, 22);
+            let dev_short = truncate_hud_label(&st.telemetry.audio_device_label, 14);
             push_audio_btn(
-                260,
+                166,
                 format!("🎧 {dev_short}"),
                 HudAction::CycleAudioDevice,
                 ButtonAccent::Normal,
             );
+            let (mic_label, mic_accent) = if st.telemetry.mic_active {
+                ("🎙 开麦中".to_string(), ButtonAccent::Primary)
+            } else {
+                ("🎙 闭麦".to_string(), ButtonAccent::Normal)
+            };
+            push_audio_btn(88, mic_label, HudAction::ToggleMic, mic_accent);
 
-            // Row 3 (y = 130..162): Left = remote resolution controls (518px),
-            // Gap = 16px, Right = full-key passthrough toggle (258px). Total = 12 + 518 + 16 + 258 + 12 = 816 == BAR_W.
+            // Row 3 (y = 130..162): Left = remote resolution controls (416px),
+            // Gap = 12px, Middle = relative mouse toggle (164px), Gap = 6px,
+            // Right = full-key passthrough toggle (194px). Total = 12 + 416 + 12 + 164 + 6 + 194 + 12 = 816 == BAR_W.
             let row3_top = dp(sc, 130);
             let row3_bottom = dp(sc, 162);
             let mut rx = pad_x;
@@ -815,7 +869,7 @@ mod win_hud {
             let sw = st.telemetry.stream_width;
             let sh = st.telemetry.stream_height;
             push_res_btn(
-                84,
+                62,
                 "原屏".into(),
                 HudAction::RestoreResolution,
                 if !res_overridden {
@@ -825,16 +879,16 @@ mod win_hud {
                 },
             );
             push_res_btn(
-                96,
+                78,
                 "匹配本机".into(),
                 HudAction::MatchLocalResolution,
                 ButtonAccent::Normal,
             );
             for (w_log, label, pw, ph) in [
-                (72, "2K", 2560u16, 1440u16),
-                (84, "1080P", 1920, 1080),
-                (76, "900P", 1600, 900),
-                (76, "720P", 1280, 720),
+                (54, "2K", 2560u16, 1440u16),
+                (68, "1080P", 1920, 1080),
+                (62, "900P", 1600, 900),
+                (62, "720P", 1280, 720),
             ] {
                 let active = res_overridden && sw == pw && sh == ph;
                 push_res_btn(
@@ -848,8 +902,28 @@ mod win_hud {
                     },
                 );
             }
-            let pt_left = dp(sc, 12 + 518 + 16);
-            let pt_w = dp(sc, 258);
+            let rel_left = dp(sc, 12 + 416 + 12);
+            let rel_w = dp(sc, 164);
+            st.buttons.push(HudButton {
+                rect: RECT {
+                    left: rel_left,
+                    top: row3_top,
+                    right: rel_left + rel_w,
+                    bottom: row3_bottom,
+                },
+                label: format_drawer_relative_mouse_button(
+                    st.telemetry.relative_mouse_active,
+                    &st.hotkey_hints,
+                ),
+                action: HudAction::ToggleRelativeMouse,
+                accent: if st.telemetry.relative_mouse_active {
+                    ButtonAccent::Warning
+                } else {
+                    ButtonAccent::Normal
+                },
+            });
+            let pt_left = dp(sc, 12 + 416 + 12 + 164 + 6);
+            let pt_w = dp(sc, 194);
             st.buttons.push(HudButton {
                 rect: RECT {
                     left: pt_left,
@@ -952,13 +1026,15 @@ mod win_hud {
 
             if !st.expanded {
                 let hovered = st.hover_idx.is_some() || st.dragging;
-                if hovered || st.telemetry.passthrough_active {
+                let mode_alert =
+                    st.telemetry.relative_mouse_active || st.telemetry.passthrough_active;
+                if hovered || mode_alert {
                     let fill_col = if hovered {
                         rgb(30, 41, 59)
                     } else {
                         rgb(28, 25, 23)
                     };
-                    let border_col = if st.telemetry.passthrough_active {
+                    let border_col = if mode_alert {
                         rgb(245, 158, 11)
                     } else {
                         rgb(56, 189, 248)
@@ -976,7 +1052,7 @@ mod win_hud {
 
                 let dot_color = if toast.is_some() || st.telemetry.file_transfer.is_some() {
                     rgb(56, 189, 248)
-                } else if st.telemetry.passthrough_active
+                } else if mode_alert
                     || is_scale_warning(&st.telemetry)
                     || st.telemetry.rtt_ms > 60.0
                 {
@@ -1007,7 +1083,7 @@ mod win_hud {
                     mem_dc,
                     if toast.is_some() {
                         rgb(125, 211, 252)
-                    } else if st.telemetry.passthrough_active {
+                    } else if mode_alert {
                         rgb(251, 191, 36)
                     } else {
                         rgb(226, 232, 240)
@@ -1015,6 +1091,8 @@ mod win_hud {
                 );
                 let pill_txt = if let Some(msg) = toast {
                     msg.to_string()
+                } else if st.telemetry.relative_mouse_active {
+                    format_collapsed_relative_mouse_pill(&st.hotkey_hints)
                 } else if st.telemetry.passthrough_active {
                     format_collapsed_passthrough_pill(&st.hotkey_hints)
                 } else if let Some(ft) = &st.telemetry.file_transfer {
@@ -1063,9 +1141,11 @@ mod win_hud {
             let _ = DeleteObject(grip_pen);
 
             // Live status dot + telemetry OR transient confirmation toast (x = 26..242 logical)
+            let expanded_mode_alert =
+                st.telemetry.relative_mouse_active || st.telemetry.passthrough_active;
             let dot_color = if toast.is_some() {
                 rgb(56, 189, 248)
-            } else if st.telemetry.passthrough_active
+            } else if expanded_mode_alert
                 || is_scale_warning(&st.telemetry)
                 || st.telemetry.rtt_ms > 60.0
             {
@@ -1096,7 +1176,7 @@ mod win_hud {
                 mem_dc,
                 if toast.is_some() {
                     rgb(125, 211, 252)
-                } else if st.telemetry.passthrough_active {
+                } else if expanded_mode_alert {
                     rgb(251, 191, 36)
                 } else {
                     rgb(203, 213, 225)
@@ -1104,6 +1184,11 @@ mod win_hud {
             );
             let stat_str = if let Some(msg) = toast {
                 msg.to_string()
+            } else if st.telemetry.relative_mouse_active {
+                format!(
+                    "🎯 相对锁定 · {:.0}ms · {:.0}fps",
+                    st.telemetry.rtt_ms, st.telemetry.fps
+                )
             } else if st.telemetry.passthrough_active {
                 format!(
                     "⚡ 透传中 · {:.0}ms · {:.0}fps",
@@ -1777,6 +1862,8 @@ mod win_hud {
                         || st.telemetry.local_volume_pct != telemetry.local_volume_pct
                         || st.telemetry.audio_device_label != telemetry.audio_device_label
                         || st.telemetry.passthrough_active != telemetry.passthrough_active
+                        || st.telemetry.relative_mouse_active != telemetry.relative_mouse_active
+                        || st.telemetry.mic_active != telemetry.mic_active
                         || st.telemetry.resolution_overridden != telemetry.resolution_overridden
                         || st.telemetry.stream_width != telemetry.stream_width
                         || st.telemetry.stream_height != telemetry.stream_height
@@ -2229,7 +2316,7 @@ mod win_hud {
             let pad_x = 12;
             let mon_group = 4 * 66 + 3 * 6; // 282
             let gap = 16;
-            let audio_group = 64 + 6 + 88 + 6 + 64 + 6 + 260; // 494
+            let audio_group = 64 + 6 + 88 + 6 + 64 + 6 + 166 + 6 + 88; // 494
             assert_eq!(pad_x + mon_group + gap + audio_group + pad_x, BAR_W);
             assert_eq!(BAR_WITH_SHORTCUTS_H, 220);
             assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 244);
@@ -2238,13 +2325,17 @@ mod win_hud {
         #[test]
         fn drawer_row3_resolution_and_passthrough_geometry_fits_bar_width() {
             let pad_x = 12;
-            let res_widths = [84, 96, 72, 84, 76, 76];
+            let res_widths = [62, 78, 54, 68, 62, 62];
             let gap = 6;
             let res_group: i32 = res_widths.iter().sum::<i32>() + gap * (res_widths.len() as i32 - 1);
-            assert_eq!(res_group, 518);
-            let group_gap = 16;
-            let passthrough_w = 258;
-            assert_eq!(pad_x + res_group + group_gap + passthrough_w + pad_x, BAR_W);
+            assert_eq!(res_group, 416);
+            let group_gap = 12;
+            let rel_mouse_w = 164;
+            let passthrough_w = 194;
+            assert_eq!(
+                pad_x + res_group + group_gap + rel_mouse_w + gap + passthrough_w + pad_x,
+                BAR_W
+            );
             assert_eq!(BAR_WITH_SHORTCUTS_H, 220);
             assert_eq!(BAR_WITH_SHORTCUTS_CONFLICT_H, 244);
         }
@@ -2374,9 +2465,10 @@ mod win_hud {
                 "当前 1920×1080 · 工具条切分辨率 · 工具条切透传 · 裸 F5-F9 已透传远端"
             );
 
-            // 4. Extra-long combo truncates cleanly inside 258dp button without overflow
+            // 4. Extra-long combo truncates cleanly inside button without overflow
             let very_long = HudHotkeyHints {
                 toggle_passthrough: Some("Ctrl+Alt+Shift+Backspace".to_string()),
+                toggle_relative_mouse: Some("Ctrl+Alt+Shift+G".to_string()),
                 cycle_resolution: Some("Ctrl+Alt+R".to_string()),
                 toggle_fullscreen: Some("Alt+Enter".to_string()),
             };
@@ -2542,6 +2634,148 @@ mod win_hud {
                 assert!(
                     r >= 90 && r > b.saturating_add(40),
                     "CancelFileTransfer button interior must render Danger red above transfer tray, got rgb({r},{g},{b})"
+                );
+
+                drop(hud);
+                let _ = DestroyWindow(owner);
+            }
+        }
+
+        #[test]
+        fn hud_row2_row3_816dp_no_overlap_and_offscreen_button_layer_order() {
+            use windows::Win32::Graphics::Gdi::{GetPixel, ReleaseDC};
+            use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+            unsafe extern "system" fn test_wnd_proc(
+                hwnd: HWND,
+                msg: u32,
+                wparam: WPARAM,
+                lparam: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            // Verify pill width & labels for relative mouse & mic diagnostic strip
+            let hints = HudHotkeyHints::default();
+            let t_rel = HudTelemetry {
+                relative_mouse_active: true,
+                mic_active: true,
+                codec_name: "AV1 4:4:4".to_string(),
+                ..HudTelemetry::default()
+            };
+            assert_eq!(effective_collapsed_pill_width(&t_rel, &hints), PILL_W_REL_MOUSE);
+            assert!(format_collapsed_relative_mouse_pill(&hints).contains("Ctrl+Alt+G"));
+            assert_eq!(format_drawer_relative_mouse_button(true, &hints), "🎯 锁定中 · 释放");
+            assert!(format_drawer_relative_mouse_button(false, &hints).contains("Ctrl+Alt+G"));
+            let diag = format_drawer_diag_line(&t_rel);
+            assert!(diag.contains("AV1 4:4:4"));
+            assert!(diag.contains("🎙开麦"));
+
+            unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let cls = w!("SilkWarpHudRow23LayerTestCls");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(test_wnd_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: cls,
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&wc);
+
+                let owner = CreateWindowExW(
+                    Default::default(),
+                    cls,
+                    w!("SW HUD Row23 Test"),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    40,
+                    40,
+                    960,
+                    500,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .unwrap();
+
+                let (tx, _rx) = std::sync::mpsc::channel();
+                let mut hud = FloatingHudToolbar::new(owner, tx, HudTelemetry::default()).unwrap();
+                hud.set_expanded(true);
+                hud.toggle_shortcuts();
+                hud.update_telemetry(HudTelemetry {
+                    relative_mouse_active: true,
+                    mic_active: true,
+                    ..HudTelemetry::default()
+                });
+                hud.sync_to_owner(true);
+
+                // Verify zero pairwise overlap across ALL drawer buttons and presence of ToggleMic & ToggleRelativeMouse
+                let (buttons, bar_w_px) = HUD_STATE.with(|cell| {
+                    let b = cell.borrow();
+                    let st = b.as_ref().unwrap();
+                    (
+                        st.buttons
+                            .iter()
+                            .map(|btn| (btn.action, btn.rect, btn.label.clone()))
+                            .collect::<Vec<_>>(),
+                        dp(st.dpi_scale, BAR_W),
+                    )
+                });
+                let mic_rc = buttons
+                    .iter()
+                    .find(|(a, _, _)| *a == HudAction::ToggleMic)
+                    .expect("ToggleMic button must exist")
+                    .1;
+                let rel_rc = buttons
+                    .iter()
+                    .find(|(a, _, _)| *a == HudAction::ToggleRelativeMouse)
+                    .expect("ToggleRelativeMouse button must exist")
+                    .1;
+                for (i, (a1, r1, _)) in buttons.iter().enumerate() {
+                    assert!(
+                        r1.left >= 0 && r1.right <= bar_w_px,
+                        "button {a1:?} exceeds BAR_W: {r1:?} vs {bar_w_px}"
+                    );
+                    for (a2, r2, _) in &buttons[i + 1..] {
+                        let overlaps = r1.left < r2.right
+                            && r1.right > r2.left
+                            && r1.top < r2.bottom
+                            && r1.bottom > r2.top;
+                        assert!(
+                            !overlaps,
+                            "HUD buttons {a1:?} ({r1:?}) and {a2:?} ({r2:?}) overlap!"
+                        );
+                    }
+                }
+
+                // Offscreen GDI pixel verification: active ToggleMic (Primary blue) & ToggleRelativeMouse (Warning amber)
+                // render strictly above the dark panel background.
+                let screen_dc = windows::Win32::Graphics::Gdi::GetDC(HWND::default());
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                let mut client_rc = RECT::default();
+                let _ = GetClientRect(hud.hwnd, &mut client_rc);
+                let bmp_w = (client_rc.right - client_rc.left).max(1);
+                let bmp_h = (client_rc.bottom - client_rc.top).max(1);
+                let mem_bmp = CreateCompatibleBitmap(screen_dc, bmp_w, bmp_h);
+                let old_bmp = SelectObject(mem_dc, mem_bmp);
+                render_hud_to_dc(mem_dc, bmp_w, bmp_h);
+                let mic_px = GetPixel(mem_dc, mic_rc.left + 4, mic_rc.top + 4).0;
+                let rel_px = GetPixel(mem_dc, rel_rc.left + 4, rel_rc.top + 4).0;
+                SelectObject(mem_dc, old_bmp);
+                let _ = DeleteObject(mem_bmp);
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(HWND::default(), screen_dc);
+
+                // Mic active = Primary accent rgb(2, 132, 199) (b > 140)
+                let mic_b = (mic_px >> 16) & 0xFF;
+                assert!(
+                    mic_b >= 140,
+                    "active ToggleMic button must paint Primary blue above background, got b={mic_b}"
+                );
+                // RelativeMouse active = Warning accent rgb(120, 53, 15) (r >= 100 && r > b)
+                let rel_r = rel_px & 0xFF;
+                let rel_b = (rel_px >> 16) & 0xFF;
+                assert!(
+                    rel_r >= 100 && rel_r > rel_b.saturating_add(50),
+                    "active ToggleRelativeMouse button must paint Warning amber above background, got r={rel_r}, b={rel_b}"
                 );
 
                 drop(hud);

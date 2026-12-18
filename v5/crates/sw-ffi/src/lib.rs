@@ -26,9 +26,9 @@ use sw_proto::{
     TouchEvent, TouchPhase, VideoCodec, VideoShardHeader,
 };
 use sw_transport::{
-    connect_client, connect_client_smart, now_us, EncryptedUdpSession, ReceiverTelemetry,
+    connect_client, connect_client_smart, format_host_port, now_us, resolve_endpoints_dual_stack,
+    resolve_ipv4_endpoints, EncryptedUdpSession, ReceiverTelemetry,
 };
-use tokio::net::lookup_host;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -558,28 +558,19 @@ pub unsafe extern "C" fn sw_client_connect_public(
     let codec = VideoCodec::from_u8(preferred_codec).unwrap_or(VideoCodec::Hevc);
 
     let session = match client.rt.block_on(async {
-        let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+        let mut raw_direct: Vec<String> = Vec::new();
         let d_trimmed = direct_host.trim();
         if !d_trimmed.is_empty() && direct_port > 0 {
-            let target = format!("{d_trimmed}:{direct_port}");
-            if let Ok(mut iter) = lookup_host(&target).await {
-                if let Some(a) = iter.find(|x| x.is_ipv4()) {
-                    direct_addrs.push(a);
-                }
-            };
+            raw_direct.push(format_host_port(d_trimmed, direct_port));
         }
-        let mut relay_addrs: Vec<SocketAddr> = Vec::new();
-        for item in relay_csv.split(',') {
-            let t = item.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if let Ok(mut iter) = lookup_host(t).await {
-                if let Some(a) = iter.find(|x| x.is_ipv4()) {
-                    relay_addrs.push(a);
-                }
-            }
-        }
+        let direct_addrs = resolve_endpoints_dual_stack(&raw_direct).await;
+        let raw_relays: Vec<String> = relay_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        let relay_addrs = resolve_ipv4_endpoints(&raw_relays).await;
         connect_client_smart(
             &direct_addrs,
             &relay_addrs,

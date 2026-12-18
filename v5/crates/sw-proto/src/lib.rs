@@ -82,6 +82,8 @@ pub enum PacketKind {
     /// Selective shard retransmission request (Client -> Host) for 1-RTT packet-loss healing without waiting for an IDR.
     Nack = 11,
     AudioFrame = 15,
+    /// Bidirectional client-to-host microphone voice frame (48kHz mono IMA-ADPCM + DTX silence suppression).
+    MicAudioFrame = 16,
     CursorShape = 20,
     CursorState = 21,
     InputEvent = 30,
@@ -108,6 +110,7 @@ impl PacketKind {
             10 => Ok(Self::VideoShard),
             11 => Ok(Self::Nack),
             15 => Ok(Self::AudioFrame),
+            16 => Ok(Self::MicAudioFrame),
             20 => Ok(Self::CursorShape),
             21 => Ok(Self::CursorState),
             30 => Ok(Self::InputEvent),
@@ -195,6 +198,15 @@ impl WireHeader {
     }
 }
 
+/// Capability bitflags packed into `HandshakePayload` byte offset 59
+/// (preserves exact 60B / 92B wire length and PSK `auth_tag` offset `60..92`).
+pub mod handshake_flags {
+    /// Bit 0: Client/Host supports independent hardware cursor channel (legacy 0x01).
+    pub const INDEPENDENT_CURSOR: u8 = 1 << 0;
+    /// Bit 1: Client requests / Host grants YUV 4:4:4 lossless chroma streaming.
+    pub const PREFER_YUV444: u8 = 1 << 1;
+}
+
 /// Handshake payload exchanged over plaintext UDP before AEAD session keys activate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakePayload {
@@ -206,6 +218,8 @@ pub struct HandshakePayload {
     pub target_fps: u16,
     pub target_bitrate_kbps: u32,
     pub supports_independent_cursor: bool,
+    /// Client requests / Host grants YUV 4:4:4 chroma streaming (packed in offset 59 bit 1).
+    pub prefer_yuv444: bool,
     /// Optional 32-byte HMAC-SHA256 PSK authentication tag appended at offset `60..92`.
     pub auth_tag: Option<[u8; 32]>,
 }
@@ -222,7 +236,14 @@ impl HandshakePayload {
         out.extend_from_slice(&self.max_height.to_le_bytes());
         out.extend_from_slice(&self.target_fps.to_le_bytes());
         out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
-        out.push(u8::from(self.supports_independent_cursor));
+        let mut cap_flags = 0u8;
+        if self.supports_independent_cursor {
+            cap_flags |= handshake_flags::INDEPENDENT_CURSOR;
+        }
+        if self.prefer_yuv444 {
+            cap_flags |= handshake_flags::PREFER_YUV444;
+        }
+        out.push(cap_flags);
         if let Some(tag) = &self.auth_tag {
             out.extend_from_slice(tag);
         }
@@ -241,7 +262,9 @@ impl HandshakePayload {
         let max_height = u16::from_le_bytes([buf[51], buf[52]]);
         let target_fps = u16::from_le_bytes([buf[53], buf[54]]);
         let target_bitrate_kbps = u32::from_le_bytes([buf[55], buf[56], buf[57], buf[58]]);
-        let supports_independent_cursor = buf[59] != 0;
+        let cap_flags = buf[59];
+        let supports_independent_cursor = (cap_flags & handshake_flags::INDEPENDENT_CURSOR) != 0;
+        let prefer_yuv444 = (cap_flags & handshake_flags::PREFER_YUV444) != 0;
         let auth_tag = if buf.len() == Self::ENCODED_LEN {
             None
         } else if buf.len() >= Self::AUTH_ENCODED_LEN {
@@ -260,6 +283,7 @@ impl HandshakePayload {
             target_fps,
             target_bitrate_kbps,
             supports_independent_cursor,
+            prefer_yuv444,
             auth_tag,
         })
     }
@@ -356,6 +380,15 @@ pub enum ArsModeRequest {
     ClarityLockNative = 2,
 }
 
+/// Parsed per-session chroma subsampling request carried inside [`ControlReconfig`] byte 15.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromaModeRequest {
+    Unchanged = 0,
+    Yuv420 = 1,
+    Yuv444 = 2,
+}
+
 /// Live no-restart stream reconfiguration message (Client -> Host).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ControlReconfig {
@@ -377,6 +410,8 @@ pub struct ControlReconfig {
     pub target_height: u16,
     /// Optional ARS mode override (`0` = unchanged, `1` = auto ARS, `2` = clarity-lock native 100%).
     pub ars_mode: u8,
+    /// Optional chroma mode override (`0` = unchanged, `1` = YUV 4:2:0, `2` = YUV 4:4:4).
+    pub chroma_mode: u8,
 }
 
 impl Default for ControlReconfig {
@@ -391,6 +426,7 @@ impl Default for ControlReconfig {
             target_width: 0,
             target_height: 0,
             ars_mode: 0,
+            chroma_mode: 0,
         }
     }
 }
@@ -398,7 +434,8 @@ impl Default for ControlReconfig {
 impl ControlReconfig {
     pub const BASE_ENCODED_LEN: usize = 10;
     pub const RESOLUTION_ENCODED_LEN: usize = 14;
-    pub const ENCODED_LEN: usize = 15;
+    pub const ARS_ENCODED_LEN: usize = 15;
+    pub const ENCODED_LEN: usize = 16;
     pub const RESOLUTION_UNCHANGED: (u16, u16) = (0, 0);
     pub const RESOLUTION_RESTORE_ORIGINAL: (u16, u16) = (u16::MAX, u16::MAX);
     pub const MIN_TARGET_WIDTH: u16 = 640;
@@ -432,6 +469,14 @@ impl ControlReconfig {
         }
     }
 
+    pub fn chroma_mode_request(&self) -> ChromaModeRequest {
+        match self.chroma_mode {
+            1 => ChromaModeRequest::Yuv420,
+            2 => ChromaModeRequest::Yuv444,
+            _ => ChromaModeRequest::Unchanged,
+        }
+    }
+
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.target_bitrate_kbps.to_le_bytes());
         out.extend_from_slice(&self.target_fps.to_le_bytes());
@@ -442,6 +487,7 @@ impl ControlReconfig {
         out.extend_from_slice(&self.target_width.to_le_bytes());
         out.extend_from_slice(&self.target_height.to_le_bytes());
         out.push(self.ars_mode);
+        out.push(self.chroma_mode);
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self, ProtoError> {
@@ -466,6 +512,7 @@ impl ControlReconfig {
             target_width,
             target_height,
             ars_mode: buf.get(14).copied().unwrap_or(0),
+            chroma_mode: buf.get(15).copied().unwrap_or(0),
         })
     }
 }
@@ -904,6 +951,7 @@ mod tests {
             target_fps: 144,
             target_bitrate_kbps: 35_000,
             supports_independent_cursor: true,
+            prefer_yuv444: false,
             auth_tag: None,
         };
         let mut buf = Vec::new();
@@ -937,6 +985,7 @@ mod tests {
             target_width: 1920,
             target_height: 1080,
             ars_mode: 2,
+            chroma_mode: 2,
         };
         buf.clear();
         rc.encode(&mut buf);
@@ -1061,7 +1110,7 @@ mod tests {
 
     #[test]
     fn control_reconfig_14b_round_trip_and_legacy_10b_8b_compat() {
-        // 1. 15-byte round-trip with valid resolution
+        // 1. 16-byte round-trip with valid resolution
         let set_rc = ControlReconfig {
             target_bitrate_kbps: 20_000,
             target_fps: 60,
@@ -1072,6 +1121,7 @@ mod tests {
             target_width: 1920,
             target_height: 1080,
             ars_mode: 0,
+            chroma_mode: 0,
         };
         let mut buf = Vec::new();
         set_rc.encode(&mut buf);
@@ -1182,10 +1232,11 @@ mod tests {
 
     #[test]
     fn control_reconfig_v15_ars_mode_roundtrip_and_legacy_compat() {
-        assert_eq!(ControlReconfig::ENCODED_LEN, 15);
+        assert_eq!(ControlReconfig::ENCODED_LEN, 16);
+        assert_eq!(ControlReconfig::ARS_ENCODED_LEN, 15);
         assert_eq!(ControlReconfig::RESOLUTION_ENCODED_LEN, 14);
 
-        // 1. 15-byte round-trip for ars_mode = 0 / 1 / 2
+        // 1. 16-byte round-trip for ars_mode = 0 / 1 / 2
         for (raw, expected) in [
             (0u8, ArsModeRequest::Unchanged),
             (1u8, ArsModeRequest::AutoArs),
@@ -1202,8 +1253,8 @@ mod tests {
             };
             let mut buf = Vec::new();
             rc.encode(&mut buf);
-            assert_eq!(buf.len(), 15);
-            let dec = ControlReconfig::decode(&buf).expect("15B decode");
+            assert_eq!(buf.len(), ControlReconfig::ENCODED_LEN);
+            let dec = ControlReconfig::decode(&buf).expect("16B decode");
             assert_eq!(dec, rc);
             assert_eq!(dec.ars_mode_request(), expected);
             assert_eq!(
@@ -1215,8 +1266,7 @@ mod tests {
             );
         }
 
-        // 2. Legacy 14-byte (beta.21/22), 10-byte, and 8-byte packets decode ars_mode = 0 (Unchanged)
-        //    while 14-byte packets MUST still preserve target_width/target_height!
+        // 2. Legacy 15-byte (beta.23/24), 14-byte (beta.21/22), 10-byte, and 8-byte packets decode cleanly
         let full = ControlReconfig {
             target_bitrate_kbps: 35_000,
             target_fps: 60,
@@ -1224,10 +1274,18 @@ mod tests {
             target_width: 2560,
             target_height: 1440,
             ars_mode: 2,
+            chroma_mode: 2,
             ..ControlReconfig::default()
         };
         let mut buf = Vec::new();
         full.encode(&mut buf);
+
+        let leg15 = ControlReconfig::decode(&buf[..15]).expect("legacy 15B decode");
+        assert_eq!(leg15.target_width, 2560);
+        assert_eq!(leg15.target_height, 1440);
+        assert_eq!(leg15.ars_mode, 2);
+        assert_eq!(leg15.chroma_mode, 0);
+        assert_eq!(leg15.chroma_mode_request(), ChromaModeRequest::Unchanged);
 
         let leg14 = ControlReconfig::decode(&buf[..14]).expect("legacy 14B decode");
         assert_eq!(leg14.target_width, 2560);
@@ -1257,5 +1315,89 @@ mod tests {
         assert_eq!(frame_flags::ARS_SCALED, 1 << 4);
         assert_eq!(frame_flags::CAPTURE_GDI_FALLBACK, 1 << 5);
         assert_eq!(frame_flags::MANUAL_GPU_SCALED, 1 << 6);
+    }
+
+    #[test]
+    fn handshake_flags_and_control_reconfig_chroma_backward_compat() {
+        // 1. HandshakePayload offset 59 bitfield & unchanged 60B / 92B PSK auth_tag layout
+        assert_eq!(HandshakePayload::ENCODED_LEN, 60);
+        assert_eq!(HandshakePayload::AUTH_ENCODED_LEN, 92);
+        assert_eq!(handshake_flags::INDEPENDENT_CURSOR, 0x01);
+        assert_eq!(handshake_flags::PREFER_YUV444, 0x02);
+
+        let tag = [0xA5u8; 32];
+        for (cursor, yuv444, expected_byte59) in [
+            (false, false, 0x00u8),
+            (true, false, 0x01u8),
+            (false, true, 0x02u8),
+            (true, true, 0x03u8),
+        ] {
+            let hs = HandshakePayload {
+                ephemeral_pubkey: [0x11; 32],
+                session_nonce: [0x22; 16],
+                preferred_codec: VideoCodec::Av1,
+                max_width: 3840,
+                max_height: 2160,
+                target_fps: 144,
+                target_bitrate_kbps: 35_000,
+                supports_independent_cursor: cursor,
+                prefer_yuv444: yuv444,
+                auth_tag: Some(tag),
+            };
+            let mut wire = Vec::new();
+            hs.encode(&mut wire);
+            assert_eq!(wire.len(), 92);
+            assert_eq!(wire[59], expected_byte59);
+            assert_eq!(&wire[60..92], &tag);
+            let dec = HandshakePayload::decode(&wire).expect("92B decode");
+            assert_eq!(dec, hs);
+
+            // Legacy 60B packet without auth_tag
+            let dec60 = HandshakePayload::decode(&wire[..60]).expect("60B decode");
+            assert_eq!(dec60.supports_independent_cursor, cursor);
+            assert_eq!(dec60.prefer_yuv444, yuv444);
+            assert_eq!(dec60.auth_tag, None);
+        }
+
+        // Legacy client (byte 59 == 0x01) decoded by new host -> cursor=true, prefer_yuv444=false
+        // New client (0x03) decoded by legacy host (buf[59] != 0) -> cursor=true
+        let legacy_wire_byte59 = 0x01u8;
+        assert!((legacy_wire_byte59 & handshake_flags::INDEPENDENT_CURSOR) != 0);
+        assert!((legacy_wire_byte59 & handshake_flags::PREFER_YUV444) == 0);
+        let new_wire_byte59 = handshake_flags::INDEPENDENT_CURSOR | handshake_flags::PREFER_YUV444;
+        assert_eq!(new_wire_byte59, 0x03);
+
+        // 2. ControlReconfig byte 15 chroma_mode round-trip & 8B/10B/14B/15B/16B compat
+        for (raw, expected) in [
+            (0u8, ChromaModeRequest::Unchanged),
+            (1u8, ChromaModeRequest::Yuv420),
+            (2u8, ChromaModeRequest::Yuv444),
+            (3u8, ChromaModeRequest::Unchanged),
+            (255u8, ChromaModeRequest::Unchanged),
+        ] {
+            let rc = ControlReconfig {
+                target_bitrate_kbps: 25_000,
+                target_fps: 120,
+                force_keyframe: true,
+                target_width: 2560,
+                target_height: 1440,
+                ars_mode: 2,
+                chroma_mode: raw,
+                ..ControlReconfig::default()
+            };
+            let mut buf = Vec::new();
+            rc.encode(&mut buf);
+            assert_eq!(buf.len(), 16);
+            assert_eq!(buf[15], raw);
+            let dec = ControlReconfig::decode(&buf).expect("16B decode");
+            assert_eq!(dec, rc);
+            assert_eq!(dec.chroma_mode_request(), expected);
+
+            for legacy_len in [8usize, 10, 14, 15] {
+                let leg = ControlReconfig::decode(&buf[..legacy_len]).expect("legacy decode");
+                assert_eq!(leg.chroma_mode, 0);
+                assert_eq!(leg.chroma_mode_request(), ChromaModeRequest::Unchanged);
+            }
+        }
     }
 }

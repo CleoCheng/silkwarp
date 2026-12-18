@@ -14,7 +14,10 @@ use anyhow::Result;
 use clap::Parser;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
-use sw_audio_win::{list_audio_output_devices, WasapiAudioPlayer};
+use sw_audio_win::{
+    list_audio_input_devices, list_audio_output_devices, AudioInputDevice, WasapiAudioPlayer,
+    WasapiMicCapture,
+};
 use sw_codec_win::{create_hardware_d3d11_device, MfHardwareDecoder};
 use sw_proto::{
     audio::{decode_ima_adpcm, AudioCodec, AudioFramePacket},
@@ -25,10 +28,12 @@ use sw_proto::{
         is_host_originated, FileTransferPacket, FileTransferStatus, TransferDirection,
         TRANSFER_ID_HOST_BIT,
     },
-    frame_flags, ArsModeRequest, ClipboardTextPacket, ControlReconfig, DisplayInfo,
-    DisplayListPacket, InputEvent, PacketKind, RemoteSystemAction, VideoCodec, VideoShardHeader,
+    frame_flags, ArsModeRequest, ChromaModeRequest, ClipboardTextPacket, ControlReconfig,
+    DisplayInfo, DisplayListPacket, InputEvent, PacketKind, RemoteSystemAction, VideoCodec,
+    VideoShardHeader,
 };
 use sw_render_win::{
+    emergency_release_cursor_clip,
     hotkeys::{
         format_conflict_summary, load_hotkey_overrides, probe_hotkey_conflicts_with_overrides,
         HotkeyFileWatcher, HotkeyOverrides, ResolvedHotkeys,
@@ -38,10 +43,10 @@ use sw_render_win::{
 };
 use sw_transport::{
     clipboard::{ClipboardImageTxQueue, ClipboardPayload, ClipboardSync},
-    connect_client_smart, connect_client_smart_with_relay_hint, now_us, resolve_ipv4_endpoints,
-    EncryptedUdpSession, ReceiverTelemetry,
+    connect_client_smart_with_options, direct_upgrade_backoff, now_us,
+    probe_direct_upgrade_session, resolve_endpoints_dual_stack, resolve_ipv4_endpoints,
+    DirectUpgradeResult, EncryptedUdpSession, ReceiverTelemetry, RouteMode,
 };
-use tokio::net::lookup_host;
 
 #[derive(Parser)]
 #[command(name = "sw-client", about = "SilkWarp v5 Native Single-Process Remote Viewer")]
@@ -61,9 +66,12 @@ struct Args {
     /// Force encrypted relay path (skip direct/P2P hole-punch; useful for relay validation)
     #[arg(long, default_value_t = false)]
     force_relay: bool,
-    /// Preferred video codec: hevc (default) or h264
+    /// Preferred video codec: av1, hevc (default), or h264
     #[arg(long, default_value = "hevc")]
     codec: String,
+    /// Prefer YUV 4:4:4 lossless chroma subsampling when supported by both endpoints (auto-fallback to 4:2:0)
+    #[arg(long, default_value_t = false)]
+    yuv444: bool,
     /// Target FPS
     #[arg(long, default_value_t = 60)]
     fps: u16,
@@ -76,12 +84,18 @@ struct Args {
     /// Preferred Windows WASAPI audio output device ID (empty = system default)
     #[arg(long, default_value = "")]
     audio_device: String,
+    /// Preferred Windows WASAPI microphone input device ID or name substring for bidirectional voice (default muted)
+    #[arg(long, default_value = "")]
+    mic_device: String,
     /// Initial local audio playback volume in percent (0..=150, default 100)
     #[arg(long, default_value_t = 100)]
     audio_volume: u8,
     /// Clarity-first native resolution lock (disables remote host automatic ARS downscaling)
     #[arg(long, default_value_t = false)]
     no_ars: bool,
+    /// Disable mid-session background Relay -> Direct automatic upgrade probing
+    #[arg(long, default_value_t = false)]
+    no_direct_upgrade: bool,
     /// Headless real-hardware end-to-end benchmark duration in seconds (0 = open GUI viewer)
     #[arg(long, default_value_t = 0)]
     bench_seconds: u64,
@@ -103,12 +117,15 @@ impl std::fmt::Debug for Args {
             )
             .field("force_relay", &self.force_relay)
             .field("codec", &self.codec)
+            .field("yuv444", &self.yuv444)
             .field("fps", &self.fps)
             .field("bitrate_kbps", &self.bitrate_kbps)
             .field("no_audio", &self.no_audio)
             .field("audio_device", &self.audio_device)
+            .field("mic_device", &self.mic_device)
             .field("audio_volume", &self.audio_volume)
             .field("no_ars", &self.no_ars)
+            .field("no_direct_upgrade", &self.no_direct_upgrade)
             .field("bench_seconds", &self.bench_seconds)
             .finish()
     }
@@ -506,6 +523,222 @@ fn format_passthrough_enter_toast(hotkeys: &ResolvedHotkeys) -> (String, Duratio
     }
 }
 
+/// Formats the relative mouse enter confirmation toast and duration.
+fn format_relative_mouse_enter_toast(hotkeys: &ResolvedHotkeys) -> (String, Duration) {
+    match hotkeys.combo_for("toggle_relative_mouse") {
+        Some(rel) => (
+            format!("🎯 已开启 3D/游戏相对鼠标模式（{rel} 或 Alt+Tab 随时退出）"),
+            Duration::from_millis(2600),
+        ),
+        None => (
+            "🎯 已开启 3D/游戏相对鼠标模式（按 Alt+Tab / Win 键失焦随时退出）".to_string(),
+            Duration::from_millis(4000),
+        ),
+    }
+}
+
+/// Formats the prominent titlebar prefix shown while relative mouse capture is active.
+fn format_relative_mouse_title_prefix(hotkeys: &ResolvedHotkeys) -> String {
+    match hotkeys.combo_for("toggle_relative_mouse") {
+        Some(rel) => format!("🎯 相对鼠标锁定中 · 按 {rel} 释放 | "),
+        None => "🎯 相对鼠标锁定中 · Alt+Tab 释放 | ".to_string(),
+    }
+}
+
+/// Computes the `chroma_mode` field sent in the initial post-handshake `ControlReconfig`.
+/// Explicitly requests `Yuv420` whenever local 4:4:4 decoder init failed and fell back to 4:2:0
+/// so the host immediately downgrades instead of continuing to stream 4:4:4!
+fn initial_control_reconfig_chroma(
+    args_yuv444: bool,
+    active_yuv444: bool,
+    yuv444_fallback_requested: bool,
+) -> ChromaModeRequest {
+    if yuv444_fallback_requested {
+        ChromaModeRequest::Yuv420
+    } else if args_yuv444 && active_yuv444 {
+        ChromaModeRequest::Yuv444
+    } else {
+        ChromaModeRequest::Unchanged
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecoderRebuildPlan {
+    res_changed: bool,
+    chroma_changed: bool,
+    codec_changed: bool,
+}
+
+impl DecoderRebuildPlan {
+    fn needs_rebuild(self) -> bool {
+        self.res_changed || self.chroma_changed || self.codec_changed
+    }
+}
+
+/// Pure mid-session hardware decoder rebuild planner.
+///
+/// Compares `frame_is_yuv444` against `decoder_prefer_yuv444` (configured target), NEVER against
+/// `decoder.is_yuv444()` (actual negotiated output), preventing permanent keyframe rebuild loops
+/// and P-frame drop storms when a 4:4:4 host streams to a client whose MFT falls back to NV12.
+/// Also tracks live `frame_codec != active_codec` transitions (e.g., host AV1 -> HEVC/H.264 fallback).
+#[allow(clippy::too_many_arguments)]
+fn plan_decoder_rebuild(
+    frame_codec: VideoCodec,
+    active_codec: VideoCodec,
+    frame_is_yuv444: bool,
+    decoder_prefer_yuv444: bool,
+    frame_w: u16,
+    frame_h: u16,
+    stream_w: u16,
+    stream_h: u16,
+) -> DecoderRebuildPlan {
+    let codec_changed = frame_codec != active_codec;
+    let chroma_changed = frame_is_yuv444 != decoder_prefer_yuv444;
+    let res_changed =
+        frame_w >= 64 && frame_h >= 64 && (frame_w != stream_w || frame_h != stream_h);
+    DecoderRebuildPlan {
+        res_changed,
+        chroma_changed,
+        codec_changed,
+    }
+}
+
+/// Dedicated background WASAPI microphone capture worker for zero-jitter main-loop isolation.
+/// Uses bounded `sync_channel(8)` + `try_send` so network bursts never stall capture and capture
+/// never stalls 0ms input/render; preserves monotonic session-wide `mic_seq` across mute/unmute
+/// toggles and unconditionally stops & joins on `stop_and_join()` or `Drop`.
+struct ClientMicWorker {
+    device_name: String,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClientMicWorker {
+    fn start(
+        device_id: Option<String>,
+        seq_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Result<Self> {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<u8>, String>>(8);
+        let handle = std::thread::spawn(move || {
+            let mut cap = match WasapiMicCapture::new_for_device(device_id.as_deref()) {
+                Ok(mut c) => {
+                    c.set_initial_seq(seq_counter.load(std::sync::atomic::Ordering::Relaxed));
+                    let _ = init_tx.send(Ok(c.device_name().to_string()));
+                    c
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err.to_string()));
+                    return;
+                }
+            };
+            let mut pkt_buf = Vec::with_capacity(512);
+            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                match cap.poll_packets() {
+                    Ok(packets) => {
+                        if !packets.is_empty() {
+                            seq_counter.store(
+                                cap.current_seq(),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                        for apkt in packets {
+                            pkt_buf.clear();
+                            apkt.encode(&mut pkt_buf);
+                            let _ = tx.try_send(Ok(pkt_buf.clone()));
+                        }
+                    }
+                    Err(err) => {
+                        seq_counter.store(
+                            cap.current_seq(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        let _ = tx.try_send(Err(err.to_string()));
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            seq_counter.store(cap.current_seq(), std::sync::atomic::Ordering::Relaxed);
+            drop(cap);
+        });
+        match init_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(device_name)) => Ok(Self {
+                device_name,
+                stop,
+                rx,
+                handle: Some(handle),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(anyhow::anyhow!(err))
+            }
+            Err(_) => {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                let _ = handle.join();
+                Err(anyhow::anyhow!("timed out initializing WASAPI microphone capture"))
+            }
+        }
+    }
+
+    fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    fn stop_and_join(mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ClientMicWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Saturating accumulator for coalescing high-polling-rate (1000Hz) relative mouse deltas
+/// within one event pump iteration without dropping counts or overflowing `i16`.
+fn accumulate_rel_mouse_delta(acc: &mut Option<(i16, i16)>, dx: i16, dy: i16) {
+    if dx == 0 && dy == 0 {
+        return;
+    }
+    match acc {
+        Some((ax, ay)) => {
+            *ax = ax.saturating_add(dx);
+            *ay = ay.saturating_add(dy);
+        }
+        None => {
+            *acc = Some((dx, dy));
+        }
+    }
+}
+
+/// Resolves `--mic-device` selector (exact endpoint ID or case-insensitive friendly-name substring)
+/// against active WASAPI capture endpoints (`None` = system default microphone).
+fn resolve_mic_input_device_id(selector: &str, devices: &[AudioInputDevice]) -> Option<String> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = devices.iter().find(|d| d.id.eq_ignore_ascii_case(trimmed)) {
+        return Some(exact.id.clone());
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    devices
+        .iter()
+        .find(|d| d.name.to_ascii_lowercase().contains(&needle))
+        .map(|d| d.id.clone())
+}
+
 #[cfg(windows)]
 struct HighResTimerGuard;
 
@@ -540,6 +773,15 @@ impl Drop for HighResTimerGuard {
 // MUST stay on the exact OS thread that created the window across every `.await`!
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    // Anti-lockout path #9: unconditionally release any active ClipCursor on panic!
+    {
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            emergency_release_cursor_clip();
+            prev_hook(info);
+        }));
+    }
+
     #[cfg(windows)]
     let _timer_guard = HighResTimerGuard::acquire();
 
@@ -552,47 +794,37 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
     let requested_codec = match args.codec.to_ascii_lowercase().as_str() {
+        "av1" => VideoCodec::Av1,
         "h264" | "avc" => VideoCodec::H264,
         _ => VideoCodec::Hevc,
     };
-    // Auto-fallback to H.264 if this Windows machine lacks Microsoft HEVC Video Extensions!
-    let codec = if requested_codec == VideoCodec::Hevc
-        && !MfHardwareDecoder::is_codec_supported(VideoCodec::Hevc)
-    {
-        tracing::warn!("Local Windows HEVC Media Foundation decoder unavailable; negotiating H.264 automatically");
-        VideoCodec::H264
-    } else {
-        requested_codec
+    // Auto-fallback codec chain: AV1 (strictly HW/D3D11VA) -> HEVC -> H.264.
+    let codec = match requested_codec {
+        VideoCodec::Av1 => {
+            if MfHardwareDecoder::is_codec_supported(VideoCodec::Av1) {
+                VideoCodec::Av1
+            } else if MfHardwareDecoder::is_codec_supported(VideoCodec::Hevc) {
+                tracing::warn!("Local Windows AV1 hardware decoder unavailable; negotiating HEVC automatically");
+                VideoCodec::Hevc
+            } else {
+                tracing::warn!("Local Windows AV1 & HEVC decoders unavailable; negotiating H.264 automatically");
+                VideoCodec::H264
+            }
+        }
+        VideoCodec::Hevc => {
+            if MfHardwareDecoder::is_codec_supported(VideoCodec::Hevc) {
+                VideoCodec::Hevc
+            } else {
+                tracing::warn!("Local Windows HEVC Media Foundation decoder unavailable; negotiating H.264 automatically");
+                VideoCodec::H264
+            }
+        }
+        VideoCodec::H264 => VideoCodec::H264,
     };
 
-    let mut direct_addrs: Vec<SocketAddr> = Vec::new();
-    if let Some(raw_direct) = args.connect.as_deref() {
-        for item in raw_direct.split(',') {
-            let t = item.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if let Ok(mut iter) = lookup_host(t).await {
-                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
-                    direct_addrs.push(addr);
-                }
-            }
-        }
-    }
-    let mut relay_addrs: Vec<SocketAddr> = Vec::new();
-    for raw in &args.relay {
-        for item in raw.split(',') {
-            let t = item.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if let Ok(mut iter) = lookup_host(t).await {
-                if let Some(addr) = iter.find(|a| a.is_ipv4()) {
-                    relay_addrs.push(addr);
-                }
-            }
-        }
-    }
+    let raw_direct_list: Vec<String> = args.connect.iter().cloned().collect();
+    let mut direct_addrs: Vec<SocketAddr> = resolve_endpoints_dual_stack(&raw_direct_list).await;
+    let relay_addrs: Vec<SocketAddr> = resolve_ipv4_endpoints(&args.relay).await;
     if direct_addrs.is_empty() && relay_addrs.is_empty() {
         direct_addrs.push("127.0.0.1:19850".parse()?);
     }
@@ -600,7 +832,7 @@ async fn main() -> Result<()> {
     let effective_secret = resolve_client_secret(&args.secret);
     let requested_fps = sw_proto::clamp_target_fps(args.fps);
     let t0 = Instant::now();
-    let mut session = connect_client_smart(
+    let mut session = connect_client_smart_with_options(
         &direct_addrs,
         &relay_addrs,
         args.host_id.trim(),
@@ -611,19 +843,31 @@ async fn main() -> Result<()> {
         2160,
         requested_fps,
         args.bitrate_kbps,
+        args.yuv444,
         Duration::from_secs(6),
+        None,
     )
     .await?;
     let handshake_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let neg = session.negotiated.clone();
-    let active_codec_label = neg.preferred_codec.name().to_ascii_uppercase();
+    let mut active_codec = neg.preferred_codec;
+    let mut active_yuv444 = neg.prefer_yuv444;
+    let format_codec_badge = |c: VideoCodec, yuv444: bool| -> String {
+        format!(
+            "{} {}",
+            c.name().to_ascii_uppercase(),
+            if yuv444 { "4:4:4" } else { "4:2:0" }
+        )
+    };
+    let mut active_codec_label = format_codec_badge(active_codec, active_yuv444);
     tracing::info!(
         host = %session.peer_addr(),
         route = session.route_mode().label(),
         handshake_ms = format!("{handshake_ms:.2}"),
         width = neg.max_width,
         height = neg.max_height,
-        codec = neg.preferred_codec.name(),
+        codec = active_codec.name(),
+        yuv444 = active_yuv444,
         fps = neg.target_fps,
         bitrate_kbps = neg.target_bitrate_kbps,
         psk_auth = !effective_secret.is_empty(),
@@ -675,7 +919,7 @@ async fn main() -> Result<()> {
     let mut title_hotkey_hint = format_title_hotkey_hint(&resolved_hotkeys);
 
     let mut startup_hotkey_conflict = false;
-    let mut viewer = if args.bench_seconds == 0 {
+    let (mut viewer, mut yuv444_downgrade_toast_shown) = if args.bench_seconds == 0 {
         // Preserve remote display aspect ratio while fitting cleanly inside 1600x900 initially
         let src_w = f64::from(neg.max_width.max(640));
         let src_h = f64::from(neg.max_height.max(400));
@@ -717,6 +961,8 @@ async fn main() -> Result<()> {
             capture_backend_tag: "DXGI零拷贝".to_string(),
             rx_bitrate_kbps: 0,
             privacy_curtain_active: false,
+            relative_mouse_active: false,
+            mic_active: false,
             file_transfer: None,
         });
         let hk_report = probe_hotkey_conflicts_with_overrides(&hk_overrides);
@@ -738,9 +984,35 @@ async fn main() -> Result<()> {
                 startup_hotkey_conflict = true;
             }
         }
-        Some(win)
+        let mut yuv444_init_toast_shown = false;
+        if !startup_hotkey_conflict {
+            if requested_codec == VideoCodec::Av1 && codec != VideoCodec::Av1 {
+                win.show_hud_toast_for(
+                    &format!(
+                        "ℹ 本机无 AV1 硬解，已自动切换 {}",
+                        codec.name().to_ascii_uppercase()
+                    ),
+                    Duration::from_millis(4000),
+                );
+            } else if codec == VideoCodec::Av1 && active_codec != VideoCodec::Av1 {
+                win.show_hud_toast_for(
+                    &format!(
+                        "ℹ 远端暂不支持 AV1 硬编，已自动使用 {}",
+                        active_codec.name().to_ascii_uppercase()
+                    ),
+                    Duration::from_millis(4000),
+                );
+            } else if args.yuv444 && !active_yuv444 {
+                win.show_hud_toast_for(
+                    "ℹ 当前显卡/驱动不支持 4:4:4，已自动使用 BT.709 4:2:0",
+                    Duration::from_millis(4000),
+                );
+                yuv444_init_toast_shown = true;
+            }
+        }
+        (Some(win), yuv444_init_toast_shown)
     } else {
-        None
+        (None, false)
     };
 
     let headless_dev = if viewer.is_none() {
@@ -748,12 +1020,41 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let mut decoder = MfHardwareDecoder::new(
+    let mut yuv444_fallback_requested = false;
+    let mut force_hud_refresh = false;
+    let mut decoder = match MfHardwareDecoder::new_with_chroma(
         viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
-        neg.preferred_codec,
+        active_codec,
         u32::from(neg.max_width),
         u32::from(neg.max_height),
-    )?;
+        active_yuv444,
+    ) {
+        Ok(d) => d,
+        Err(err) if active_yuv444 => {
+            tracing::warn!(%err, "Initial YUV 4:4:4 decoder init failed; falling back to 4:2:0");
+            active_yuv444 = false;
+            yuv444_fallback_requested = true;
+            active_codec_label = format_codec_badge(active_codec, active_yuv444);
+            force_hud_refresh = true;
+            if !startup_hotkey_conflict && !yuv444_downgrade_toast_shown {
+                yuv444_downgrade_toast_shown = true;
+                if let Some(v) = viewer.as_mut() {
+                    v.show_hud_toast_for(
+                        "ℹ 当前显卡/驱动不支持 4:4:4，已自动使用 BT.709 4:2:0",
+                        Duration::from_millis(4000),
+                    );
+                }
+            }
+            MfHardwareDecoder::new_with_chroma(
+                viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                active_codec,
+                u32::from(neg.max_width),
+                u32::from(neg.max_height),
+                false,
+            )?
+        }
+        Err(err) => return Err(err),
+    };
 
     let mut assembler = FecFrameAssembler::new(32);
     let mut telemetry = ReceiverTelemetry::new();
@@ -834,6 +1135,11 @@ async fn main() -> Result<()> {
             } else {
                 ArsModeRequest::Unchanged as u8
             },
+            chroma_mode: initial_control_reconfig_chroma(
+                args.yuv444,
+                active_yuv444,
+                yuv444_fallback_requested,
+            ) as u8,
             ..ControlReconfig::default()
         };
         let mut init_buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
@@ -872,7 +1178,6 @@ async fn main() -> Result<()> {
     let mut pending_curtain_enable_at: Option<Instant> = None;
     let mut last_transfer_hud_refresh = Instant::now();
     let mut last_transfer_active_hud = false;
-    let mut force_hud_refresh = false;
     let mut awaiting_keyframe = false;
     let mut awaiting_keyframe_since: Option<Instant> = None;
     let mut consecutive_decode_errors: u32 = 0;
@@ -891,6 +1196,17 @@ async fn main() -> Result<()> {
     let mut resolution_cycle_idx: usize = 0;
     let mut pending_res: Option<PendingResolutionChange> = None;
     let mut passthrough_mode = false;
+    let mut relative_mouse_mode = false;
+    // Bidirectional voice: strictly default MUTED (zero mic handle, zero traffic until user opts in!)
+    // Session-level monotonic `mic_seq` persists across mute/unmute toggles so host audio reorder
+    // buffer never sees a reset-to-zero drop storm.
+    let mut mic_enabled = false;
+    let mut mic_worker: Option<ClientMicWorker> = None;
+    let mic_seq = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    // Background mid-session Relay -> Direct seamless upgrade state machine (30s -> 60s -> 120s backoff)
+    let mut upgrade_failures: u32 = 0;
+    let mut last_upgrade_attempt: Option<Instant> = None;
+    let mut upgrade_rx: Option<std::sync::mpsc::Receiver<Option<DirectUpgradeResult>>> = None;
     let mut wake_toast_shown = false;
     let mut host_muted = false;
     let mut window_frames_in_period: u64 = 0;
@@ -951,6 +1267,9 @@ async fn main() -> Result<()> {
                 match hact {
                     HudAction::ToggleFullscreen => {
                         let fs = v.toggle_fullscreen();
+                        if !fs && relative_mouse_mode {
+                            relative_mouse_mode = v.is_relative_mouse_mode();
+                        }
                         if fs {
                             v.show_hud_toast(&format_fullscreen_enter_toast(&resolved_hotkeys));
                         } else {
@@ -1187,6 +1506,51 @@ async fn main() -> Result<()> {
                         }
                         hud_needs_refresh = true;
                     }
+                    HudAction::ToggleRelativeMouse => {
+                        let next_rel = !relative_mouse_mode;
+                        relative_mouse_mode = v.set_relative_mouse_mode(next_rel);
+                        if relative_mouse_mode {
+                            let (msg, dur) = format_relative_mouse_enter_toast(&resolved_hotkeys);
+                            v.show_hud_toast_for(&msg, dur);
+                        } else if next_rel {
+                            v.show_hud_toast("⚠ 无法锁定鼠标光标，已保持普通指针模式");
+                        } else {
+                            v.show_hud_toast("✓ 已退出相对鼠标模式，恢复本地指针");
+                        }
+                        hud_needs_refresh = true;
+                    }
+                    HudAction::ToggleMic => {
+                        if mic_enabled {
+                            if let Some(w) = mic_worker.take() {
+                                w.stop_and_join();
+                            }
+                            mic_enabled = false;
+                            v.show_hud_toast("🔇 已闭麦（麦克风已释放）");
+                        } else {
+                            let mic_dev_id = resolve_mic_input_device_id(
+                                &args.mic_device,
+                                &list_audio_input_devices(),
+                            );
+                            match ClientMicWorker::start(mic_dev_id, mic_seq.clone()) {
+                                Ok(worker) => {
+                                    let dev_name = worker.device_name().to_string();
+                                    mic_worker = Some(worker);
+                                    mic_enabled = true;
+                                    v.show_hud_toast(&format!(
+                                        "🎙 已开麦：{}（静音自动省流）",
+                                        dev_name
+                                    ));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "Failed to open WASAPI microphone for bidirectional voice");
+                                    mic_worker = None;
+                                    mic_enabled = false;
+                                    v.show_hud_toast("⚠ 未检测到可用麦克风或系统麦克风权限被拒绝");
+                                }
+                            }
+                        }
+                        hud_needs_refresh = true;
+                    }
                     HudAction::SendClipboard => {
                         match clipboard_sync.capture_current_payload_now() {
                             Some(ClipboardPayload::Text(cp)) => {
@@ -1273,6 +1637,13 @@ async fn main() -> Result<()> {
                         v.show_hud_toast(remote_action_toast(act));
                     }
                     HudAction::Disconnect => {
+                        if relative_mouse_mode {
+                            let _ = v.set_relative_mouse_mode(false);
+                        }
+                        if let Some(w) = mic_worker.take() {
+                            w.stop_and_join();
+                        }
+                        emergency_release_cursor_clip();
                         if let Some(cancel) = file_sender.cancel_all() {
                             ft_buf.clear();
                             cancel.encode(&mut ft_buf);
@@ -1290,19 +1661,29 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // 2. Drain Win32 events with MouseMoveAbs coalescing (prevents 1000Hz gaming mouse UDP flood!)
+            // 2. Drain Win32 events with MouseMoveAbs coalescing & MouseMoveRel saturating accumulation
+            //    (prevents 1000Hz gaming mouse UDP flood while preserving 100% raw relative motion!)
             let mut latest_mouse_move: Option<InputEvent> = None;
+            let mut pending_rel_move: Option<(i16, i16)> = None;
             for ev in v.pump_events() {
                 match ev {
                     ViewerEvent::Input(inp @ InputEvent::MouseMoveAbs { .. }) => {
                         latest_mouse_move = Some(inp);
                     }
+                    ViewerEvent::Input(InputEvent::MouseMoveRel { dx, dy }) => {
+                        accumulate_rel_mouse_delta(&mut pending_rel_move, dx, dy);
+                    }
                     ViewerEvent::Input(inp) => {
                         if reconnect_rx.is_none() {
-                            // Flush latest cursor position right before any click/wheel/key so clicks hit exact pixel!
+                            // Flush latest cursor position / accumulated relative delta right before any click/wheel/key!
                             if let Some(mv) = latest_mouse_move.take() {
                                 input_buf.clear();
                                 mv.encode(&mut input_buf);
+                                let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
+                            }
+                            if let Some((rx, ry)) = pending_rel_move.take() {
+                                input_buf.clear();
+                                InputEvent::MouseMoveRel { dx: rx, dy: ry }.encode(&mut input_buf);
                                 let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                             }
                             input_buf.clear();
@@ -1310,6 +1691,7 @@ async fn main() -> Result<()> {
                             let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                         } else {
                             latest_mouse_move = None;
+                            pending_rel_move = None;
                         }
                     }
                     ViewerEvent::LiveBitrateKbps(kbps) => {
@@ -1433,8 +1815,31 @@ async fn main() -> Result<()> {
                         }
                         hud_needs_refresh = true;
                     }
+                    ViewerEvent::ToggleRelativeMouse => {
+                        let next_rel = !relative_mouse_mode;
+                        relative_mouse_mode = v.set_relative_mouse_mode(next_rel);
+                        if relative_mouse_mode {
+                            let (msg, dur) = format_relative_mouse_enter_toast(&resolved_hotkeys);
+                            v.show_hud_toast_for(&msg, dur);
+                        } else if next_rel {
+                            v.show_hud_toast("⚠ 无法锁定鼠标光标，已保持普通指针模式");
+                        } else {
+                            v.show_hud_toast("✓ 已退出相对鼠标模式，恢复本地指针");
+                        }
+                        hud_needs_refresh = true;
+                    }
+                    ViewerEvent::RelativeMouseReleasedByOs => {
+                        if relative_mouse_mode {
+                            relative_mouse_mode = false;
+                            v.show_hud_toast("✓ 窗口失焦，已自动退出相对鼠标模式");
+                            hud_needs_refresh = true;
+                        }
+                    }
                     ViewerEvent::ToggleFullscreen => {
                         let fs = v.toggle_fullscreen();
+                        if !fs && relative_mouse_mode {
+                            relative_mouse_mode = v.is_relative_mouse_mode();
+                        }
                         if fs {
                             v.show_hud_toast(&format_fullscreen_enter_toast(&resolved_hotkeys));
                         } else {
@@ -1482,6 +1887,13 @@ async fn main() -> Result<()> {
                         dropped_files_batch.extend(paths);
                     }
                     ViewerEvent::Closed => {
+                        if relative_mouse_mode {
+                            let _ = v.set_relative_mouse_mode(false);
+                        }
+                        if let Some(w) = mic_worker.take() {
+                            w.stop_and_join();
+                        }
+                        emergency_release_cursor_clip();
                         if let Some(cancel) = file_sender.cancel_all() {
                             ft_buf.clear();
                             cancel.encode(&mut ft_buf);
@@ -1501,6 +1913,11 @@ async fn main() -> Result<()> {
                 if let Some(mv) = latest_mouse_move.take() {
                     input_buf.clear();
                     mv.encode(&mut input_buf);
+                    let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
+                }
+                if let Some((rx, ry)) = pending_rel_move.take() {
+                    input_buf.clear();
+                    InputEvent::MouseMoveRel { dx: rx, dy: ry }.encode(&mut input_buf);
                     let _ = session.send_packet(PacketKind::InputEvent, 0, &input_buf).await;
                 }
             }
@@ -1537,8 +1954,13 @@ async fn main() -> Result<()> {
                     let scale_tag = format_title_scale_tag(scale_reason, scale_pct);
                     let fps_now = (window_frames_in_period as f64)
                         / last_title_update.elapsed().as_secs_f64().max(0.1);
+                    let rel_prefix = if relative_mouse_mode {
+                        format_relative_mouse_title_prefix(&resolved_hotkeys)
+                    } else {
+                        String::new()
+                    };
                     v.set_title(&format!(
-                        "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
+                        "{rel_prefix}SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
                         route_cn,
                         stream_w,
                         stream_h,
@@ -1608,11 +2030,54 @@ async fn main() -> Result<()> {
                     ),
                     rx_bitrate_kbps: current_rx_kbps,
                     privacy_curtain_active,
+                    relative_mouse_active: relative_mouse_mode,
+                    mic_active: mic_enabled,
                     file_transfer: build_hud_transfer_progress(&file_sender, &file_receiver),
                 });
             }
             if v.is_closed() {
+                if relative_mouse_mode {
+                    let _ = v.set_relative_mouse_mode(false);
+                }
                 break;
+            }
+        }
+        // Bidirectional client microphone worker drain (non-blocking bounded sync_channel(8), zero loop jitter)
+        if args.bench_seconds == 0 && mic_enabled {
+            let mut mic_failed = false;
+            if let Some(worker) = mic_worker.as_ref() {
+                loop {
+                    match worker.rx.try_recv() {
+                        Ok(Ok(pkt_bytes)) => {
+                            if reconnect_rx.is_none() {
+                                let _ = session
+                                    .send_packet(PacketKind::MicAudioFrame, 0, &pkt_bytes)
+                                    .await;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(%err, "Client WASAPI microphone capture error; muting safely");
+                            mic_failed = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            tracing::warn!("Client WASAPI microphone worker disconnected; muting safely");
+                            mic_failed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if mic_failed {
+                if let Some(w) = mic_worker.take() {
+                    w.stop_and_join();
+                }
+                mic_enabled = false;
+                force_hud_refresh = true;
+                if let Some(v) = viewer.as_mut() {
+                    v.show_hud_toast("⚠ 麦克风设备已断开，已自动闭麦");
+                }
             }
         }
         // Pending resolution feedback timeout & delayed unchanged-DisplayList evaluation
@@ -1738,23 +2203,58 @@ async fn main() -> Result<()> {
                             sw_transport::RouteMode::PublicRelay => "公网中继",
                         };
                         let new_neg = session.negotiated.clone();
+                        let codec_or_chroma_changed = new_neg.preferred_codec != active_codec
+                            || new_neg.prefer_yuv444 != decoder.prefer_yuv444();
+                        active_codec = new_neg.preferred_codec;
+                        active_yuv444 = new_neg.prefer_yuv444;
+                        let mut reconnect_yuv444_fallback = false;
+                        upgrade_rx = None;
+                        upgrade_failures = 0;
+                        last_upgrade_attempt = None;
                         if new_neg.max_width >= 64
                             && new_neg.max_height >= 64
-                            && (new_neg.max_width != stream_w || new_neg.max_height != stream_h)
+                            && (new_neg.max_width != stream_w
+                                || new_neg.max_height != stream_h
+                                || codec_or_chroma_changed)
                         {
-                            if let Ok(rebuilt) = MfHardwareDecoder::new(
+                            match MfHardwareDecoder::new_with_chroma(
                                 viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
-                                new_neg.preferred_codec,
+                                active_codec,
                                 u32::from(new_neg.max_width),
                                 u32::from(new_neg.max_height),
+                                active_yuv444,
                             ) {
-                                decoder = rebuilt;
-                                stream_w = new_neg.max_width;
-                                stream_h = new_neg.max_height;
+                                Ok(rebuilt) => {
+                                    decoder = rebuilt;
+                                    stream_w = new_neg.max_width;
+                                    stream_h = new_neg.max_height;
+                                }
+                                Err(err) if active_yuv444 => {
+                                    tracing::warn!(%err, "Reconnect YUV 4:4:4 decoder init failed; falling back to 4:2:0");
+                                    active_yuv444 = false;
+                                    yuv444_fallback_requested = true;
+                                    reconnect_yuv444_fallback = true;
+                                    if let Ok(rebuilt) = MfHardwareDecoder::new_with_chroma(
+                                        viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                        active_codec,
+                                        u32::from(new_neg.max_width),
+                                        u32::from(new_neg.max_height),
+                                        false,
+                                    ) {
+                                        decoder = rebuilt;
+                                        stream_w = new_neg.max_width;
+                                        stream_h = new_neg.max_height;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "Reconnect decoder rebuild failed; flushing existing decoder");
+                                    decoder.flush();
+                                }
                             }
                         } else {
                             decoder.flush();
                         }
+                        active_codec_label = format_codec_badge(active_codec, active_yuv444);
                         assembler = FecFrameAssembler::new(32);
                         telemetry = ReceiverTelemetry::new();
                         let clamped_rtt_us = session.initial_rtt_us().clamp(4_000, 1_500_000);
@@ -1781,6 +2281,11 @@ async fn main() -> Result<()> {
                                 ArsModeRequest::ClarityLockNative as u8
                             } else {
                                 ArsModeRequest::Unchanged as u8
+                            },
+                            chroma_mode: if reconnect_yuv444_fallback {
+                                ChromaModeRequest::Yuv420 as u8
+                            } else {
+                                ChromaModeRequest::Unchanged as u8
                             },
                             ..ControlReconfig::default()
                         };
@@ -1894,6 +2399,8 @@ async fn main() -> Result<()> {
                 let demoted_relay = last_failed_relay;
                 let fps_arg = requested_fps;
                 let br_arg = active_bitrate_kbps;
+                let want_yuv444 = (args.yuv444 || active_yuv444) && !yuv444_fallback_requested;
+                upgrade_rx = None;
                 std::thread::spawn(move || {
                     let res = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
@@ -1901,8 +2408,9 @@ async fn main() -> Result<()> {
                         .map_err(anyhow::Error::from)
                         .and_then(|rt| {
                             rt.block_on(async move {
-                                // Re-resolve DDNS hostnames dynamically on reconnect (falling back to cached IPs).
-                                let fresh_direct = resolve_ipv4_endpoints(&raw_direct).await;
+                                // Re-resolve DDNS dual-stack (IPv6+IPv4) hostnames dynamically on reconnect;
+                                // sw-relay endpoints remain strictly IPv4-only to avoid polluting 0.0.0.0:0.
+                                let fresh_direct = resolve_endpoints_dual_stack(&raw_direct).await;
                                 let fresh_relays = resolve_ipv4_endpoints(&raw_relays).await;
                                 let d_addrs = if fresh_direct.is_empty() {
                                     d_addrs_fallback
@@ -1914,7 +2422,7 @@ async fn main() -> Result<()> {
                                 } else {
                                     fresh_relays
                                 };
-                                connect_client_smart_with_relay_hint(
+                                connect_client_smart_with_options(
                                     &d_addrs,
                                     &r_addrs,
                                     &hid,
@@ -1925,6 +2433,7 @@ async fn main() -> Result<()> {
                                     2160,
                                     fps_arg,
                                     br_arg,
+                                    want_yuv444,
                                     Duration::from_millis(4000),
                                     demoted_relay,
                                 )
@@ -1934,6 +2443,197 @@ async fn main() -> Result<()> {
                     let _ = rtx.send(res);
                 });
                 reconnect_rx = Some(rrx);
+            }
+
+            // Mid-session background Relay -> Direct seamless upgrade:
+            //   1. Never preempts blindly: Stage 1 sends 29B stateless PSK-HMAC SW5U probes first!
+            //   2. Only dials & preempts host when Stage 1 direct RTT clearly beats current relay RTT.
+            //   3. Exponential backoff 30s -> 60s -> 120s on probe/connect failure; zero side effect on live relay stream!
+            if let Some(urx) = upgrade_rx.as_ref() {
+                match urx.try_recv() {
+                    Ok(Some(upgraded)) => {
+                        upgrade_rx = None;
+                        upgrade_failures = 0;
+                        last_upgrade_attempt = Some(Instant::now());
+                        let old_route = route_cn;
+                        session = upgraded.session;
+                        route_cn = match session.route_mode() {
+                            RouteMode::DirectLan => "局域网直连",
+                            RouteMode::PublicP2P => "公网P2P",
+                            RouteMode::PublicRelay => "公网中继",
+                        };
+                        let new_neg = session.negotiated.clone();
+                        let codec_or_chroma_changed = new_neg.preferred_codec != active_codec
+                            || new_neg.prefer_yuv444 != decoder.prefer_yuv444();
+                        active_codec = new_neg.preferred_codec;
+                        active_yuv444 = new_neg.prefer_yuv444;
+                        let mut upgrade_yuv444_fallback = false;
+                        if new_neg.max_width >= 64
+                            && new_neg.max_height >= 64
+                            && (new_neg.max_width != stream_w
+                                || new_neg.max_height != stream_h
+                                || codec_or_chroma_changed)
+                        {
+                            match MfHardwareDecoder::new_with_chroma(
+                                viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                active_codec,
+                                u32::from(new_neg.max_width),
+                                u32::from(new_neg.max_height),
+                                active_yuv444,
+                            ) {
+                                Ok(rebuilt) => {
+                                    decoder = rebuilt;
+                                    stream_w = new_neg.max_width;
+                                    stream_h = new_neg.max_height;
+                                }
+                                Err(err) if active_yuv444 => {
+                                    tracing::warn!(%err, "Direct-upgrade YUV 4:4:4 decoder init failed; falling back to 4:2:0");
+                                    active_yuv444 = false;
+                                    yuv444_fallback_requested = true;
+                                    upgrade_yuv444_fallback = true;
+                                    if let Ok(rebuilt) = MfHardwareDecoder::new_with_chroma(
+                                        viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
+                                        active_codec,
+                                        u32::from(new_neg.max_width),
+                                        u32::from(new_neg.max_height),
+                                        false,
+                                    ) {
+                                        decoder = rebuilt;
+                                        stream_w = new_neg.max_width;
+                                        stream_h = new_neg.max_height;
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "Direct-upgrade decoder rebuild failed; flushing existing decoder");
+                                    decoder.flush();
+                                }
+                            }
+                        } else {
+                            decoder.flush();
+                        }
+                        active_codec_label = format_codec_badge(active_codec, active_yuv444);
+                        assembler = FecFrameAssembler::new(32);
+                        let clamped_rtt_us = session.initial_rtt_us().clamp(2_000, 1_500_000);
+                        telemetry.seed_rtt_us(clamped_rtt_us);
+                        assembler.set_rtt_ms((clamped_rtt_us / 1000).max(2));
+                        awaiting_keyframe = false;
+                        awaiting_keyframe_since = None;
+                        consecutive_decode_errors = 0;
+                        last_rx_packet_at = Instant::now();
+                        last_video_frame_at = Instant::now();
+                        force_hud_refresh = true;
+                        let rc = ControlReconfig {
+                            force_keyframe: true,
+                            request_cursor_shape: true,
+                            ars_mode: if session_clarity_lock {
+                                ArsModeRequest::ClarityLockNative as u8
+                            } else {
+                                ArsModeRequest::Unchanged as u8
+                            },
+                            chroma_mode: if upgrade_yuv444_fallback {
+                                ChromaModeRequest::Yuv420 as u8
+                            } else if active_yuv444 {
+                                ChromaModeRequest::Yuv444 as u8
+                            } else {
+                                ChromaModeRequest::Unchanged as u8
+                            },
+                            ..ControlReconfig::default()
+                        };
+                        let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                        rc.encode(&mut buf);
+                        let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        let upg_fb = telemetry.build_report(acked_frame_id, false);
+                        fb_buf.clear();
+                        upg_fb.encode(&mut fb_buf);
+                        let _ = session.send_packet(PacketKind::FeedbackReport, 0, &fb_buf).await;
+                        let _ = session
+                            .send_packet(PacketKind::Ping, 0, &now_us().to_le_bytes())
+                            .await;
+                        let display_rtt_ms = upgraded.direct_rtt_ms.max(1);
+                        tracing::info!(
+                            from = old_route,
+                            to = route_cn,
+                            peer = %session.peer_addr(),
+                            rtt_ms = display_rtt_ms,
+                            "Background mid-session Relay -> Direct upgrade committed seamlessly"
+                        );
+                        if let Some(v) = viewer.as_mut() {
+                            v.show_hud_toast(&format!(
+                                "⚡ 已后台无感升级至直连（RTT {}ms）",
+                                display_rtt_ms
+                            ));
+                        }
+                    }
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        upgrade_rx = None;
+                        upgrade_failures = upgrade_failures.saturating_add(1);
+                        last_upgrade_attempt = Some(Instant::now());
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if !args.force_relay
+                && !args.no_direct_upgrade
+                && session.route_mode() == RouteMode::PublicRelay
+                && reconnect_rx.is_none()
+                && upgrade_rx.is_none()
+                && (!direct_addrs.is_empty()
+                    || args.connect.is_some()
+                    || !args.host_id.trim().is_empty())
+                && decoded_frames >= 30
+                && !file_sender.is_active_or_queued()
+                && !file_receiver.is_active()
+                && session_started_at.elapsed() >= Duration::from_secs(30)
+                && last_upgrade_attempt
+                    .is_none_or(|t| t.elapsed() >= direct_upgrade_backoff(upgrade_failures))
+            {
+                last_upgrade_attempt = Some(Instant::now());
+                let (utx, urx) = std::sync::mpsc::channel();
+                let raw_direct: Vec<String> = args.connect.iter().cloned().collect();
+                let d_addrs_fallback = direct_addrs.clone();
+                let hid = args.host_id.trim().to_string();
+                let sec = effective_secret.trim().to_string();
+                let relay_rtt_ms = if telemetry.last_rtt_us > 0 {
+                    telemetry.last_rtt_us / 1000
+                } else {
+                    session.initial_rtt_us() / 1000
+                };
+                let fps_arg = requested_fps;
+                let br_arg = active_bitrate_kbps;
+                let want_yuv444 = (args.yuv444 || active_yuv444) && !yuv444_fallback_requested;
+                std::thread::spawn(move || {
+                    let upgraded = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .ok()
+                        .and_then(|rt| {
+                            rt.block_on(async move {
+                                let fresh_direct = resolve_endpoints_dual_stack(&raw_direct).await;
+                                let candidates = if fresh_direct.is_empty() {
+                                    d_addrs_fallback
+                                } else {
+                                    fresh_direct
+                                };
+                                probe_direct_upgrade_session(
+                                    &candidates,
+                                    &hid,
+                                    &sec,
+                                    relay_rtt_ms,
+                                    codec,
+                                    3840,
+                                    2160,
+                                    fps_arg,
+                                    br_arg,
+                                    want_yuv444,
+                                )
+                                .await
+                                .ok()
+                                .flatten()
+                            })
+                        });
+                    let _ = utx.send(upgraded);
+                });
+                upgrade_rx = Some(urx);
             }
         }
 
@@ -2040,8 +2740,13 @@ async fn main() -> Result<()> {
                     (StreamScaleReason::None, 100)
                 };
                 let scale_tag = format_title_scale_tag(scale_reason, scale_pct);
+                let rel_prefix = if relative_mouse_mode {
+                    format_relative_mouse_title_prefix(&resolved_hotkeys)
+                } else {
+                    String::new()
+                };
                 v.set_title(&format!(
-                    "SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
+                    "{rel_prefix}SilkWarp v5 | {} {}x{}{} | {:.0} FPS | {:.1} Mbps | RTT {:.0}ms | {}",
                     route_cn,
                     stream_w,
                     stream_h,
@@ -2076,6 +2781,8 @@ async fn main() -> Result<()> {
                     ),
                     rx_bitrate_kbps: current_rx_kbps,
                     privacy_curtain_active,
+                    relative_mouse_active: relative_mouse_mode,
+                    mic_active: mic_enabled,
                     file_transfer: build_hud_transfer_progress(&file_sender, &file_receiver),
                 });
             }
@@ -2209,6 +2916,8 @@ async fn main() -> Result<()> {
                                             ),
                                             rx_bitrate_kbps: current_rx_kbps,
                                             privacy_curtain_active,
+                                            relative_mouse_active: relative_mouse_mode,
+                                            mic_active: mic_enabled,
                                             file_transfer: build_hud_transfer_progress(
                                                 &file_sender,
                                                 &file_receiver,
@@ -2454,6 +3163,21 @@ async fn main() -> Result<()> {
                 }
             }
             let is_kf = (frame.frame_flags & frame_flags::KEYFRAME) != 0;
+            let frame_is_yuv444 = (frame.frame_flags & frame_flags::YUV444) != 0;
+            if frame_is_yuv444 != active_yuv444 {
+                active_yuv444 = frame_is_yuv444;
+                active_codec_label = format_codec_badge(active_codec, active_yuv444);
+                force_hud_refresh = true;
+            }
+            if args.yuv444 && !frame_is_yuv444 && !yuv444_downgrade_toast_shown {
+                yuv444_downgrade_toast_shown = true;
+                if let Some(v) = viewer.as_mut() {
+                    v.show_hud_toast_for(
+                        "ℹ 当前显卡/驱动不支持 4:4:4，已自动使用 BT.709 4:2:0",
+                        Duration::from_millis(4000),
+                    );
+                }
+            }
             if (frame.frame_flags & frame_flags::CURSOR_SEPARATED) != 0 {
                 cursor_separated_frames += 1;
             }
@@ -2467,32 +3191,50 @@ async fn main() -> Result<()> {
                     continue;
                 }
             }
-            // Live mid-session resolution switch (e.g. remote host toggled virtual screen or ARS dynamic scale):
+            // Live mid-session resolution, chroma subsampling (4:4:4 <-> 4:2:0), or codec switch:
             // Wait for an IDR keyframe before rebuilding the hardware decoder so we never feed
-            // a P-frame of the new resolution into a freshly reset MFT!
-            if frame.width >= 64
-                && frame.height >= 64
-                && (frame.width != stream_w || frame.height != stream_h)
-            {
+            // a P-frame of the new format into a freshly reset MFT!
+            // CRITICAL: compare `frame_is_yuv444` against `decoder.prefer_yuv444()` (target config),
+            // NOT `decoder.is_yuv444()` (negotiated output), so a 4:4:4 host streaming to an NV12-fallback
+            // client never enters a keyframe rebuild / P-frame drop infinite loop and allows
+            // `consecutive_decode_errors >= 2` to cleanly request `ChromaModeRequest::Yuv420`.
+            let rebuild_plan = plan_decoder_rebuild(
+                frame.codec,
+                active_codec,
+                frame_is_yuv444,
+                decoder.prefer_yuv444(),
+                frame.width,
+                frame.height,
+                stream_w,
+                stream_h,
+            );
+            if rebuild_plan.needs_rebuild() {
                 if !is_kf {
                     awaiting_keyframe = true;
                     awaiting_keyframe_since.get_or_insert_with(Instant::now);
                     pending_pli = true;
                     continue;
                 }
+                let target_w = if frame.width >= 64 { frame.width } else { stream_w };
+                let target_h = if frame.height >= 64 { frame.height } else { stream_h };
+                let target_codec = frame.codec;
                 tracing::info!(
                     old_w = stream_w,
                     old_h = stream_h,
-                    new_w = frame.width,
-                    new_h = frame.height,
+                    new_w = target_w,
+                    new_h = target_h,
+                    old_codec = active_codec.name(),
+                    new_codec = target_codec.name(),
                     native_w,
-                    "Remote host resolution changed mid-session; rebuilding hardware decoder on keyframe"
+                    yuv444 = frame_is_yuv444,
+                    "Remote host resolution/chroma/codec changed mid-session; rebuilding hardware decoder on keyframe"
                 );
-                match MfHardwareDecoder::new(
+                match MfHardwareDecoder::new_with_chroma(
                     viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
-                    neg.preferred_codec,
-                    u32::from(frame.width),
-                    u32::from(frame.height),
+                    target_codec,
+                    u32::from(target_w),
+                    u32::from(target_h),
+                    frame_is_yuv444,
                 ) {
                     Ok(rebuilt) => {
                         let gdi_display =
@@ -2505,8 +3247,13 @@ async fn main() -> Result<()> {
                             gdi_display,
                         );
                         decoder = rebuilt;
-                        stream_w = frame.width;
-                        stream_h = frame.height;
+                        stream_w = target_w;
+                        stream_h = target_h;
+                        if rebuild_plan.codec_changed {
+                            active_codec = target_codec;
+                            active_codec_label = format_codec_badge(active_codec, active_yuv444);
+                            force_hud_refresh = true;
+                        }
                         consecutive_decode_errors = 0;
                         let (new_reason, new_pct) = classify_stream_scale(
                             last_frame_flags,
@@ -2519,33 +3266,36 @@ async fn main() -> Result<()> {
                             let gpu_fallback_res = pending_res.as_ref().is_some_and(|p| {
                                 !p.is_restore && (stream_w != native_w || stream_h != native_h)
                             });
-                            if gpu_fallback_res {
+                            if rebuild_plan.res_changed && gpu_fallback_res {
                                 pending_res = None;
                                 remote_res_modified = true;
                                 v.show_hud_toast(&format!(
                                     "⚠ 远端不支持系统切换，已自动启用 GPU 缩放 {stream_w}×{stream_h}"
                                 ));
-                            } else if new_reason == StreamScaleReason::NetworkArs
+                            } else if rebuild_plan.res_changed
+                                && new_reason == StreamScaleReason::NetworkArs
                                 && new_pct < 100
                                 && !remote_res_modified
                             {
                                 v.show_hud_toast(&format!(
                                     "⚡ 弱网自适应流畅模式：{stream_w}×{stream_h}（{new_pct}%）"
                                 ));
-                            } else if new_reason == StreamScaleReason::GdiFallback
+                            } else if rebuild_plan.res_changed
+                                && new_reason == StreamScaleReason::GdiFallback
                                 && !remote_res_modified
                             {
                                 v.show_hud_toast(&format!(
                                     "ℹ 远端切换至兼容采集模式：{stream_w}×{stream_h}"
                                 ));
-                            } else if prev_reason == StreamScaleReason::NetworkArs
+                            } else if rebuild_plan.res_changed
+                                && prev_reason == StreamScaleReason::NetworkArs
                                 && prev_pct < 100
                                 && !remote_res_modified
                             {
                                 v.show_hud_toast(&format!(
                                     "✓ 网络恢复，已切回原生 {stream_w}×{stream_h}"
                                 ));
-                            } else if pending_res.is_none() {
+                            } else if rebuild_plan.res_changed && pending_res.is_none() {
                                 v.show_hud_toast(&format!("✓ 远程画面已自适应 {stream_w}×{stream_h}"));
                             }
                             let rtt_ms = telemetry.last_rtt_us as f64 / 1000.0;
@@ -2575,6 +3325,8 @@ async fn main() -> Result<()> {
                                 ),
                                 rx_bitrate_kbps: current_rx_kbps,
                                 privacy_curtain_active,
+                                relative_mouse_active: relative_mouse_mode,
+                                mic_active: mic_enabled,
                                 file_transfer: build_hud_transfer_progress(
                                     &file_sender,
                                     &file_receiver,
@@ -2587,10 +3339,30 @@ async fn main() -> Result<()> {
                             %err,
                             old_w = stream_w,
                             old_h = stream_h,
-                            new_w = frame.width,
-                            new_h = frame.height,
-                            "Failed to rebuild hardware decoder on mid-session resolution switch; requesting recovery keyframe"
+                            new_w = target_w,
+                            new_h = target_h,
+                            old_codec = active_codec.name(),
+                            new_codec = target_codec.name(),
+                            yuv444 = frame_is_yuv444,
+                            "Failed to rebuild hardware decoder on mid-session switch; requesting recovery keyframe"
                         );
+                        if frame_is_yuv444 && !yuv444_fallback_requested {
+                            yuv444_fallback_requested = true;
+                            active_yuv444 = false;
+                            active_codec_label = format_codec_badge(active_codec, active_yuv444);
+                            force_hud_refresh = true;
+                            let rc = ControlReconfig {
+                                force_keyframe: true,
+                                chroma_mode: ChromaModeRequest::Yuv420 as u8,
+                                ..ControlReconfig::default()
+                            };
+                            let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                            rc.encode(&mut buf);
+                            let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                            if let Some(v) = viewer.as_mut() {
+                                v.show_hud_toast("⚠ 本机解码不支持 YUV 4:4:4，已自动降级为 4:2:0");
+                            }
+                        }
                         pending_pli = true;
                         awaiting_keyframe = true;
                         awaiting_keyframe_since.get_or_insert_with(Instant::now);
@@ -2621,12 +3393,32 @@ async fn main() -> Result<()> {
                         if e2e < 2_000_000 {
                             total_e2e_us += e2e;
                         }
-                        // If a burst delivered multiple frames at once, decode all (keeping HEVC references intact)
+                        // If a burst delivered multiple frames at once, decode all (keeping references intact)
                         // and present the freshest frame immediately so we never display stale queued frames!
                         if is_latest_in_burst || batch_len <= 2 {
                             if let Some(v) = viewer.as_mut() {
                                 if let Err(err) = v.present_nv12(&nv12) {
-                                    tracing::warn!(%err, width = nv12.width, height = nv12.height, "present_nv12 frame error");
+                                    tracing::warn!(%err, width = nv12.width, height = nv12.height, chroma = ?nv12.chroma, "present_nv12 frame error");
+                                    if frame_is_yuv444 && !yuv444_fallback_requested {
+                                        yuv444_fallback_requested = true;
+                                        active_yuv444 = false;
+                                        active_codec_label =
+                                            format_codec_badge(active_codec, active_yuv444);
+                                        force_hud_refresh = true;
+                                        let rc = ControlReconfig {
+                                            force_keyframe: true,
+                                            chroma_mode: ChromaModeRequest::Yuv420 as u8,
+                                            ..ControlReconfig::default()
+                                        };
+                                        let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                                        rc.encode(&mut buf);
+                                        let _ = session
+                                            .send_packet(PacketKind::ControlReconfig, 0, &buf)
+                                            .await;
+                                        v.show_hud_toast(
+                                            "⚠ 本机显卡呈现不支持 YUV 4:4:4，已自动降级为 4:2:0",
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -2635,14 +3427,36 @@ async fn main() -> Result<()> {
                 Err(err) => {
                     consecutive_decode_errors = consecutive_decode_errors.saturating_add(1);
                     tracing::warn!(%err, frame_id = frame.frame_id, bytes = frame.bytes.len(), is_kf, consecutive_decode_errors, "decoder.decode error");
+                    if frame_is_yuv444
+                        && consecutive_decode_errors >= 2
+                        && !yuv444_fallback_requested
+                    {
+                        yuv444_fallback_requested = true;
+                        active_yuv444 = false;
+                        active_codec_label = format_codec_badge(active_codec, active_yuv444);
+                        force_hud_refresh = true;
+                        let rc = ControlReconfig {
+                            force_keyframe: true,
+                            chroma_mode: ChromaModeRequest::Yuv420 as u8,
+                            ..ControlReconfig::default()
+                        };
+                        let mut buf = Vec::with_capacity(ControlReconfig::ENCODED_LEN);
+                        rc.encode(&mut buf);
+                        let _ = session.send_packet(PacketKind::ControlReconfig, 0, &buf).await;
+                        if let Some(v) = viewer.as_mut() {
+                            v.show_hud_toast("⚠ 本机解码 YUV 4:4:4 异常，已自动降级为 4:2:0");
+                        }
+                    }
                     if consecutive_decode_errors >= 2 {
                         pending_pli = true;
                         if consecutive_decode_errors >= 3 {
-                            match MfHardwareDecoder::new(
+                            let rebuild_yuv444 = active_yuv444 && !yuv444_fallback_requested;
+                            match MfHardwareDecoder::new_with_chroma(
                                 viewer.as_ref().map(|v| v.device()).or(headless_dev.as_ref()),
-                                neg.preferred_codec,
+                                active_codec,
                                 u32::from(stream_w),
                                 u32::from(stream_h),
+                                rebuild_yuv444,
                             ) {
                                 Ok(rebuilt) => {
                                     decoder = rebuilt;
@@ -2663,6 +3477,15 @@ async fn main() -> Result<()> {
             }
         }
     }
+
+    // Anti-lockout & resource cleanup: unconditionally release cursor clip & drop mic handle on exit!
+    if let Some(v) = viewer.as_mut() {
+        let _ = v.set_relative_mouse_mode(false);
+    }
+    if let Some(w) = mic_worker.take() {
+        w.stop_and_join();
+    }
+    emergency_release_cursor_clip();
 
     // Cancel any in-flight file transfer before disconnecting so both sides clean `.swpart`/`.swzip.tmp` immediately.
     if let Some(cancel) = file_sender.cancel_all() {
@@ -2694,7 +3517,8 @@ async fn main() -> Result<()> {
         println!("=== SILKWARP V5 NATIVE LOOPBACK BENCHMARK ===");
         println!("HANDSHAKE_MS={handshake_ms:.2}");
         println!("RESOLUTION={}x{}", neg.max_width, neg.max_height);
-        println!("CODEC={}", neg.preferred_codec.name());
+        println!("CODEC={}", active_codec.name());
+        println!("YUV444={active_yuv444}");
         println!("DISPLAYS_DETECTED={display_count}");
         println!("DECODED_FRAMES={decoded_frames}");
         println!("AUDIO_FRAMES_RX={audio_frames_rx}");
@@ -3016,5 +3840,134 @@ mod tests {
             "⚡ 已开启全键透传（热键已禁用，请点击顶部悬浮工具条退出）"
         );
         assert_eq!(pt_dis_dur, Duration::from_millis(4000));
+    }
+
+    #[test]
+    fn relative_mouse_toast_and_delta_coalescing_helpers() {
+        // 1. Default Ctrl+Alt+G relative mouse toast
+        let defaults = ResolvedHotkeys::defaults();
+        let (msg_def, dur_def) = format_relative_mouse_enter_toast(&defaults);
+        assert!(msg_def.contains("Ctrl+Alt+G"), "got {msg_def}");
+        assert_eq!(dur_def, Duration::from_millis(2600));
+
+        // 2. Disabled relative mouse hotkey falls back to Alt+Tab / focus-loss reminder
+        let mut dis_ov = HotkeyOverrides::default();
+        dis_ov
+            .overrides
+            .insert("toggle_relative_mouse".to_string(), String::new());
+        let (msg_dis, dur_dis) =
+            format_relative_mouse_enter_toast(&ResolvedHotkeys::from_overrides(&dis_ov));
+        assert!(msg_dis.contains("Alt+Tab"), "got {msg_dis}");
+        assert_eq!(dur_dis, Duration::from_millis(4000));
+
+        // 3. Relative mouse delta coalescing sums counts with saturating bounds
+        let mut acc: Option<(i16, i16)> = None;
+        accumulate_rel_mouse_delta(&mut acc, 0, 0);
+        assert_eq!(acc, None);
+        accumulate_rel_mouse_delta(&mut acc, 10, -5);
+        accumulate_rel_mouse_delta(&mut acc, 15, -3);
+        assert_eq!(acc, Some((25, -8)));
+        accumulate_rel_mouse_delta(&mut acc, i16::MAX, i16::MIN);
+        assert_eq!(acc, Some((i16::MAX, i16::MIN)));
+
+        // 4. Client mic input device resolution (exact ID, case-insensitive name substring, empty)
+        let inputs = vec![
+            AudioInputDevice {
+                id: "{0.0.1.00000000}.{aaaa}".to_string(),
+                name: "Microphone (USB Audio Device)".to_string(),
+                is_default: true,
+            },
+            AudioInputDevice {
+                id: "{0.0.1.00000000}.{bbbb}".to_string(),
+                name: "Headset Mic (Bluetooth Hands-Free)".to_string(),
+                is_default: false,
+            },
+        ];
+        assert_eq!(resolve_mic_input_device_id("", &inputs), None);
+        assert_eq!(
+            resolve_mic_input_device_id("bluetooth", &inputs),
+            Some("{0.0.1.00000000}.{bbbb}".to_string())
+        );
+        assert_eq!(
+            resolve_mic_input_device_id("{0.0.1.00000000}.{AAAA}", &inputs),
+            Some("{0.0.1.00000000}.{aaaa}".to_string())
+        );
+    }
+
+    #[test]
+    fn decoder_rebuild_plan_avoids_yuv444_nv12_fallback_loop_and_switches_on_codec_change() {
+        // 1. 4:4:4 host streaming to a client whose MFT fell back to NV12 output:
+        //    `decoder.prefer_yuv444() == true` (even though `decoder.is_yuv444() == false`).
+        //    Comparing against `prefer_yuv444()` MUST produce ZERO rebuild triggers on both IDRs
+        //    and P-frames so `consecutive_decode_errors >= 2` can trigger `ChromaModeRequest::Yuv420`!
+        let p_no_loop = plan_decoder_rebuild(
+            VideoCodec::Hevc,
+            VideoCodec::Hevc,
+            true,  // frame_is_yuv444 from 4:4:4 host
+            true,  // decoder.prefer_yuv444()
+            2560,
+            1440,
+            2560,
+            1440,
+        );
+        assert!(!p_no_loop.chroma_changed);
+        assert!(!p_no_loop.codec_changed);
+        assert!(!p_no_loop.res_changed);
+        assert!(!p_no_loop.needs_rebuild());
+
+        // 2. Once host receives ControlReconfig::Yuv420 and emits a 4:2:0 IDR,
+        //    `frame_is_yuv444 (false) != decoder_prefer_yuv444 (true)` triggers clean rebuild to 4:2:0.
+        let p_downgrade = plan_decoder_rebuild(
+            VideoCodec::Hevc,
+            VideoCodec::Hevc,
+            false,
+            true,
+            2560,
+            1440,
+            2560,
+            1440,
+        );
+        assert!(p_downgrade.chroma_changed);
+        assert!(!p_downgrade.codec_changed);
+        assert!(p_downgrade.needs_rebuild());
+
+        // 3. Runtime `frame.codec` change (e.g. host negotiated AV1, fell back to HEVC or H.264)
+        //    MUST trigger decoder switch even when resolution and chroma are unchanged!
+        let p_codec_switch = plan_decoder_rebuild(
+            VideoCodec::Hevc,
+            VideoCodec::Av1,
+            false,
+            false,
+            2560,
+            1440,
+            2560,
+            1440,
+        );
+        assert!(p_codec_switch.codec_changed);
+        assert!(!p_codec_switch.chroma_changed);
+        assert!(!p_codec_switch.res_changed);
+        assert!(p_codec_switch.needs_rebuild());
+
+        // 4. Initial ControlReconfig chroma mode:
+        //    - When initial 4:4:4 decoder init returned Err and fell back to 4:2:0,
+        //      MUST explicitly send ChromaModeRequest::Yuv420 (not Unchanged)!
+        assert_eq!(
+            initial_control_reconfig_chroma(true, false, true),
+            ChromaModeRequest::Yuv420
+        );
+        //    - When 4:4:4 succeeded, requests Yuv444
+        assert_eq!(
+            initial_control_reconfig_chroma(true, true, false),
+            ChromaModeRequest::Yuv444
+        );
+        //    - When 4:4:4 wasn't requested or host already negotiated 4:2:0, sends Unchanged
+        assert_eq!(
+            initial_control_reconfig_chroma(false, false, false),
+            ChromaModeRequest::Unchanged
+        );
+        assert_eq!(
+            initial_control_reconfig_chroma(true, false, false),
+            ChromaModeRequest::Unchanged
+        );
     }
 }

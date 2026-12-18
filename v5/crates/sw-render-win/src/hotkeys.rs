@@ -27,6 +27,7 @@ pub enum HotkeyAction {
     ToggleFullscreen,
     ToggleHud,
     TogglePassthrough,
+    ToggleRelativeMouse,
     CycleResolutionPreset,
     SwitchNextMonitor,
     /// `0..=3`
@@ -102,7 +103,7 @@ pub struct HotkeyConflictItem {
 pub struct HotkeyConflictReport {
     /// Unix epoch milliseconds (UTC).
     pub checked_at: u64,
-    /// Always 20.
+    /// Always 21.
     pub total_count: usize,
     /// Count of `conflicted == true`.
     pub conflict_count: usize,
@@ -117,9 +118,10 @@ pub struct ResolvedHotkeys {
     combos: Vec<(&'static str, Option<String>)>,
     active_lookup: Vec<(u32, u32, HotkeyAction)>,
     passthrough_key: Option<(u32, u32)>,
+    relative_mouse_key: Option<(u32, u32)>,
 }
 
-/// Complete 20-entry deduplicated local viewer hotkey registry (1 action = 1 row).
+/// Complete 21-entry deduplicated local viewer hotkey registry (1 action = 1 row).
 ///
 /// Explicitly EXCLUDES:
 /// - Bare `F5`..`F9` (passed straight through to the remote host so browsers/IDEs/games work naturally)
@@ -154,6 +156,16 @@ pub const VIEWER_HOTKEYS: &[HotkeySpec] = &[
         category: "view",
         hotkey_action: HotkeyAction::TogglePassthrough,
         conflict_suggestion: "已被本机其他软件全局占用，可点击「修改」换键（如 Ctrl+Alt+Shift+P）、「禁用」透传，或在悬浮工具条抽屉内点击「全键透传」",
+    },
+    HotkeySpec {
+        id: "toggle_relative_mouse",
+        combo: "Ctrl+Alt+G",
+        mods: HK_MOD_CONTROL | HK_MOD_ALT,
+        vk: 0x47,
+        action: "开启/退出相对鼠标模式 (3D/游戏)",
+        category: "view",
+        hotkey_action: HotkeyAction::ToggleRelativeMouse,
+        conflict_suggestion: "已被本机其他软件全局占用，可点击「修改」换键（如 Ctrl+Alt+Shift+G），或通过 Alt+Tab / 悬浮工具条「相对鼠标」随时释放光标",
     },
     HotkeySpec {
         id: "cycle_resolution",
@@ -978,12 +990,16 @@ impl ResolvedHotkeys {
         let mut combos = Vec::with_capacity(VIEWER_HOTKEYS.len());
         let mut active_lookup = Vec::with_capacity(VIEWER_HOTKEYS.len());
         let mut passthrough_key = None;
+        let mut relative_mouse_key = None;
 
         for spec in VIEWER_HOTKEYS {
             match effective_binding_raw(spec, &clean.overrides) {
                 Some((mods, vk, canonical)) => {
                     if spec.hotkey_action == HotkeyAction::TogglePassthrough {
                         passthrough_key = Some((mods, vk));
+                    }
+                    if spec.hotkey_action == HotkeyAction::ToggleRelativeMouse {
+                        relative_mouse_key = Some((mods, vk));
                     }
                     active_lookup.push((mods, vk, spec.hotkey_action));
                     combos.push((spec.id, Some(canonical)));
@@ -998,6 +1014,7 @@ impl ResolvedHotkeys {
             combos,
             active_lookup,
             passthrough_key,
+            relative_mouse_key,
         }
     }
 
@@ -1006,21 +1023,35 @@ impl ResolvedHotkeys {
         Self::from_overrides(&HotkeyOverrides::default())
     }
 
-    /// Allocation-free hot-path key matcher (`O(N)`, `N <= 20`):
+    /// Allocation-free hot-path key matcher (`O(N)`, `N <= 21`):
     /// 1. If `passthrough_key == Some((mods, vk))`, returns `Some(TogglePassthrough)` in BOTH normal and passthrough modes.
     /// 2. If `passthrough_mode == true`, every other key returns `None` (passed straight through to remote).
     /// 3. Otherwise scans active bindings and returns the matched `HotkeyAction`.
     pub fn lookup(&self, mods: u32, vk: u16, passthrough_mode: bool) -> Option<HotkeyAction> {
-        let vk_u32 = u32::from(vk);
-        if self.passthrough_key == Some((mods, vk_u32)) {
+        self.lookup_with_modes(mods, u32::from(vk), passthrough_mode, false)
+    }
+
+    /// Mode-aware hot-path key matcher that guarantees `toggle_relative_mouse` ALWAYS escapes
+    /// even when `passthrough_mode == true` AND `relative_mouse_mode == true` (zero cursor lockout).
+    pub fn lookup_with_modes(
+        &self,
+        mods: u32,
+        vk: u32,
+        passthrough_mode: bool,
+        relative_mouse_mode: bool,
+    ) -> Option<HotkeyAction> {
+        if self.passthrough_key == Some((mods, vk)) {
             return Some(HotkeyAction::TogglePassthrough);
+        }
+        if relative_mouse_mode && self.relative_mouse_key == Some((mods, vk)) {
+            return Some(HotkeyAction::ToggleRelativeMouse);
         }
         if passthrough_mode {
             return None;
         }
         self.active_lookup
             .iter()
-            .find(|&&(m, k, _)| m == mods && k == vk_u32)
+            .find(|&&(m, k, _)| m == mods && k == vk)
             .map(|&(_, _, action)| action)
     }
 
@@ -1340,7 +1371,7 @@ mod tests {
 
     #[test]
     fn t_hk_01_deduplicated_19_registry_invariants_and_roundtrip() {
-        assert_eq!(VIEWER_HOTKEYS.len(), 20);
+        assert_eq!(VIEWER_HOTKEYS.len(), 21);
         let mut ids = HashSet::new();
         let mut actions = HashSet::new();
         let mut combos = HashSet::new();
@@ -1789,7 +1820,7 @@ mod tests {
 
         // 1. Baseline 20-item scan
         let baseline = probe_hotkey_conflicts();
-        assert_eq!(baseline.total_count, 20);
+        assert_eq!(baseline.total_count, 21);
         assert_eq!(baseline.customized_count, 0);
         assert_eq!(
             baseline.conflict_count,
@@ -1861,7 +1892,7 @@ mod tests {
 
         // 3. Default probe detects conflict
         let during = probe_hotkey_conflicts();
-        assert_eq!(during.total_count, 20);
+        assert_eq!(during.total_count, 21);
         assert!(during.conflict_count >= 1);
         let item_during = during
             .items
@@ -1879,7 +1910,7 @@ mod tests {
             .overrides
             .insert(target_spec.id.to_string(), free_custom.canonical.clone());
         let rebound_report = probe_hotkey_conflicts_with_overrides(&ov_rebound);
-        assert_eq!(rebound_report.total_count, 20);
+        assert_eq!(rebound_report.total_count, 21);
         assert_eq!(rebound_report.customized_count, 1);
         let item_rebound = rebound_report
             .items
@@ -1899,7 +1930,7 @@ mod tests {
             .overrides
             .insert(target_spec.id.to_string(), String::new());
         let disabled_report = probe_hotkey_conflicts_with_overrides(&ov_disabled);
-        assert_eq!(disabled_report.total_count, 20);
+        assert_eq!(disabled_report.total_count, 21);
         assert_eq!(disabled_report.customized_count, 1);
         let item_disabled = disabled_report
             .items
@@ -2013,5 +2044,46 @@ mod tests {
         assert!(restored.has_passthrough_toggle_binding());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkeys_21_unique_and_relative_mouse_escapes_passthrough() {
+        assert_eq!(VIEWER_HOTKEYS.len(), 21);
+        assert_eq!(VIEWER_HOTKEYS[3].id, "toggle_relative_mouse");
+        assert_eq!(VIEWER_HOTKEYS[3].combo, "Ctrl+Alt+G");
+        assert_eq!(VIEWER_HOTKEYS[3].mods, HK_MOD_CONTROL | HK_MOD_ALT);
+        assert_eq!(VIEWER_HOTKEYS[3].vk, 0x47);
+        assert_eq!(VIEWER_HOTKEYS[3].action, "开启/退出相对鼠标模式 (3D/游戏)");
+        assert_eq!(VIEWER_HOTKEYS[3].category, "view");
+        assert_eq!(VIEWER_HOTKEYS[3].hotkey_action, HotkeyAction::ToggleRelativeMouse);
+
+        let resolved = ResolvedHotkeys::defaults();
+        assert_eq!(resolved.combo_for("toggle_relative_mouse"), Some("Ctrl+Alt+G"));
+
+        // Normal mode: Ctrl+Alt+G toggles relative mouse
+        assert_eq!(
+            resolved.lookup_with_modes(HK_MOD_CONTROL | HK_MOD_ALT, 0x47, false, false),
+            Some(HotkeyAction::ToggleRelativeMouse)
+        );
+        // Passthrough mode with relative mouse OFF: Ctrl+Alt+G passes through to remote (None)
+        assert_eq!(
+            resolved.lookup_with_modes(HK_MOD_CONTROL | HK_MOD_ALT, 0x47, true, false),
+            None
+        );
+        // Passthrough mode with relative mouse ON: Ctrl+Alt+G MUST STILL ESCAPE!
+        assert_eq!(
+            resolved.lookup_with_modes(HK_MOD_CONTROL | HK_MOD_ALT, 0x47, true, true),
+            Some(HotkeyAction::ToggleRelativeMouse)
+        );
+        // Passthrough toggle always escapes regardless of relative_mouse_mode
+        assert_eq!(
+            resolved.lookup_with_modes(HK_MOD_CONTROL | HK_MOD_ALT, 0x50, true, true),
+            Some(HotkeyAction::TogglePassthrough)
+        );
+        // Other shortcuts stay suppressed in passthrough mode even when relative_mouse_mode is ON
+        assert_eq!(
+            resolved.lookup_with_modes(HK_MOD_CONTROL | HK_MOD_ALT, 0x54, true, true),
+            None
+        );
     }
 }

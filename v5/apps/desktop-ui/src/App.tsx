@@ -32,6 +32,10 @@ import {
   Lock,
   LockOpen,
   EyeOff,
+  Palette,
+  Sparkles,
+  Crosshair,
+  Mic,
 } from 'lucide-react';
 import { BrandLogo } from './components/BrandLogo';
 import { ContextMenuItem, DesktopContextMenu } from './components/DesktopContextMenu';
@@ -46,6 +50,7 @@ import {
   deleteControlPlaneDevice,
   downloadAndInstallUpdate,
   fetchControlPlaneDevices,
+  formatHostPort,
   getDefaultHotkeyCombo,
   getHostServiceStatus,
   getRuntimeInfo,
@@ -72,8 +77,13 @@ import {
   uninstallHostService,
   updateControlPlaneDevice,
   UpdateCheckResult,
+  VideoCodecOption,
   VirtualDisplayDriverInfo,
 } from './lib/bridge';
+
+function toPreviewOverlayCodec(codec: VideoCodecOption): ActiveSessionTarget['codec'] {
+  return codec === 'av1' ? 'hevc' : codec;
+}
 
 function normalizeControlPlaneUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -94,10 +104,10 @@ const PLATFORM_STACKS = [
     name: 'Windows x64 / ARM64',
     role: '主控 + 被控全功能原生内核',
     engine: 'Rust sw-host / sw-client + Tauri v2',
-    video: 'DXGI Desktop Duplication + Media Foundation 零拷贝 D3D11',
-    audio: 'WASAPI 48kHz 立体声环回 + 防打扰静音自动恢复',
-    cursor: '0ms 原生 Win32 HCURSOR（独立无损光标通道）',
-    network: '三路竞速：局域网/Mesh 直连 → 公网 UDP 打洞 → 零知识加密中继',
+    video: 'DXGI + Media Foundation 硬件 AV1 / HEVC / H.264 零拷贝 · 4:4:4 真彩无损',
+    audio: 'WASAPI 48kHz 立体声环回 + 双向 DTX 语音回传 + 防打扰静音恢复',
+    cursor: '0ms 原生 Win32 HCURSOR + 3D/游戏 Raw Input 相对鼠标（全路径防锁死）',
+    network: 'IPv4/IPv6 双栈竞速：局域网直连 → 公网打洞 → 加密中继（后台自动无感升直连）',
   },
   {
     name: 'macOS 13+ (Apple Silicon & Intel)',
@@ -148,10 +158,11 @@ export default function App() {
   // Quick direct/public connect bar
   const [directIp, setDirectIp] = useState('127.0.0.1');
   const [directPort, setDirectPort] = useState('19850');
-  const [directCodec, setDirectCodec] = useState<'hevc' | 'h264'>('hevc');
+  const [directCodec, setDirectCodec] = useState<VideoCodecOption>('hevc');
   const [defaultBitrate, setDefaultBitrate] = useState(20000);
   const [targetFps, setTargetFps] = useState<TargetFpsOption>(60);
   const [clarityLock, setClarityLock] = useState(false);
+  const [preferYuv444, setPreferYuv444] = useState(false);
   const [forceRelayMode, setForceRelayMode] = useState(false);
 
   // Client audio playback preferences (persisted in session.json)
@@ -163,7 +174,7 @@ export default function App() {
 
   // Host daemon settings
   const [hostBind, setHostBind] = useState('0.0.0.0:19850');
-  const [hostCodec, setHostCodec] = useState<'hevc' | 'h264'>('hevc');
+  const [hostCodec, setHostCodec] = useState<VideoCodecOption>('hevc');
   const [hostFps, setHostFps] = useState(144);
   const [hostBitrate, setHostBitrate] = useState(20000);
   const [hostAudio, setHostAudio] = useState(true);
@@ -748,6 +759,7 @@ export default function App() {
         );
         setHostArsEnabled(info.session.arsEnabled !== false);
         setClarityLock(Boolean(info.session.clarityLock));
+        setPreferYuv444(Boolean(info.session.preferYuv444));
         setTargetFps(normalizeTargetFps(info.session.targetFps));
         if (info.suggestedApiUrl) {
           setLoginApiUrl(info.suggestedApiUrl);
@@ -835,6 +847,7 @@ export default function App() {
       );
       setHostArsEnabled(sess.arsEnabled !== false);
       setClarityLock(Boolean(sess.clarityLock));
+      setPreferYuv444(Boolean(sess.preferYuv444));
       setTargetFps(normalizeTargetFps(sess.targetFps));
       setLoginPass('');
       setGuestMode(false);
@@ -858,6 +871,7 @@ export default function App() {
     const info = await getRuntimeInfo();
     setRuntime(info);
     setClarityLock(Boolean(info.session.clarityLock));
+    setPreferYuv444(Boolean(info.session.preferYuv444));
     setTargetFps(normalizeTargetFps(info.session.targetFps));
     setDevices([]);
     setGuestMode(false);
@@ -873,7 +887,7 @@ export default function App() {
       setBannerMsg(
         useForceRelay
           ? `正在通过高速加密中继连接 ${dev.name}...`
-          : `正在通过直连 / 公网打洞 / 高速加密中继连接 ${dev.name}...`
+          : `正在通过 IPv4/IPv6 双栈直连 / 公网打洞 / 高速加密中继连接 ${dev.name}...`
       );
       try {
         const msg = await launchNativeViewer({
@@ -890,9 +904,12 @@ export default function App() {
           audioDeviceId,
           audioVolume,
           clarityLock,
+          preferYuv444,
         });
         setRuntime((prev) =>
-          prev ? { ...prev, session: { ...prev.session, clarityLock, targetFps } } : prev
+          prev
+            ? { ...prev, session: { ...prev.session, clarityLock, preferYuv444, targetFps } }
+            : prev
         );
         setBannerKind('ok');
         setBannerMsg(`${dev.name}：${msg}`);
@@ -902,7 +919,7 @@ export default function App() {
             address: dev.meshIp || 'public-relay',
             port: 19850,
             os: dev.os,
-            codec: directCodec,
+            codec: toPreviewOverlayCodec(directCodec),
             resolution: '2560×1440',
             bitrateKbps: defaultBitrate,
             rttMs: dev.latencyMs ?? 12.0,
@@ -915,7 +932,17 @@ export default function App() {
         setConnectingId(null);
       }
     },
-    [audioDeviceId, audioVolume, clarityLock, defaultBitrate, directCodec, forceRelayMode, runtime?.session, targetFps]
+    [
+      audioDeviceId,
+      audioVolume,
+      clarityLock,
+      defaultBitrate,
+      directCodec,
+      forceRelayMode,
+      preferYuv444,
+      runtime?.session,
+      targetFps,
+    ]
   );
 
   const openEditDeviceModal = useCallback((dev: ControlPlaneDevice) => {
@@ -989,10 +1016,11 @@ export default function App() {
   const connectDirect = async () => {
     const cleanIp = directIp.trim() || '127.0.0.1';
     const port = Number(directPort) || 19850;
+    const formattedTarget = formatHostPort(cleanIp, port) || `${cleanIp}:${port}`;
     const sess = runtime?.session;
     setConnectingId('__direct__');
     setBannerKind('info');
-    setBannerMsg(`正在连接 ${cleanIp}:${port}...`);
+    setBannerMsg(`正在连接 ${formattedTarget}...`);
     try {
       const msg = await launchNativeViewer({
         host: cleanIp,
@@ -1005,9 +1033,12 @@ export default function App() {
         audioDeviceId,
         audioVolume,
         clarityLock,
+        preferYuv444,
       });
       setRuntime((prev) =>
-        prev ? { ...prev, session: { ...prev.session, clarityLock, targetFps } } : prev
+        prev
+          ? { ...prev, session: { ...prev.session, clarityLock, preferYuv444, targetFps } }
+          : prev
       );
       setBannerKind('ok');
       setBannerMsg(msg);
@@ -1017,7 +1048,7 @@ export default function App() {
           address: cleanIp,
           port,
           os: 'SilkWarp v5 Host',
-          codec: directCodec,
+          codec: toPreviewOverlayCodec(directCodec),
           resolution: '2560×1440',
           bitrateKbps: defaultBitrate,
           rttMs: 2.4,
@@ -1445,7 +1476,7 @@ export default function App() {
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTop: '1px solid rgba(148,163,184,0.12)', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#64748b' }}>
-                v{runtime?.appVersion || '5.0.0-beta.24'}
+                v{runtime?.appVersion || '5.0.0-beta.25'}
               </span>
               <button
                 type="button"
@@ -1510,6 +1541,7 @@ export default function App() {
   const switchMonitorCombo = resolveEffectiveHotkey('switch_next_monitor');
   const cycleResCombo = resolveEffectiveHotkey('cycle_resolution');
   const passthroughCombo = resolveEffectiveHotkey('toggle_passthrough');
+  const relativeMouseCombo = resolveEffectiveHotkey('toggle_relative_mouse');
   const privacyCurtainCombo = resolveEffectiveHotkey('toggle_privacy_curtain');
 
   return (
@@ -1592,7 +1624,7 @@ export default function App() {
             <div className="sw-status-row">
               <span className="sw-status-label" style={{ whiteSpace: 'nowrap' }}>版本</span>
               <span className="sw-mono" style={{ fontSize: 11.5, color: '#cbd5e1', fontWeight: 600, whiteSpace: 'nowrap' }}>
-                v{runtime?.appVersion || '5.0.0-beta.24'}
+                v{runtime?.appVersion || '5.0.0-beta.25'}
               </span>
             </div>
             <div className="sw-status-row" title="检测到新版本后自动从自建国内高带宽镜像静默下载、校验并重启安装，全程免人工干预">
@@ -1656,7 +1688,7 @@ export default function App() {
               <div>
                 <h1 className="sw-page-title">我的设备（公网 / 局域网自动择优）</h1>
                 <p className="sw-page-sub">
-                  三路极速竞速：局域网直连（&lt;2ms）→ 公网 P2P 打洞 → 零知识加密中继 · PSK 双向鉴权 · 双向图文剪贴板 &amp; 悬浮条实时诊断
+                  IPv4/IPv6 双栈竞速：局域网直连（&lt;2ms）→ 公网 P2P 打洞 → 加密中继（会话中后台无感升直连）· AV1 / 4:4:4 真彩 · 相对鼠标 &amp; 双向语音
                 </p>
               </div>
               <div className="sw-topbar-controls">
@@ -1717,6 +1749,26 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  aria-pressed={preferYuv444}
+                  aria-label={
+                    preferYuv444
+                      ? '4:4:4 真彩已开启：YUV 4:4:4 无损色度采样，写代码与深色界面红蓝小字零晕染'
+                      : '4:4:4 真彩已关闭：默认使用高精度 BT.709 4:2:0 色度采样'
+                  }
+                  title={
+                    preferYuv444
+                      ? '4:4:4 真彩已开启：YUV 4:4:4 无损色度采样，写代码/深色界面红蓝小字零晕染；显卡不支持自动安全降级 BT.709 4:2:0（发起连接时生效并自动记忆）'
+                      : 'YUV 4:4:4 无损色度采样，写代码/深色界面红蓝小字零晕染；显卡不支持自动安全降级 BT.709 4:2:0'
+                  }
+                  className={`sw-yuv444-btn ${preferYuv444 ? 'active' : ''}`}
+                  onClick={() => setPreferYuv444((v) => !v)}
+                >
+                  <Palette size={13} />
+                  <span>4:4:4 真彩</span>
+                  <span className={`sw-yuv444-dot ${preferYuv444 ? 'on' : ''}`} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
                   className={updateInfo?.hasUpdate ? 'sw-btn-primary' : 'sw-btn-ghost'}
                   disabled={updateBusy}
                   onClick={() =>
@@ -1744,11 +1796,12 @@ export default function App() {
             <section className="sw-quick-bar" aria-label="快速直连与编码选择">
               <Zap size={16} color="#38bdf8" />
               <input
-                className="sw-input sw-mono"
+                className="sw-input sw-input-host sw-mono"
                 value={directIp}
                 onChange={(e) => setDirectIp(e.target.value)}
-                placeholder="局域网 / 虚拟网 IP"
-                aria-label="目标主机 IP"
+                placeholder="IPv4 / [IPv6] / 域名（双栈直连竞速）"
+                title="支持 IPv4（如 192.168.1.10）、IPv6（如 [2001:db8::1] 或 2001:db8::1）及域名，自动按双栈竞速直连"
+                aria-label="目标主机 IPv4、IPv6 或域名"
               />
               <input
                 className="sw-input sw-input-sm sw-mono"
@@ -1757,17 +1810,30 @@ export default function App() {
                 placeholder="端口"
                 aria-label="UDP 端口"
               />
-              <div className="sw-seg">
+              <div className="sw-seg" role="group" aria-label="视频编码格式">
                 <button
                   type="button"
+                  aria-pressed={directCodec === 'av1'}
+                  className={`sw-seg-btn sw-codec-av1-btn ${directCodec === 'av1' ? 'active' : ''}`}
+                  title="AV1 硬编需 RTX 40 / Intel Arc / RX 7000（同码率画质与弱网清晰度再升 30%），不支持自动优雅降级 HEVC/H.264"
+                  onClick={() => setDirectCodec('av1')}
+                >
+                  AV1
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={directCodec === 'hevc'}
                   className={`sw-seg-btn ${directCodec === 'hevc' ? 'active' : ''}`}
+                  title="HEVC (H.265) 硬件编解码，兼顾高画质与广泛硬件兼容（不支持自动降级 H.264）"
                   onClick={() => setDirectCodec('hevc')}
                 >
                   HEVC
                 </button>
                 <button
                   type="button"
+                  aria-pressed={directCodec === 'h264'}
                   className={`sw-seg-btn ${directCodec === 'h264' ? 'active' : ''}`}
+                  title="H.264 (AVC) 通用硬件编解码，极低解码延迟与最高设备兼容性"
                   onClick={() => setDirectCodec('h264')}
                 >
                   H.264
@@ -1776,7 +1842,7 @@ export default function App() {
               <button
                 type="button"
                 className={`sw-btn-ghost ${forceRelayMode ? 'active-chip' : ''}`}
-                title="遇到极严苛对称 NAT 时可强制走高速加密中继"
+                title="默认优先 IPv4/IPv6 双栈直连与公网打洞；若回落加密中继，会话中每 30–120 秒后台自动无感探测并升级直连。遇到极严苛对称 NAT 时可切换强制中继"
                 onClick={() => setForceRelayMode((v) => !v)}
               >
                 <Globe size={14} />
@@ -1795,7 +1861,7 @@ export default function App() {
                     address: sess?.meshIp || '127.0.0.1',
                     port: 19850,
                     os: 'Windows 11',
-                    codec: directCodec,
+                    codec: toPreviewOverlayCodec(directCodec),
                     resolution: '2560×1440',
                     bitrateKbps: defaultBitrate,
                     rttMs: 2.4,
@@ -1883,6 +1949,18 @@ export default function App() {
             </section>
 
             <div className="sw-session-tips" aria-label="远控会话操作提示">
+              {directCodec === 'av1' && (
+                <span className="sw-tip-item sw-tip-av1">
+                  <Sparkles size={12} />
+                  AV1 硬编优先：同码率画质再升 30%，任一端不支持自动优雅降级 HEVC/H.264
+                </span>
+              )}
+              {preferYuv444 && (
+                <span className="sw-tip-item sw-tip-yuv444">
+                  <Palette size={12} />
+                  4:4:4 真彩已开启：代码/暗色小字零色度发虚，不支持自动安全降级 BT.709 4:2:0
+                </span>
+              )}
               {clarityLock && (
                 <span className="sw-tip-item sw-tip-clarity-lock">
                   <Lock size={12} />
@@ -1895,6 +1973,25 @@ export default function App() {
                   {targetFps}Hz 高刷模式：发起连接后自动协商高帧率（零 VSync 零拷贝渲染）
                 </span>
               )}
+              <span className="sw-tip-item">
+                <Globe size={13} color="#38bdf8" />
+                IPv4/IPv6 双栈直连竞速 · 中继会话后台自动无感升直连
+              </span>
+              <span className="sw-tip-item">
+                <Crosshair size={13} color="#38bdf8" />
+                {relativeMouseCombo ? (
+                  <>
+                    <kbd className="sw-kbd">{relativeMouseCombo}</kbd>
+                    相对鼠标（失焦自动释放）
+                  </>
+                ) : (
+                  '悬浮条开启相对鼠标（失焦自动释放）'
+                )}
+              </span>
+              <span className="sw-tip-item">
+                <Mic size={13} color="#10b981" />
+                默认闭麦 · 悬浮条按需开麦语音回传（静音零带宽）
+              </span>
               <span className="sw-tip-item">
                 <FolderUp size={13} color="#38bdf8" />
                 拖入文件或文件夹直传桌面（悬浮条实时进度与取消）
@@ -2530,22 +2627,36 @@ export default function App() {
                       className="sw-input sw-mono"
                       style={{ minWidth: 160 }}
                       value={hostBind}
+                      title="默认 0.0.0.0:19850，系统支持 IPv6 时将自动伴随监听 [::]:19850 双栈共存"
                       onChange={(e) => setHostBind(e.target.value)}
                     />
                   </label>
                   <div className="sw-spec-row">
                     <span style={{ color: '#94a3b8' }}>硬件视频编码器</span>
-                    <div className="sw-seg">
+                    <div className="sw-seg" role="group" aria-label="被控端硬件视频编码器">
                       <button
                         type="button"
+                        aria-pressed={hostCodec === 'av1'}
+                        className={`sw-seg-btn sw-codec-av1-btn ${hostCodec === 'av1' ? 'active' : ''}`}
+                        title="AV1 硬编需 RTX 40 / Intel Arc / RX 7000（同码率画质再升 30%），本机或主控端不支持时自动优雅降级 HEVC/H.264"
+                        onClick={() => setHostCodec('av1')}
+                      >
+                        AV1
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={hostCodec === 'hevc'}
                         className={`sw-seg-btn ${hostCodec === 'hevc' ? 'active' : ''}`}
+                        title="HEVC (H.265) 硬件编码优先，不支持自动降级 H.264"
                         onClick={() => setHostCodec('hevc')}
                       >
                         HEVC (优先)
                       </button>
                       <button
                         type="button"
+                        aria-pressed={hostCodec === 'h264'}
                         className={`sw-seg-btn ${hostCodec === 'h264' ? 'active' : ''}`}
+                        title="H.264 (AVC) 通用硬件编码，全设备最高兼容性"
                         onClick={() => setHostCodec('h264')}
                       >
                         H.264

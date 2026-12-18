@@ -227,9 +227,127 @@ pub fn decode_ima_adpcm(
     Ok(out)
 }
 
+/// Pure-Rust Discontinuous Transmission (DTX) silence-suppression gate for bidirectional
+/// microphone voice frames (`48kHz` mono, 10ms = 480 samples/frame).
+///
+/// Emits 0 packets / 0 bps during ambient silence while keeping `hangover_frames` (default 25 = 250ms)
+/// of trailing frames after speech ends so syllable tails never clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MicDtxGate {
+    /// 16-bit PCM RMS activation threshold (default 220 ≈ -43 dBFS).
+    pub rms_threshold: u16,
+    /// Trailing 10ms frames to keep transmitting after speech drops below threshold (default 25 = 250ms).
+    pub hangover_frames: u16,
+    hangover_remaining: u16,
+}
+
+impl Default for MicDtxGate {
+    fn default() -> Self {
+        Self::new(220, 25)
+    }
+}
+
+impl MicDtxGate {
+    pub const fn new(rms_threshold: u16, hangover_frames: u16) -> Self {
+        Self {
+            rms_threshold,
+            hangover_frames,
+            hangover_remaining: 0,
+        }
+    }
+
+    /// Computes exact 16-bit PCM RMS amplitude over `samples` (returns `0` for empty slices).
+    pub fn frame_rms_i16(samples: &[i16]) -> u16 {
+        if samples.is_empty() {
+            return 0;
+        }
+        let mut sum_sq: u64 = 0;
+        for &s in samples {
+            let v = i64::from(s);
+            sum_sq = sum_sq.saturating_add((v * v) as u64);
+        }
+        let mean = (sum_sq as f64) / (samples.len() as f64);
+        mean.sqrt().round().clamp(0.0, f64::from(u16::MAX)) as u16
+    }
+
+    /// Returns `true` when the current 10ms frame should be encoded and transmitted, or `false`
+    /// when silent (0 bytes sent).
+    pub fn should_transmit(&mut self, samples: &[i16]) -> bool {
+        let rms = Self::frame_rms_i16(samples);
+        if rms >= self.rms_threshold {
+            self.hangover_remaining = self.hangover_frames;
+            true
+        } else if self.hangover_remaining > 0 {
+            self.hangover_remaining -= 1;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_audio_frame_kind_and_dtx_gate_behavior() {
+        assert_eq!(crate::PacketKind::from_u8(16), Ok(crate::PacketKind::MicAudioFrame));
+        assert_eq!(crate::PacketKind::MicAudioFrame as u8, 16);
+
+        assert_eq!(MicDtxGate::frame_rms_i16(&[]), 0);
+        let silence = [0i16; 480];
+        let noise_floor = [120i16; 480];
+        let speech = [1800i16; 480];
+        assert_eq!(MicDtxGate::frame_rms_i16(&silence), 0);
+        assert_eq!(MicDtxGate::frame_rms_i16(&noise_floor), 120);
+        assert_eq!(MicDtxGate::frame_rms_i16(&speech), 1800);
+
+        let mut gate = MicDtxGate::default();
+        assert_eq!(gate.rms_threshold, 220);
+        assert_eq!(gate.hangover_frames, 25);
+
+        // Pure silence and low noise floor below threshold transmit 0 frames
+        for _ in 0..10 {
+            assert!(!gate.should_transmit(&silence));
+            assert!(!gate.should_transmit(&noise_floor));
+        }
+
+        // Speech immediately activates transmission
+        assert!(gate.should_transmit(&speech));
+
+        // After speech ends, exactly 25 trailing hangover frames transmit, then 0 bandwidth
+        for idx in 0..25 {
+            assert!(
+                gate.should_transmit(&silence),
+                "hangover frame #{idx} must transmit to preserve word tails"
+            );
+        }
+        assert!(
+            !gate.should_transmit(&silence),
+            "frame #26 after speech must drop to 0 bps silence suppression"
+        );
+        assert!(!gate.should_transmit(&noise_floor));
+
+        // Mono 48kHz 10ms IMA-ADPCM frame size check: 12B header + 4B initial state + 240B nibbles = 256B
+        let encoded = encode_ima_adpcm(&speech, 1);
+        assert_eq!(encoded.len(), 244);
+        let pkt = AudioFramePacket {
+            seq: 1,
+            sample_rate: 48_000,
+            channels: 1,
+            codec: AudioCodec::ImaAdpcm,
+            samples_per_channel: 480,
+            payload: encoded,
+        };
+        let mut wire = Vec::new();
+        pkt.encode(&mut wire);
+        assert_eq!(wire.len(), 256);
+        let dec = AudioFramePacket::decode(&wire).expect("mono mic packet decode");
+        assert_eq!(dec, pkt);
+        let pcm = decode_ima_adpcm(&dec.payload, dec.channels, dec.samples_per_channel).unwrap();
+        assert_eq!(pcm.len(), 480);
+    }
 
     #[test]
     fn ima_adpcm_stereo_48khz_10ms_frame_compresses_4x_and_preserves_waveform() {

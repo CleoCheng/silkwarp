@@ -15,30 +15,34 @@ mod service;
 use anyhow::Result;
 use clap::Parser;
 use file_receiver::HostFileTransferCmd;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use sw_audio_win::{get_host_master_mute, set_host_master_mute, WasapiLoopbackCapture};
+use sw_audio_win::{
+    get_host_master_mute, list_audio_output_devices, set_host_master_mute, AudioOutputDevice,
+    WasapiAudioPlayer, WasapiLoopbackCapture,
+};
 use sw_capture_win::{DxgiCapture, ResolutionSwitchOutcome};
-use sw_codec_win::MfHardwareEncoder;
+use sw_codec_win::{is_hardware_encoder_available, MfHardwareEncoder};
 use sw_proto::{
     abr::{AbrConfig, AbrController, CongestionState, ResolutionScale},
+    audio::AudioFramePacket,
     clipboard_image::{ClipboardImageAssembler, ClipboardImageChunk},
     cursor::CursorShapeCache,
     file_transfer::FileTransferPacket,
     frame_flags,
     relay::{hash_auth_secret, hash_host_id, RelayMessage},
-    ArsModeRequest, ClipboardTextPacket, ControlReconfig, DisplayInfo, DisplayListPacket,
-    FeedbackReport, InputEvent, NackPacket, PacketKind, RemoteSystemAction, ResolutionRequest,
-    TouchEvent, TouchPhase, VideoCodec,
+    ArsModeRequest, ChromaModeRequest, ClipboardTextPacket, ControlReconfig, DisplayInfo,
+    DisplayListPacket, FeedbackReport, InputEvent, NackPacket, PacketKind, RemoteSystemAction,
+    ResolutionRequest, TouchEvent, TouchPhase, VideoCodec,
 };
 use sw_transport::{
-    accept_client_with_auth, bind_udp_socket,
+    accept_client_dual_stack, bind_udp_socket, bind_udp_socket_v6_only,
     clipboard::{ClipboardImageTxQueue, ClipboardPayload, ClipboardSync},
-    complete_pending_host_handshake_with_auth, now_us, resolve_ipv4_endpoints, EncryptedUdpSession,
-    HostRecvEvent, HostRelayConfig, PendingHostHandshake,
+    complete_pending_host_handshake_with_capabilities, now_us, resolve_ipv4_endpoints,
+    EncryptedUdpSession, HostCapabilities, HostRecvEvent, HostRelayConfig, PendingHostHandshake,
 };
 use tokio::sync::{mpsc, Semaphore};
 
@@ -79,7 +83,7 @@ struct Args {
     /// UDP bind address (default 0.0.0.0:19850)
     #[arg(long, default_value = "0.0.0.0:19850")]
     bind: SocketAddr,
-    /// Video codec: hevc (default) or h264
+    /// Video codec: av1, hevc (default), or h264
     #[arg(long, default_value = "hevc")]
     codec: String,
     /// Target frame rate
@@ -97,6 +101,9 @@ struct Args {
     /// Disable WASAPI audio streaming
     #[arg(long, default_value_t = false)]
     no_audio: bool,
+    /// Optional WASAPI render device ID or name substring (e.g. "CABLE Input") for incoming client mic voice playback
+    #[arg(long, default_value = "")]
+    mic_device: String,
     /// Mute host speakers while client is connected (auto-restored on disconnect)
     #[arg(long, default_value_t = false)]
     mute_host: bool,
@@ -148,6 +155,7 @@ impl std::fmt::Debug for Args {
             .field("monitor", &self.monitor)
             .field("no_input_inject", &self.no_input_inject)
             .field("no_audio", &self.no_audio)
+            .field("mic_device", &self.mic_device)
             .field("mute_host", &self.mute_host)
             .field("no_ars", &self.no_ars)
             .field("relay", &self.relay)
@@ -848,6 +856,23 @@ fn spawn_user_host_stop_listener(stop_flag: Arc<AtomicBool>) {
     let _ = spawn_user_host_stop_listener_for_name(&ev_name, stop_flag);
 }
 
+/// Resolves `--mic-device` selector (exact endpoint ID or case-insensitive friendly-name substring,
+/// e.g. `"CABLE Input"`) against active WASAPI render endpoints (`None` = system default output).
+fn resolve_mic_output_device_id(selector: &str, devices: &[AudioOutputDevice]) -> Option<String> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(exact) = devices.iter().find(|d| d.id.eq_ignore_ascii_case(trimmed)) {
+        return Some(exact.id.clone());
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    devices
+        .iter()
+        .find(|d| d.name.to_ascii_lowercase().contains(&needle))
+        .map(|d| d.id.clone())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn rebuild_encoder_native_and_sync_displays(
     capture: &DxgiCapture,
@@ -855,6 +880,7 @@ async fn rebuild_encoder_native_and_sync_displays(
     codec: VideoCodec,
     target_fps: u16,
     active_monitor_idx: u8,
+    prefer_yuv444: bool,
     abr: &mut AbrController,
     encoder: &mut MfHardwareEncoder,
     width: &mut u32,
@@ -872,7 +898,7 @@ async fn rebuild_encoder_native_and_sync_displays(
     abr.reset_resolution_scale();
     let (live_w, live_h) = capture.dimensions();
     let live_gen = capture.device_generation();
-    match MfHardwareEncoder::new_scaled(
+    match MfHardwareEncoder::new_scaled_with_chroma(
         capture.device().clone(),
         capture.context().clone(),
         codec,
@@ -882,6 +908,7 @@ async fn rebuild_encoder_native_and_sync_displays(
         live_h,
         u32::from(target_fps.max(1)),
         abr.current_bitrate_kbps().max(800),
+        prefer_yuv444,
     ) {
         Ok(rebuilt) => {
             *encoder = rebuilt;
@@ -994,6 +1021,7 @@ fn build_fallback_service_config(args: &Args) -> service::ServiceHostConfig {
         relay_endpoints: args.relay.clone(),
         host_id: args.host_id.clone(),
         network_secret: secret,
+        mic_device: args.mic_device.clone(),
     }
 }
 
@@ -1009,6 +1037,7 @@ fn apply_service_config_to_args(args: &mut Args, cfg: &service::ServiceHostConfi
     args.relay = cfg.relay_endpoints.clone();
     args.host_id = cfg.host_id.clone();
     args.secret = cfg.network_secret.clone();
+    args.mic_device = cfg.mic_device.clone();
     Ok(())
 }
 
@@ -1093,7 +1122,8 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         });
     }
 
-    let codec = match args.codec.to_ascii_lowercase().as_str() {
+    let requested_codec = match args.codec.to_ascii_lowercase().as_str() {
+        "av1" => VideoCodec::Av1,
         "h264" | "avc" => VideoCodec::H264,
         _ => VideoCodec::Hevc,
     };
@@ -1101,25 +1131,54 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
     let mut capture = DxgiCapture::new(args.monitor)?;
     let (mut width, mut height) = capture.dimensions();
 
-    // Probe hardware encoder once at startup: if HEVC is unavailable on this GPU, automatically fall back to H.264!
-    let codec = if codec == VideoCodec::Hevc {
-        match MfHardwareEncoder::new(
+    // Probe hardware encoder capabilities once at startup (AV1 strictly hardware-only, HEVC, YUV 4:4:4)
+    // with automatic seamless downward fallback: AV1 -> HEVC -> H.264.
+    let probe_hw_enc = |target: VideoCodec| -> bool {
+        if target == VideoCodec::Av1 && !is_hardware_encoder_available(VideoCodec::Av1) {
+            return false;
+        }
+        MfHardwareEncoder::new(
             capture.device().clone(),
             capture.context().clone(),
-            VideoCodec::Hevc,
+            target,
             width,
             height,
             u32::from(args.fps.max(1)),
             args.bitrate_kbps.max(800),
-        ) {
-            Ok(_) => VideoCodec::Hevc,
-            Err(err) => {
-                tracing::warn!(%err, "HEVC hardware encoder unavailable on this GPU; falling back to H.264");
+        )
+        .is_ok()
+    };
+    let supports_av1 = probe_hw_enc(VideoCodec::Av1);
+    let supports_hevc = probe_hw_enc(VideoCodec::Hevc);
+    let codec = match requested_codec {
+        VideoCodec::Av1 => {
+            if supports_av1 {
+                VideoCodec::Av1
+            } else if supports_hevc {
+                tracing::warn!("AV1 hardware encoder unavailable on this GPU; automatically falling back to HEVC");
+                VideoCodec::Hevc
+            } else {
+                tracing::warn!("AV1/HEVC hardware encoders unavailable on this GPU; falling back to H.264");
                 VideoCodec::H264
             }
         }
-    } else {
-        codec
+        VideoCodec::Hevc => {
+            if supports_hevc {
+                VideoCodec::Hevc
+            } else {
+                tracing::warn!("HEVC hardware encoder unavailable on this GPU; falling back to H.264");
+                VideoCodec::H264
+            }
+        }
+        VideoCodec::H264 => VideoCodec::H264,
+    };
+    let supports_yuv444 =
+        MfHardwareEncoder::is_yuv444_encoder_supported(capture.device(), capture.context(), codec);
+    let host_caps = HostCapabilities {
+        default_codec: codec,
+        supports_av1,
+        supports_hevc,
+        supports_yuv444,
     };
 
     // In `--service-worker` mode, retry preferred UDP port up to 5 x 300ms in case user-mode sw-host is exiting.
@@ -1149,6 +1208,24 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         }
         None => return Err(last_bind_err.unwrap()),
     };
+    // Best-effort companion IPv6-only (`IPV6_V6ONLY`) listener on `[::]:<port>` when primary socket
+    // is IPv4 `0.0.0.0:<port>`, enabling zero-collision dual-stack IPv6 + IPv4 direct connections!
+    let companion_v6_sock = match socket.local_addr() {
+        Ok(SocketAddr::V4(v4)) if v4.ip().is_unspecified() && v4.port() > 0 => {
+            let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), v4.port());
+            match bind_udp_socket_v6_only(v6_addr).await {
+                Ok(s) => {
+                    tracing::info!(ipv6_bind = %v6_addr, "Companion IPv6-only UDP listener active");
+                    Some(s)
+                }
+                Err(err) => {
+                    tracing::debug!(%err, ipv6_bind = %v6_addr, "Companion IPv6 UDP listener unavailable; continuing IPv4-only");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     let mut resolved_relays: Vec<SocketAddr> = Vec::new();
     for attempt in 0..5 {
         if worker_stop.load(Ordering::Relaxed) {
@@ -1177,9 +1254,13 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
 
     tracing::info!(
         bind = %socket.local_addr()?,
+        ipv6_dual_stack = companion_v6_sock.is_some(),
         width,
         height,
         codec = codec.name(),
+        supports_av1,
+        supports_hevc,
+        supports_yuv444,
         fps = args.fps,
         bitrate_kbps = args.bitrate_kbps,
         audio = !args.no_audio,
@@ -1191,18 +1272,23 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
     );
 
     let mut pending_handshake: Option<PendingHostHandshake> = None;
-    // Hoisted across instant reconnect preemptions so we capture the true pre-session host mute
-    // state ONCE (idle -> active), never overwrite it with a muted mid-session value, and always
-    // release display awake guard + SudoVDA virtual display on every non-resuming exit or error!
+    // Hoisted across seamless background Relay->Direct upgrade & reconnect preemptions so we
+    // preserve host mute state, active privacy curtain (zero flicker!), active monitor index,
+    // display resolution, and SudoVDA virtual display across preemption, while ALWAYS destroying
+    // privacy curtain & releasing every resource on any non-resuming exit / failure / panic!
     let mut session_resources_active = false;
     let mut saved_orig_host_muted: Option<bool> = None;
     let mut cur_host_muted = false;
+    let mut privacy_curtain = privacy_curtain::PrivacyCurtain::new();
+    let mut active_monitor_idx: u8 = args.monitor as u8;
     let cleanup_session_resources =
         |capture: &mut DxgiCapture,
+         curtain: &mut privacy_curtain::PrivacyCurtain,
          resources_active: &mut bool,
          orig_muted: &mut Option<bool>,
          cur_muted: &mut bool| {
             // Unconditionally guarantee any active physical-screen privacy curtain is destroyed first!
+            curtain.disable();
             privacy_curtain::PrivacyCurtain::emergency_destroy_global();
             // Mandatory display resolution restore BEFORE unplugging virtual display or early return!
             if capture.has_modified_resolution() {
@@ -1230,6 +1316,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         if worker_stop.load(Ordering::Relaxed) {
             cleanup_session_resources(
                 &mut capture,
+                &mut privacy_curtain,
                 &mut session_resources_active,
                 &mut saved_orig_host_muted,
                 &mut cur_host_muted,
@@ -1250,17 +1337,20 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             idle_restore_retries = 0;
         }
         // Refresh capture dimensions while idle if display topology / UU 超级屏 changed before client dial
-        capture.refresh_for_new_session(args.monitor);
+        // (skip during seamless preemption so active monitor / resolution stays untouched!)
+        if !session_resources_active {
+            capture.refresh_for_new_session(args.monitor);
+        }
         let (cur_w, cur_h) = capture.dimensions();
         width = cur_w;
         height = cur_h;
 
         let session = if let Some(pending) = pending_handshake.take() {
-            match complete_pending_host_handshake_with_auth(
+            match complete_pending_host_handshake_with_capabilities(
                 socket.clone(),
                 pending,
                 &effective_secret,
-                codec,
+                host_caps,
                 width as u16,
                 height as u16,
                 sw_proto::clamp_target_fps(args.fps),
@@ -1273,6 +1363,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                     tracing::warn!(%err, "Failed to complete preempted reconnect handshake; releasing session resources and returning to accept loop");
                     cleanup_session_resources(
                         &mut capture,
+                        &mut privacy_curtain,
                         &mut session_resources_active,
                         &mut saved_orig_host_muted,
                         &mut cur_host_muted,
@@ -1281,11 +1372,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 }
             }
         } else {
-            let accept_fut = accept_client_with_auth(
+            let accept_fut = accept_client_dual_stack(
                 socket.clone(),
+                companion_v6_sock.clone(),
                 relay_cfg.as_ref(),
                 &effective_secret,
-                codec,
+                host_caps,
                 width as u16,
                 height as u16,
                 sw_proto::clamp_target_fps(args.fps),
@@ -1340,14 +1432,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         };
 
         let neg = session.negotiated.clone();
-        // Capture pre-session mute state ONCE when transitioning idle -> active (never overwrite
-        // across instant reconnect preemptions, otherwise host stays permanently muted on exit!).
-        if !session_resources_active {
+        // Capture pre-session mute state & monitor index ONCE when transitioning idle -> active
+        // (never overwrite across instant reconnect / direct-upgrade preemptions so privacy curtain,
+        // host mute, active monitor, and virtual display stay 100% intact with zero flicker!).
+        let is_fresh_session = !session_resources_active;
+        if is_fresh_session {
             if capture.has_modified_resolution() {
                 let _ = capture.restore_display_resolution(false);
             }
             saved_orig_host_muted = get_host_master_mute().ok();
             cur_host_muted = saved_orig_host_muted.unwrap_or(false);
+            active_monitor_idx = args.monitor as u8;
             session_resources_active = true;
         }
         // Wake sleeping display / recover headless 0-monitor host (e.g. closed lid or UU 超级屏 detached)
@@ -1361,7 +1456,12 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 wake_remote_display(!args.no_input_inject);
             }
         }
-        capture.ensure_live_display_for_session(args.monitor, width, height, neg.target_fps);
+        capture.ensure_live_display_for_session(
+            u32::from(active_monitor_idx),
+            width,
+            height,
+            neg.target_fps,
+        );
         #[cfg(windows)]
         if capture.virtual_display_active() {
             // Never broadcast SC_MONITORPOWER after attaching SudoVDA (causes DWM DXGI_ERROR_ACCESS_LOST!);
@@ -1385,6 +1485,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             peer = %session.peer_addr(),
             route = session.route_mode().label(),
             codec = neg.preferred_codec.name(),
+            prefer_yuv444 = neg.prefer_yuv444,
             width,
             height,
             backend = capture.backend_name,
@@ -1395,7 +1496,11 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             "Client connected via 1-RTT X25519 AEAD handshake"
         );
 
-        if args.mute_host && !cur_host_muted && set_host_master_mute(true).is_ok() {
+        // Only apply `--mute-host` on a fresh idle -> active session; never re-mute across
+        // mid-session reconnect / Relay -> Direct preemptions if the user manually unmuted!
+        if should_apply_initial_host_mute(is_fresh_session, args.mute_host, cur_host_muted)
+            && set_host_master_mute(true).is_ok()
+        {
             cur_host_muted = true;
         }
 
@@ -1403,7 +1508,6 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         let mut displays = capture.list_displays();
         #[cfg(windows)]
         decorate_displays_with_input_status(&mut displays);
-        let mut active_monitor_idx = args.monitor as u8;
         #[cfg(windows)]
         let mut last_input_status_tag = current_input_status_tag();
         #[cfg(windows)]
@@ -1463,17 +1567,48 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             sw_transport::RouteMode::DirectLan => ceiling_kbps.min(14_000),
         };
 
-        let mut encoder = match MfHardwareEncoder::new(
-            capture.device().clone(),
-            capture.context().clone(),
-            neg.preferred_codec,
-            width,
-            height,
-            u32::from(neg.target_fps.max(1)),
-            initial_bitrate_kbps.max(800),
-        ) {
-            Ok(enc) => enc,
-            Err(err) => {
+        let mut session_prefer_yuv444 = neg.prefer_yuv444;
+        let init_codec_candidates: &[VideoCodec] = match neg.preferred_codec {
+            VideoCodec::Av1 => &[VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::Hevc => &[VideoCodec::Hevc, VideoCodec::H264],
+            VideoCodec::H264 => &[VideoCodec::H264],
+        };
+        let mut enc_init_res: Option<MfHardwareEncoder> = None;
+        let mut last_enc_err: Option<anyhow::Error> = None;
+        for &cand in init_codec_candidates {
+            match MfHardwareEncoder::new_scaled_with_chroma(
+                capture.device().clone(),
+                capture.context().clone(),
+                cand,
+                width,
+                height,
+                width,
+                height,
+                u32::from(neg.target_fps.max(1)),
+                initial_bitrate_kbps.max(800),
+                session_prefer_yuv444,
+            ) {
+                Ok(enc) => {
+                    if cand != neg.preferred_codec {
+                        tracing::warn!(
+                            requested = neg.preferred_codec.name(),
+                            fallback = cand.name(),
+                            "Session encoder seamlessly downgraded to fallback hardware codec"
+                        );
+                    }
+                    enc_init_res = Some(enc);
+                    break;
+                }
+                Err(err) => {
+                    last_enc_err = Some(err);
+                }
+            }
+        }
+        let mut encoder = match enc_init_res {
+            Some(enc) => enc,
+            None => {
+                let err = last_enc_err
+                    .unwrap_or_else(|| anyhow::anyhow!("hardware encoder init failed"));
                 tracing::error!(%err, "Failed to initialize encoder for session; returning to accept loop");
                 audio_stop.store(true, Ordering::Relaxed);
                 if let Some(t) = audio_task {
@@ -1481,6 +1616,7 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 }
                 cleanup_session_resources(
                     &mut capture,
+                    &mut privacy_curtain,
                     &mut session_resources_active,
                     &mut saved_orig_host_muted,
                     &mut cur_host_muted,
@@ -1491,6 +1627,8 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 continue;
             }
         };
+        let session_codec = encoder.codec;
+        session_prefer_yuv444 = encoder.is_yuv444();
 
         let mut abr = AbrController::new(AbrConfig {
             min_bitrate_kbps: 800,
@@ -1519,11 +1657,62 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             shared_video_congested.clone(),
         ));
 
+        // Bidirectional voice playback worker: strictly isolated from rx_task via bounded
+        // sync_channel(16) + non-blocking try_send so voice traffic NEVER stalls input or video!
+        // Lazily opens WASAPI output device only when the client actually unmutes & sends audio,
+        // and 100% releases the device when `mic_tx` drops on session end.
+        let (mic_tx, mic_rx) = std::sync::mpsc::sync_channel::<AudioFramePacket>(16);
+        let mic_device_sel = args.mic_device.clone();
+        let mic_player_task = std::thread::spawn(move || {
+            let mut player: Option<WasapiAudioPlayer> = None;
+            let mut last_init_fail: Option<Instant> = None;
+            while let Ok(apkt) = mic_rx.recv() {
+                if player.is_none()
+                    && last_init_fail.is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                {
+                    let dev_id =
+                        resolve_mic_output_device_id(&mic_device_sel, &list_audio_output_devices());
+                    match WasapiAudioPlayer::new_for_device(dev_id.as_deref(), 100) {
+                        Ok(p) => {
+                            tracing::info!(
+                                device = p.device_name(),
+                                "Bidirectional client voice playback initialized on host"
+                            );
+                            player = Some(p);
+                            last_init_fail = None;
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                %err,
+                                selector = %mic_device_sel,
+                                "Host WASAPI render device unavailable for incoming client voice; retrying in 5s"
+                            );
+                            last_init_fail = Some(Instant::now());
+                        }
+                    }
+                }
+                if let Some(p) = player.as_mut() {
+                    if let Err(err) = p.play_packet(&apkt) {
+                        tracing::debug!(%err, "Host voice playback error; resetting WASAPI player");
+                        player = None;
+                        last_init_fail = Some(Instant::now());
+                    }
+                }
+            }
+            drop(player);
+        });
+
         let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<HostControlMsg>(512);
         let rx_session = session.clone();
         let rx_relay_cfg = shared_relay_cfg.clone();
+        let rx_companion_sock = if session.peer_addr().is_ipv6() {
+            Some(socket.clone())
+        } else {
+            companion_v6_sock.clone()
+        };
         let rx_no_input_inject = args.no_input_inject;
         let rx_ft_tx = ft_tx.clone();
+        let rx_mic_tx = mic_tx.clone();
         let nack_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_NACK_TASKS));
         let rx_task = tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
@@ -1531,7 +1720,11 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 let relay_snap = rx_relay_cfg.read().ok().and_then(|g| g.clone());
                 match tokio::time::timeout(
                     HOST_RX_IDLE_TIMEOUT,
-                    rx_session.recv_packet_host(&mut buf, relay_snap.as_deref()),
+                    rx_session.recv_packet_host_dual_stack(
+                        &mut buf,
+                        relay_snap.as_deref(),
+                        rx_companion_sock.as_ref(),
+                    ),
                 )
                 .await
                 {
@@ -1545,6 +1738,13 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             // NEVER stall Ping/Pong or <0.1ms mouse/keyboard InputEvent injection!
                             if let Ok(nack) = NackPacket::decode(&body) {
                                 let _ = spawn_nack_retransmit(rx_session.clone(), &nack_sem, nack);
+                            }
+                        }
+                        PacketKind::MicAudioFrame => {
+                            // Strictly non-blocking try_send into bounded queue (16): drops excess voice
+                            // packets instead of ever blocking input injection, NACKs, or video!
+                            if let Ok(apkt) = AudioFramePacket::decode(&body) {
+                                let _ = rx_mic_tx.try_send(apkt);
                             }
                         }
                         PacketKind::FeedbackReport => {
@@ -1621,7 +1821,6 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         let mut clip_img_asm = ClipboardImageAssembler::new();
         let mut clip_img_tx = ClipboardImageTxQueue::new();
         let mut clip_img_buf = Vec::with_capacity(1100);
-        let mut privacy_curtain = privacy_curtain::PrivacyCurtain::new();
         let mut last_clipboard_poll = Instant::now();
         let mut active_target_fps: u16 = sw_proto::clamp_target_fps(neg.target_fps);
         let mut frame_interval = Duration::from_micros(1_000_000 / u64::from(active_target_fps));
@@ -1785,16 +1984,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 } else {
                                     // CRITICAL: keep `width`/`height` as capture source size and NEVER
                                     // touch `ACTIVE_MON_*` physical rect so mouse clicks stay pixel-exact!
-                                    match MfHardwareEncoder::new_scaled(
+                                    match MfHardwareEncoder::new_scaled_with_chroma(
                                         capture.device().clone(),
                                         capture.context().clone(),
-                                        neg.preferred_codec,
+                                        session_codec,
                                         width,
                                         height,
                                         enc_w,
                                         enc_h,
                                         u32::from(active_target_fps),
                                         decision.target_bitrate_kbps.max(800),
+                                        session_prefer_yuv444,
                                     ) {
                                         Ok(rebuilt) => {
                                             tracing::info!(
@@ -1854,16 +2054,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                     width,
                                     height,
                                 );
-                                match MfHardwareEncoder::new_scaled(
+                                match MfHardwareEncoder::new_scaled_with_chroma(
                                     capture.device().clone(),
                                     capture.context().clone(),
-                                    neg.preferred_codec,
+                                    session_codec,
                                     width,
                                     height,
                                     enc_w,
                                     enc_h,
                                     u32::from(req_fps),
                                     abr.current_bitrate_kbps().max(800),
+                                    session_prefer_yuv444,
                                 ) {
                                     Ok(rebuilt) => {
                                         encoder = rebuilt;
@@ -1898,16 +2099,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 && d.recommended_scale == ResolutionScale::Full
                                 && active_ars_scale != ResolutionScale::Full
                             {
-                                match MfHardwareEncoder::new_scaled(
+                                match MfHardwareEncoder::new_scaled_with_chroma(
                                     capture.device().clone(),
                                     capture.context().clone(),
-                                    neg.preferred_codec,
+                                    session_codec,
                                     width,
                                     height,
                                     width,
                                     height,
                                     u32::from(active_target_fps),
                                     d.target_bitrate_kbps.max(800),
+                                    session_prefer_yuv444,
                                 ) {
                                     Ok(rebuilt) => {
                                         encoder = rebuilt;
@@ -1953,9 +2155,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                                 &capture,
                                 &session,
-                                neg.preferred_codec,
+                                session_codec,
                                 active_target_fps,
                                 active_monitor_idx,
+                                session_prefer_yuv444,
                                 &mut abr,
                                 &mut encoder,
                                 &mut width,
@@ -1991,9 +2194,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                     let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                                         &capture,
                                         &session,
-                                        neg.preferred_codec,
+                                        session_codec,
                                         active_target_fps,
                                         active_monitor_idx,
+                                        session_prefer_yuv444,
                                         &mut abr,
                                         &mut encoder,
                                         &mut width,
@@ -2043,9 +2247,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                                             &capture,
                                             &session,
-                                            neg.preferred_codec,
+                                            session_codec,
                                             active_target_fps,
                                             active_monitor_idx,
+                                            session_prefer_yuv444,
                                             &mut abr,
                                             &mut encoder,
                                             &mut width,
@@ -2074,9 +2279,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                                 rebuild_encoder_native_and_sync_displays(
                                                     &capture,
                                                     &session,
-                                                    neg.preferred_codec,
+                                                    session_codec,
                                                     active_target_fps,
                                                     active_monitor_idx,
+                                                    session_prefer_yuv444,
                                                     &mut abr,
                                                     &mut encoder,
                                                     &mut width,
@@ -2120,9 +2326,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                             let _ = rebuild_encoder_native_and_sync_displays(
                                                 &capture,
                                                 &session,
-                                                neg.preferred_codec,
+                                                session_codec,
                                                 active_target_fps,
                                                 active_monitor_idx,
+                                                session_prefer_yuv444,
                                                 &mut abr,
                                                 &mut encoder,
                                                 &mut width,
@@ -2160,16 +2367,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         {
                                             let sw = (req_w & !1).clamp(640.min(live_w), live_w);
                                             let sh = (req_h & !1).clamp(480.min(live_h), live_h);
-                                            match MfHardwareEncoder::new_scaled(
+                                            match MfHardwareEncoder::new_scaled_with_chroma(
                                                 capture.device().clone(),
                                                 capture.context().clone(),
-                                                neg.preferred_codec,
+                                                session_codec,
                                                 live_w,
                                                 live_h,
                                                 sw,
                                                 sh,
                                                 u32::from(active_target_fps),
                                                 abr.current_bitrate_kbps().max(800),
+                                                session_prefer_yuv444,
                                             ) {
                                                 Ok(rebuilt) => {
                                                     tracing::info!(
@@ -2237,16 +2445,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                             if active_ars_scale != ResolutionScale::Full
                                 && manual_gpu_scale_override.is_none()
                             {
-                                match MfHardwareEncoder::new_scaled(
+                                match MfHardwareEncoder::new_scaled_with_chroma(
                                     capture.device().clone(),
                                     capture.context().clone(),
-                                    neg.preferred_codec,
+                                    session_codec,
                                     width,
                                     height,
                                     width,
                                     height,
                                     u32::from(active_target_fps),
                                     abr.current_bitrate_kbps().max(800),
+                                    session_prefer_yuv444,
                                 ) {
                                     Ok(rebuilt) => {
                                         encoder = rebuilt;
@@ -2265,6 +2474,58 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         tracing::warn!(
                                             %err,
                                             "Failed to rebuild native encoder on clarity-lock request"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        let chroma_req = rc.chroma_mode_request();
+                        let desired_444 = match chroma_req {
+                            ChromaModeRequest::Unchanged => None,
+                            ChromaModeRequest::Yuv420 => Some(false),
+                            ChromaModeRequest::Yuv444 => Some(true),
+                        };
+                        if let Some(want_444) = desired_444 {
+                            let target_444 = want_444 && host_caps.supports_yuv444;
+                            if target_444 != session_prefer_yuv444 || target_444 != encoder.is_yuv444()
+                            {
+                                session_prefer_yuv444 = target_444;
+                                let (enc_w, enc_h) = resolve_recovery_encode_dims(
+                                    manual_gpu_scale_override,
+                                    active_ars_scale,
+                                    width,
+                                    height,
+                                );
+                                match MfHardwareEncoder::new_scaled_with_chroma(
+                                    capture.device().clone(),
+                                    capture.context().clone(),
+                                    session_codec,
+                                    width,
+                                    height,
+                                    enc_w,
+                                    enc_h,
+                                    u32::from(active_target_fps),
+                                    abr.current_bitrate_kbps().max(800),
+                                    session_prefer_yuv444,
+                                ) {
+                                    Ok(rebuilt) => {
+                                        let actual_444 = rebuilt.is_yuv444();
+                                        encoder = rebuilt;
+                                        session_prefer_yuv444 = actual_444;
+                                        consecutive_encode_errors = 0;
+                                        next_force_idr = true;
+                                        last_idr_at = None;
+                                        tracing::info!(
+                                            requested_444 = want_444,
+                                            actual_444,
+                                            "Applied live chroma subsampling reconfigure"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            %err,
+                                            requested_444 = want_444,
+                                            "Failed to rebuild encoder on chroma reconfigure; keeping current stream"
                                         );
                                     }
                                 }
@@ -2390,9 +2651,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                         let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                                             &capture,
                                             &session,
-                                            neg.preferred_codec,
+                                            session_codec,
                                             active_target_fps,
                                             active_monitor_idx,
+                                            session_prefer_yuv444,
                                             &mut abr,
                                             &mut encoder,
                                             &mut width,
@@ -2510,9 +2772,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                 let _ = rebuild_encoder_native_and_sync_displays(
                     &capture,
                     &session,
-                    neg.preferred_codec,
+                    session_codec,
                     active_target_fps,
                     active_monitor_idx,
+                    session_prefer_yuv444,
                     &mut abr,
                     &mut encoder,
                     &mut width,
@@ -2574,9 +2837,10 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         let rebuilt_ok = rebuild_encoder_native_and_sync_displays(
                             &capture,
                             &session,
-                            neg.preferred_codec,
+                            session_codec,
                             active_target_fps,
                             active_monitor_idx,
+                            session_prefer_yuv444,
                             &mut abr,
                             &mut encoder,
                             &mut width,
@@ -2670,16 +2934,17 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                                 width,
                                 height,
                             );
-                            if let Ok(rebuilt) = MfHardwareEncoder::new_scaled(
+                            if let Ok(rebuilt) = MfHardwareEncoder::new_scaled_with_chroma(
                                 capture.device().clone(),
                                 capture.context().clone(),
-                                neg.preferred_codec,
+                                session_codec,
                                 width,
                                 height,
                                 enc_w,
                                 enc_h,
                                 u32::from(active_target_fps),
                                 abr.current_bitrate_kbps().max(800),
+                                session_prefer_yuv444,
                             ) {
                                 encoder = rebuilt;
                                 consecutive_encode_errors = 0;
@@ -2695,6 +2960,9 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
                         continue;
                     }
                     let mut flags = frame_flags::CURSOR_SEPARATED;
+                    if encoder.is_yuv444() {
+                        flags |= frame_flags::YUV444;
+                    }
                     if active_ars_scale != ResolutionScale::Full
                         && manual_gpu_scale_override.is_none()
                     {
@@ -2742,26 +3010,28 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
             }
         }
 
-        // CRITICAL safety invariant: ALWAYS destroy any active physical-screen privacy curtain on
-        // EVERY session exit (disconnect, preemption, graceful stop, error) so the host monitor
-        // can NEVER remain stranded black!
-        privacy_curtain.disable();
-
         audio_stop.store(true, Ordering::Relaxed);
         if let Some(t) = audio_task {
             let _ = t.join();
         }
         rx_task.abort();
         let _ = rx_task.await;
+        // Drop mic_tx AFTER rx_task exits so mic_player_task exits immediately and 100% releases WASAPI!
+        drop(mic_tx);
+        let _ = mic_player_task.join();
         // Drop our `ft_tx` handle AFTER `rx_task` exits so `ft_task`'s channel closes immediately
         // and RAII deletes any incomplete `.swpart` / `.swzip.tmp` without waiting for timeout!
         drop(ft_tx);
         let _ = tokio::time::timeout(Duration::from_millis(500), ft_task).await;
         let will_resume_preempted =
             pending_handshake.is_some() && !args.oneshot && !worker_stop.load(Ordering::Relaxed);
+        // CRITICAL safety invariant: preserve hoisted privacy_curtain / host mute / active monitor
+        // ONLY across a seamless reconnect / Relay->Direct upgrade preemption; on EVERY genuine
+        // disconnect, oneshot exit, or worker stop, unconditionally destroy privacy curtain & release all resources!
         if !will_resume_preempted {
             cleanup_session_resources(
                 &mut capture,
+                &mut privacy_curtain,
                 &mut session_resources_active,
                 &mut saved_orig_host_muted,
                 &mut cur_host_muted,
@@ -2777,14 +3047,25 @@ async fn run_host_runtime(args: Args, worker_stop: Arc<AtomicBool>) -> Result<()
         }
     }
 
-    privacy_curtain::PrivacyCurtain::emergency_destroy_global();
     cleanup_session_resources(
         &mut capture,
+        &mut privacy_curtain,
         &mut session_resources_active,
         &mut saved_orig_host_muted,
         &mut cur_host_muted,
     );
     Ok(())
+}
+
+/// Determines whether `--mute-host` should be applied on session accept.
+/// Only applies on a fresh idle -> active transition so mid-session reconnect / Relay -> Direct
+/// preemptions never overwrite a user's manual unmute!
+fn should_apply_initial_host_mute(
+    is_fresh_session: bool,
+    mute_host_flag: bool,
+    cur_host_muted: bool,
+) -> bool {
+    is_fresh_session && mute_host_flag && !cur_host_muted
 }
 
 #[cfg(test)]
@@ -3231,5 +3512,54 @@ mod tests {
             );
             let _ = handle.join();
         }
+    }
+
+    #[test]
+    fn mic_device_selector_resolution_and_service_config_av1_roundtrip() {
+        let devices = vec![
+            AudioOutputDevice {
+                id: "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}".to_string(),
+                name: "Speakers (Realtek High Definition Audio)".to_string(),
+                is_default: true,
+            },
+            AudioOutputDevice {
+                id: "{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}".to_string(),
+                name: "CABLE Input (VB-Audio Virtual Cable)".to_string(),
+                is_default: false,
+            },
+        ];
+
+        assert_eq!(resolve_mic_output_device_id("", &devices), None);
+        assert_eq!(resolve_mic_output_device_id("   ", &devices), None);
+        assert_eq!(
+            resolve_mic_output_device_id("cable input", &devices),
+            Some("{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}".to_string())
+        );
+        assert_eq!(
+            resolve_mic_output_device_id(
+                "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}",
+                &devices
+            ),
+            Some("{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}".to_string())
+        );
+        assert_eq!(resolve_mic_output_device_id("NonExistentDevice", &devices), None);
+
+        // Verify ServiceHostConfig normalizes "av1" and preserves mic_device
+        let mut cfg = service::ServiceHostConfig {
+            codec: "AV1".to_string(),
+            mic_device: "  CABLE Input  ".to_string(),
+            ..service::ServiceHostConfig::default()
+        };
+        cfg.validate_and_normalize().expect("valid service config");
+        assert_eq!(cfg.codec, "av1");
+        assert_eq!(cfg.mic_device, "CABLE Input");
+
+        // Fresh idle -> active session applies --mute-host when currently unmuted,
+        // whereas mid-session preempted reconnect / Relay->Direct upgrade MUST preserve manual unmute!
+        assert!(should_apply_initial_host_mute(true, true, false));
+        assert!(!should_apply_initial_host_mute(true, true, true));
+        assert!(!should_apply_initial_host_mute(true, false, false));
+        assert!(!should_apply_initial_host_mute(false, true, false));
+        assert!(!should_apply_initial_host_mute(false, true, true));
     }
 }
