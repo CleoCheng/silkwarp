@@ -115,10 +115,31 @@ export interface VirtualDisplayDriverInfo {
   guideUrl: string;
 }
 
+export const VDA_DEPLOY_PROGRESS_EVENT = 'v5://vda-deploy-progress';
+
+export type VirtualDisplayDeployStage =
+  | 'probing'
+  | 'downloading'
+  | 'verifying'
+  | 'installing'
+  | 'rechecking'
+  | 'done'
+  | 'fallback';
+
+export interface VirtualDisplayDeployProgress {
+  stage: VirtualDisplayDeployStage;
+  percent: number;
+  bytesDownloaded: number;
+  bytesTotal: number;
+  message: string;
+}
+
 export interface VirtualDisplayActionResult {
   action:
     | 'already_installed'
     | 'installed_local'
+    | 'installed_online'
+    | 'installed_imported'
     | 'reboot_required'
     | 'opened_guide'
     | 'unsupported'
@@ -225,6 +246,11 @@ declare global {
   interface Window {
     __TAURI_INTERNALS__?: {
       invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+      transformCallback?: <T>(cb: (data: T) => void, once?: boolean) => number;
+      unregisterCallback?: (id: number) => void;
+    };
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: {
+      unregisterListener?: (event: string, eventId: number) => void;
     };
   }
 }
@@ -770,7 +796,7 @@ export async function getRuntimeInfo(): Promise<NativeRuntimeInfo> {
   const svc = readWebHostServiceMock();
   return {
     isTauri: false,
-    appVersion: '5.0.0-beta.25',
+    appVersion: '5.0.0-beta.26',
     os: 'windows',
     arch: 'x86_64',
     hostRunning: true,
@@ -859,6 +885,121 @@ export async function installOrGuideVirtualDisplayDriver(): Promise<VirtualDispl
     message:
       '预览模式：正式客户端将优先检测本机签名驱动包或自动打开官方 SudoVDA（Apollo）发布页，安装后点击「复检状态」即可就绪。',
     guideUrl: VIRTUAL_DISPLAY_GUIDE_URL,
+  };
+}
+
+export async function autoDeployVirtualDisplayDriver(): Promise<VirtualDisplayActionResult> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<VirtualDisplayActionResult>(
+      'v5_auto_deploy_virtual_display_driver'
+    );
+  }
+  return {
+    action: 'opened_guide',
+    installed: false,
+    version: '',
+    message:
+      '预览模式：正式 Windows 客户端将自动探测本机预置包或拉取官方签名版 SudoVDA 驱动包，完成完整性与数字签名校验后提权注册并自动复检。',
+    guideUrl: VIRTUAL_DISPLAY_GUIDE_URL,
+  };
+}
+
+export async function pickVirtualDisplayDriverPackage(): Promise<string | null> {
+  if (isTauriRuntime()) {
+    const picked = await window.__TAURI_INTERNALS__!.invoke<string | null>(
+      'v5_pick_virtual_display_driver_package'
+    );
+    return typeof picked === 'string' && picked.trim().length > 0 ? picked : null;
+  }
+  return null;
+}
+
+export async function importVirtualDisplayDriverPackage(
+  packagePath: string
+): Promise<VirtualDisplayActionResult> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<VirtualDisplayActionResult>(
+      'v5_import_virtual_display_driver_package',
+      { packagePath }
+    );
+  }
+  return {
+    action: 'opened_guide',
+    installed: false,
+    version: '',
+    message: `预览模式：正式 Windows 客户端将对本地包（${packagePath || 'SudoVDA.zip / SudoVDA.inf'}）执行完整性与数字签名校验并提权注册安装。`,
+    guideUrl: VIRTUAL_DISPLAY_GUIDE_URL,
+  };
+}
+
+export async function openVirtualDisplayGuide(): Promise<VirtualDisplayActionResult> {
+  if (isTauriRuntime()) {
+    return window.__TAURI_INTERNALS__!.invoke<VirtualDisplayActionResult>(
+      'v5_open_virtual_display_guide'
+    );
+  }
+  try {
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(VIRTUAL_DISPLAY_GUIDE_URL, '_blank', 'noopener,noreferrer');
+    }
+  } catch {
+    // ignore popup blocker in preview mode
+  }
+  return {
+    action: 'opened_guide',
+    installed: false,
+    version: '',
+    message:
+      '已打开官方 SudoVDA（Apollo）发布页。下载官方驱动包后，可使用「导入本地包（.zip/.inf）」完成离线校验与安装。',
+    guideUrl: VIRTUAL_DISPLAY_GUIDE_URL,
+  };
+}
+
+export async function onVirtualDisplayDeployProgress(
+  handler: (progress: VirtualDisplayDeployProgress) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const internals = window.__TAURI_INTERNALS__;
+  if (!internals?.invoke || !internals.transformCallback) {
+    return () => {};
+  }
+  const handlerId = internals.transformCallback<{
+    event: string;
+    id: number;
+    payload: VirtualDisplayDeployProgress;
+  }>((ev) => {
+    if (ev && ev.payload) {
+      handler(ev.payload);
+    }
+  }, false);
+  let eventId: number;
+  try {
+    eventId = await internals.invoke<number>('plugin:event|listen', {
+      event: VDA_DEPLOY_PROGRESS_EVENT,
+      target: { kind: 'Any' },
+      handler: handlerId,
+    });
+  } catch {
+    internals.unregisterCallback?.(handlerId);
+    return () => {};
+  }
+  let disposed = false;
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__?.unregisterListener?.(
+      VDA_DEPLOY_PROGRESS_EVENT,
+      eventId
+    );
+    internals.unregisterCallback?.(handlerId);
+    internals
+      .invoke('plugin:event|unlisten', {
+        event: VDA_DEPLOY_PROGRESS_EVENT,
+        eventId,
+      })
+      .catch(() => {});
   };
 }
 
@@ -1176,8 +1317,8 @@ export async function checkAppUpdate(apiUrlOverride?: string): Promise<UpdateChe
     });
   }
   return {
-    currentVersion: '5.0.0-beta.25',
-    latestVersion: '5.0.0-beta.25',
+    currentVersion: '5.0.0-beta.26',
+    latestVersion: '5.0.0-beta.26',
     hasUpdate: false,
     source: '自建高带宽国内镜像',
     notes: '',

@@ -1,3 +1,5 @@
+mod vda_deploy;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -21,14 +23,14 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const DEFAULT_SW_RELAY_PORT: u16 = 19851;
 const DEFAULT_SW_HOST_PORT: u16 = 19850;
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/CleoCheng/silkwarp/releases?per_page=10";
 
 const MAX_AUDIO_VOLUME_PERCENT: u8 = 150;
 #[cfg(any(windows, test))]
 const HOST_SERVICE_NAME: &str = "SilkWarpV5HostSvc";
-const VIRTUAL_DISPLAY_GUIDE_URL: &str = "https://github.com/ClassicOldSong/Apollo/releases";
+pub(crate) const VIRTUAL_DISPLAY_GUIDE_URL: &str = "https://github.com/ClassicOldSong/Apollo/releases";
 #[cfg(any(windows, test))]
 const SERVICE_CONFIG_SCHEMA_VERSION: u32 = 1;
 #[cfg(any(windows, test))]
@@ -177,17 +179,17 @@ struct VirtualDisplayDriverInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-struct VirtualDisplayActionResult {
+pub(crate) struct VirtualDisplayActionResult {
     #[serde(default)]
-    action: String,
+    pub action: String,
     #[serde(default)]
-    installed: bool,
+    pub installed: bool,
     #[serde(default)]
-    version: String,
+    pub version: String,
     #[serde(default)]
-    message: String,
+    pub message: String,
     #[serde(default)]
-    guide_url: String,
+    pub guide_url: String,
 }
 
 #[cfg(any(windows, test))]
@@ -1086,7 +1088,7 @@ fn join_win_args(args: &[String]) -> String {
 }
 
 #[cfg(any(windows, test))]
-fn strip_win_verbatim_prefix(path: &Path) -> String {
+pub(crate) fn strip_win_verbatim_prefix(path: &Path) -> String {
     let raw = path.to_string_lossy();
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
@@ -1098,7 +1100,7 @@ fn strip_win_verbatim_prefix(path: &Path) -> String {
 }
 
 #[cfg(windows)]
-mod win_native {
+pub(crate) mod win_native {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
 
@@ -1387,7 +1389,7 @@ mod win_native {
         }
     }
 
-    pub(super) fn open_url_in_browser(url: &str) -> Result<(), String> {
+    pub(crate) fn open_url_in_browser(url: &str) -> Result<(), String> {
         if !url.starts_with("https://") {
             return Err("仅允许打开受信任的 HTTPS 官方引导页面".to_string());
         }
@@ -1511,7 +1513,7 @@ mod win_native {
         }
     }
 
-    pub(super) fn run_elevated_and_wait(
+    pub(crate) fn run_elevated_and_wait(
         exe: &Path,
         args: &[String],
         timeout_ms: u32,
@@ -1687,7 +1689,7 @@ mod win_native {
         None
     }
 
-    pub(super) fn pnputil_exe_path() -> PathBuf {
+    pub(crate) fn pnputil_exe_path() -> PathBuf {
         let sys_root = std::env::var("SystemRoot")
             .ok()
             .map(|s| s.trim().to_string())
@@ -1736,7 +1738,7 @@ fn query_host_service_status_sync() -> HostServiceStatus {
     }
 }
 
-fn probe_virtual_display_driver_sync() -> VirtualDisplayDriverInfo {
+pub(crate) fn probe_virtual_display_driver_sync() -> VirtualDisplayDriverInfo {
     #[cfg(windows)]
     {
         let probe = sw_capture_win::virtual_display::probe_sudovda();
@@ -1995,7 +1997,7 @@ const PNPUTIL_EXIT_REBOOT_REQUIRED: u32 = 3010;
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PnpUtilOutcome {
+pub(crate) enum PnpUtilOutcome {
     /// Exit code 0 (`ERROR_SUCCESS`): driver package added/installed.
     Success,
     /// Exit code 3010 (`ERROR_SUCCESS_REBOOT_REQUIRED`): registered, reboot needed to activate.
@@ -2007,7 +2009,7 @@ enum PnpUtilOutcome {
 }
 
 #[cfg(any(windows, test))]
-fn classify_pnputil_exit_code(code: u32) -> PnpUtilOutcome {
+pub(crate) fn classify_pnputil_exit_code(code: u32) -> PnpUtilOutcome {
     match code {
         PNPUTIL_EXIT_OK => PnpUtilOutcome::Success,
         PNPUTIL_EXIT_REBOOT_REQUIRED => PnpUtilOutcome::RebootRequired,
@@ -2207,6 +2209,31 @@ async fn v5_install_or_guide_virtual_display_driver() -> Result<VirtualDisplayAc
         .await
         .map_err(|e| format!("虚拟屏驱动部署工作线程异常: {e}"))?
     }
+}
+
+#[tauri::command]
+async fn v5_auto_deploy_virtual_display_driver(
+    app: AppHandle,
+) -> Result<VirtualDisplayActionResult, String> {
+    vda_deploy::auto_deploy_virtual_display_driver(app).await
+}
+
+#[tauri::command]
+async fn v5_import_virtual_display_driver_package(
+    app: AppHandle,
+    package_path: String,
+) -> Result<VirtualDisplayActionResult, String> {
+    vda_deploy::import_virtual_display_driver_package(app, package_path).await
+}
+
+#[tauri::command]
+async fn v5_pick_virtual_display_driver_package() -> Result<Option<String>, String> {
+    vda_deploy::pick_virtual_display_driver_package().await
+}
+
+#[tauri::command]
+async fn v5_open_virtual_display_guide() -> Result<VirtualDisplayActionResult, String> {
+    vda_deploy::open_virtual_display_guide().await
 }
 
 #[tauri::command]
@@ -3594,6 +3621,10 @@ pub fn run() {
             v5_uninstall_host_service,
             v5_check_virtual_display_driver,
             v5_install_or_guide_virtual_display_driver,
+            v5_auto_deploy_virtual_display_driver,
+            v5_import_virtual_display_driver_package,
+            v5_pick_virtual_display_driver_package,
+            v5_open_virtual_display_guide,
             v5_restart_elevated,
             v5_set_auto_update,
             v5_list_audio_devices,

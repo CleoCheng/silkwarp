@@ -26,7 +26,11 @@ class MediaCodecSurfaceDecoder {
     }
 
     fun decode(annexB: ByteArray, codecId: Int, width: Int, height: Int, ptsUs: Long, isKeyframe: Boolean) {
-        val mime = if (codecId == SilkWarpNative.CODEC_HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        val mime = when (codecId) {
+            SilkWarpNative.CODEC_AV1 -> "video/av01"
+            SilkWarpNative.CODEC_HEVC -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            else -> MediaFormat.MIMETYPE_VIDEO_AVC
+        }
         synchronized(lock) {
             val targetSurface = surface ?: return
             if (codec == null || activeMime != mime || activeWidth != width || activeHeight != height) {
