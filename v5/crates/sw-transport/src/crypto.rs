@@ -239,6 +239,103 @@ impl SessionCipher {
     }
 }
 
+
+/// 29-byte stateless PSK-authenticated direct-upgrade probe (`"SW5U"`).
+/// Layout: `magic[4] | op[1] | nonce_le[8] | hmac_tag_16[16]` = 29 bytes.
+pub(crate) const DIRECT_UPGRADE_MAGIC: [u8; 4] = *b"SW5U";
+pub(crate) const DIRECT_UPGRADE_QUERY: u8 = 1;
+pub(crate) const DIRECT_UPGRADE_REPLY: u8 = 2;
+pub(crate) const DIRECT_UPGRADE_PKT_LEN: usize = 29;
+pub(crate) const UPGRADE_PROBE_DOMAIN: &[u8] = b"SW5-UPG-PROBE-v1";
+pub(crate) const UPGRADE_REPLY_DOMAIN: &[u8] = b"SW5-UPG-REPLY-v1";
+
+pub(crate) fn compute_direct_probe_tag(domain: &[u8], nonce: u64, secret: &str) -> [u8; 16] {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return [0u8; 16];
+    }
+    let mut msg = Vec::with_capacity(domain.len() + 8);
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(&nonce.to_le_bytes());
+    let full = sw_proto::auth::hmac_sha256(trimmed.as_bytes(), &msg);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&full[..16]);
+    out
+}
+
+pub(crate) fn encode_direct_probe_query(nonce: u64, secret: &str) -> [u8; DIRECT_UPGRADE_PKT_LEN] {
+    let mut buf = [0u8; DIRECT_UPGRADE_PKT_LEN];
+    buf[0..4].copy_from_slice(&DIRECT_UPGRADE_MAGIC);
+    buf[4] = DIRECT_UPGRADE_QUERY;
+    buf[5..13].copy_from_slice(&nonce.to_le_bytes());
+    let tag = compute_direct_probe_tag(UPGRADE_PROBE_DOMAIN, nonce, secret);
+    buf[13..29].copy_from_slice(&tag);
+    buf
+}
+
+pub(crate) fn encode_direct_probe_reply(nonce: u64, secret: &str) -> [u8; DIRECT_UPGRADE_PKT_LEN] {
+    let mut buf = [0u8; DIRECT_UPGRADE_PKT_LEN];
+    buf[0..4].copy_from_slice(&DIRECT_UPGRADE_MAGIC);
+    buf[4] = DIRECT_UPGRADE_REPLY;
+    buf[5..13].copy_from_slice(&nonce.to_le_bytes());
+    let tag = compute_direct_probe_tag(UPGRADE_REPLY_DOMAIN, nonce, secret);
+    buf[13..29].copy_from_slice(&tag);
+    buf
+}
+
+#[inline(never)]
+pub(crate) fn ct_eq_16(a: &[u8], b: &[u8; 16]) -> bool {
+    if a.len() != 16 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
+}
+
+pub(crate) fn verify_direct_probe_query(raw: &[u8], secret: &str) -> Option<u64> {
+    if raw.len() != DIRECT_UPGRADE_PKT_LEN
+        || raw[0..4] != DIRECT_UPGRADE_MAGIC
+        || raw[4] != DIRECT_UPGRADE_QUERY
+    {
+        return None;
+    }
+    let nonce = u64::from_le_bytes(raw[5..13].try_into().ok()?);
+    let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let expected = compute_direct_probe_tag(UPGRADE_PROBE_DOMAIN, nonce, trimmed);
+        if !ct_eq_16(&raw[13..29], &expected) {
+            return None;
+        }
+    }
+    Some(nonce)
+}
+
+pub(crate) fn verify_direct_probe_reply(raw: &[u8], expected_nonce: u64, secret: &str) -> bool {
+    if raw.len() != DIRECT_UPGRADE_PKT_LEN
+        || raw[0..4] != DIRECT_UPGRADE_MAGIC
+        || raw[4] != DIRECT_UPGRADE_REPLY
+    {
+        return false;
+    }
+    let Ok(nonce_bytes) = raw[5..13].try_into() else {
+        return false;
+    };
+    if u64::from_le_bytes(nonce_bytes) != expected_nonce {
+        return false;
+    }
+    let trimmed = secret.trim();
+    if !trimmed.is_empty() {
+        let expected = compute_direct_probe_tag(UPGRADE_REPLY_DOMAIN, expected_nonce, trimmed);
+        if !ct_eq_16(&raw[13..29], &expected) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
